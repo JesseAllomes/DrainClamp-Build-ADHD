@@ -67,6 +67,20 @@ def is_link(path: Path) -> bool:
         return False
 
 
+def is_skip_dir(path: Path) -> bool:
+    """Tool output or a Python virtual environment, never project source.
+
+    A venv is found by its `pyvenv.cfg`, not its name: `.venv-sound` held
+    26k third-party files and the audit ran past 10 minutes indexing them.
+    """
+    if path.name in SKIP_DIRS:
+        return True
+    try:
+        return (path / "pyvenv.cfg").is_file()
+    except OSError:
+        return False
+
+
 def walk(root: Path, skipped: list[str] | None = None):
     """Cheap metadata walk. Directory symlinks are not followed.
 
@@ -85,7 +99,7 @@ def walk(root: Path, skipped: list[str] | None = None):
             name = entry.name
             try:
                 if entry.is_dir():
-                    if name in SKIP_DIRS:
+                    if is_skip_dir(entry):
                         continue
                     if is_link(entry):
                         if skipped is not None:

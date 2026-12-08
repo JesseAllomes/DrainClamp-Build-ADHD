@@ -134,7 +134,7 @@ def config_files(root: Path, allowed: set[str] | None) -> list[str]:
             continue
         for entry in entries:
             if entry.is_dir():
-                if entry.name in dc_map.SKIP_DIRS or dc_map.is_link(entry):
+                if dc_map.is_skip_dir(entry) or dc_map.is_link(entry):
                     continue
                 stack.append(entry)
                 continue

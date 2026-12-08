@@ -239,6 +239,23 @@ check("a referenced helper is not a candidate",
       not any(item.endswith("::helper") for item in report["dead_code_candidates"]),
       ", ".join(report["dead_code_candidates"][:4]))
 
+# A venv under any name is skipped by its pyvenv.cfg; a plain folder is still walked.
+import dc_map  # noqa: E402
+import dc_audit  # noqa: E402
+with tempfile.TemporaryDirectory() as venv_tmp:
+    vroot = Path(venv_tmp)
+    (vroot / ".venv-sound" / "Lib").mkdir(parents=True)
+    (vroot / ".venv-sound" / "pyvenv.cfg").write_text("home = x\n", encoding="utf-8")
+    (vroot / ".venv-sound" / "Lib" / "thirdparty.py").write_text("x = 1\n", encoding="utf-8")
+    (vroot / ".venv-sound" / "setup.cfg").write_text("[x]\n", encoding="utf-8")
+    (vroot / "src").mkdir()
+    (vroot / "src" / "mine.py").write_text("y = 2\n", encoding="utf-8")
+    walked = {p.relative_to(vroot).as_posix() for p, _m, _s in dc_map.walk(vroot)}
+    check("a venv with an unusual name is not walked", walked == {"src/mine.py"}, ", ".join(sorted(walked)))
+    configs = dc_audit.config_files(vroot, None)
+    check("a venv's config files are not audit config",
+          not any(".venv-sound" in rel for rel in configs), ", ".join(configs))
+
 print()
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)
