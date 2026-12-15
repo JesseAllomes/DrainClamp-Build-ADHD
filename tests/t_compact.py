@@ -51,15 +51,15 @@ def touch_future(path, secs=5):
 # --- state file ------------------------------------------------------------
 repo = newrepo()
 rc, out = verdict(repo)
-check("no state file: not safe", rc != 0 and out == "Compact: not yet: state file not saved", out)
+check("no state file: not safe", rc != 0 and out == "Clear: not yet: state file not saved", out)
 
 st(repo, "--append-log", "first step done")
 rc, out = verdict(repo)
 check("saved state, clean tree: safe, not required yet",
-      rc == 0 and out == "Compact: Safe - Not required yet (overlap unknown: no next milestone)", out)
+      rc == 0 and out == "Clear: Safe - Not required yet (overlap unknown: no next milestone)", out)
 r = st(repo, "--compact-check", "--context-high")
 check("context high: safe, recommended",
-      r.returncode == 0 and r.stdout.strip() == "Compact: Safe - Recommended (context high)", r.stdout)
+      r.returncode == 0 and r.stdout.strip() == "Clear: Safe - Recommended (context high)", r.stdout)
 sys.path.insert(0, str(SCRIPTS))
 import dc_state  # noqa: E402
 check("PURGE verdict: recommended", dc_state.advice_of("PURGE (overlap 12%)") == (True, "overlap 12%"))
@@ -67,9 +67,9 @@ check("COMPLETE verdict: recommended",
       dc_state.advice_of("COMPLETE (3/3 milestones done)") == (True, "3/3 milestones done"))
 check("HOLD verdict: not required yet",
       dc_state.compact_line(True, "", dc_state.advice_of("HOLD (chunk overlap 80%)"))
-      == "Compact: Safe - Not required yet (chunk overlap 80%)")
+      == "Clear: Safe - Not required yet (chunk overlap 80%)")
 check("unsafe line ignores advice",
-      dc_state.compact_line(False, "lock held", (True, "x")) == "Compact: not yet: lock held")
+      dc_state.compact_line(False, "lock held", (True, "x")) == "Clear: not yet: lock held")
 check("output is exactly one line", len(st(repo, "--compact-check").stdout.splitlines()) == 1)
 
 cap = repo / ".agent" / "drainclamp-resume.md"
@@ -97,10 +97,10 @@ for n in ("a.txt", "b.txt"):
     touch_future(repo / n)
 rc, out = verdict(repo)
 check("2 untracked edits after log: not safe",
-      rc != 0 and out == "Compact: not yet: 2 edited files not logged", out)
+      rc != 0 and out == "Clear: not yet: 2 edited files not logged", out)
 (repo / "b.txt").unlink()
 rc, out = verdict(repo)
-check("1 edit: singular reason", out == "Compact: not yet: 1 edited file not logged", out)
+check("1 edit: singular reason", out == "Clear: not yet: 1 edited file not logged", out)
 st(repo, "--append-log", "logged a")
 os.utime(repo / "a.txt", (time.time() - 60, time.time() - 60))
 rc, out = verdict(repo)
@@ -154,7 +154,7 @@ def last_note(note):
 
 rc, out = last_note("")
 check("m47: last finished chunk with no note: not safe",
-      rc != 0 and out == "Compact: not yet: last finished chunk m1/c2 has no note", out)
+      rc != 0 and out == "Clear: not yet: last finished chunk m1/c2 has no note", out)
 rc, out = last_note("fc06e4f")
 check("m47: a commit hash alone is not a note", rc != 0 and "has no note" in out, out)
 rc, out = last_note("fc06e4f: ")
@@ -177,7 +177,7 @@ def sidecar(review):
 
 sidecar({"rounds": [{"id": "R1", "milestone": "M1"}], "findings": []})
 rc, out = verdict(repo)
-check("open review round: not safe", rc != 0 and out == "Compact: not yet: Gate 6 round open", out)
+check("open review round: not safe", rc != 0 and out == "Clear: not yet: Gate 6 round open", out)
 sidecar({"rounds": [{"id": "R1", "milestone": "M1", "finished": "2026-01-01T00:00:00+00:00"}],
          "findings": [{"id": "F1", "status": "fixing"}]})
 rc, out = verdict(repo)
@@ -193,14 +193,14 @@ r = st(repo, "--running", "add", "build-x")
 check("--running add", r.returncode == 0, r.stderr.strip())
 rc, out = verdict(repo)
 check("background work running: not safe",
-      rc != 0 and out == "Compact: not yet: background work running: build-x", out)
+      rc != 0 and out == "Clear: not yet: background work running: build-x", out)
 st(repo, "--running", "add", "build-x")
 st(repo, "--running", "done", "build-x")
 rc, out = verdict(repo)
 check("running done (add twice is idempotent): safe", rc == 0, out)
 st(repo, "--pending-question", "set")
 rc, out = verdict(repo)
-check("pending question: not safe", rc != 0 and out == "Compact: not yet: question to the user pending", out)
+check("pending question: not safe", rc != 0 and out == "Clear: not yet: question to the user pending", out)
 st(repo, "--pending-question", "clear")
 rc, out = verdict(repo)
 check("question cleared: safe", rc == 0, out)
@@ -402,7 +402,7 @@ st(repo156, "--append-log", "baseline")
 touch_future(repo156 / "sub")
 rc, out = verdict(repo156)
 check("(r156) unlogged tracked deletion: not safe",
-      rc != 0 and out == "Compact: not yet: 1 edited file not logged", out)
+      rc != 0 and out == "Clear: not yet: 1 edited file not logged", out)
 st(repo156, "--append-log", "logged the deletion")
 os.utime(repo156 / "sub", (time.time() - 60, time.time() - 60))
 rc, out = verdict(repo156)

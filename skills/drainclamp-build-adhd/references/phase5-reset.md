@@ -63,7 +63,7 @@ relay them as printed. `--host <h>` picks the second line; Claude Code is detect
 Claude Code gets `/clear`, not `/compact`: compacting reads the whole context to summarise it,
 clearing costs nothing, and the resume reads disk, not a summary. The prompt after `paste:` names
 this checkout's `dc_session.py` by absolute path, so a cleared session never runs an older cached
-copy, and it skips the Gate S menu. A Claude Code PURGE line (and a `Compact: Safe - Recommended`
+copy, and it skips the Gate S menu. A Claude Code PURGE line (and a `Clear: Safe - Recommended`
 line) also writes the one-shot marker `.agent/drainclamp-resume.json` the resume hook reads.
 | `HOLD` | `DRAINCLAMP: State saved to .agent/drainclamp-state.md. Context retained (overlap NN%).` |
 | `HOLD`, overlap unresolved | `DRAINCLAMP: State saved to .agent/drainclamp-state.md. Context retained (overlap unknown: <reason>).` |
@@ -121,11 +121,11 @@ A failed implementation or verification emits **no** Gate 5 terminator and does 
 milestone `done`. It also cannot retroactively unsay an earlier gate's success sentence — Gate 2
 correctly reported what it did at the time.
 
-## Compact advice
+## Clear advice
 
 At the end of a **completed step**, print one line after the Done / In progress / Next block:
-`Compact: Safe - Recommended (<reason>)`, `Compact: Safe - Not required yet (<reason>)` or
-`Compact: not yet: <reason>`. A completed step is a chunk done, a
+`Clear: Safe - Recommended (<reason>)`, `Clear: Safe - Not required yet (<reason>)` or
+`Clear: not yet: <reason>`. A completed step is a chunk done, a
 milestone closed, a publish, deploy or release finished, or a hand-off written. Never print it
 mid-step, on a question, or on every reply. At a milestone boundary Gate 5's own purge lines
 (section 2 and "Chunk boundaries") count as this line: do not print both.
@@ -136,7 +136,7 @@ Take the verdict from the script, not from memory:
 dc_state.py --root R --compact-check
 ```
 
-It prints `Compact: Safe - ...` (exit 0) or `Compact: not yet: <first failing check>` (exit 2). A safe line
+It prints `Clear: Safe - ...` (exit 0) or `Clear: not yet: <first failing check>` (exit 2). A safe line
 also says whether compacting is worth it, from the purge calculus at the current boundary (the last
 done chunk against the next open one, else the milestones): `Recommended` on PURGE, every milestone
 done, or `--context-high`; `Not required yet` on HOLD, with the verdict's reason. Safety checks, in

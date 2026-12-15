@@ -1271,17 +1271,17 @@ def compact_advice(root: Path, context_high: bool = False) -> tuple[bool, str]:
 
 
 def compact_line(safe: bool, why: str, advice: tuple[bool, str] | None = None) -> str:
-    """The compact line exactly as the output contract says it; relay it verbatim.
+    """The clear line exactly as the output contract says it; relay it verbatim.
 
     A safe line says whether compacting is worth it: `Recommended` when the purge
     calculus says PURGE (or every milestone is done), `Not required yet` when it holds.
     """
     if not safe:
-        return f"Compact: not yet: {why}"
+        return f"Clear: not yet: {why}"
     if advice is None:
-        return "Compact: Safe (state saved)"
+        return "Clear: Safe (state saved)"
     recommended, reason = advice
-    return f"Compact: Safe - {'Recommended' if recommended else 'Not required yet'} ({reason})"
+    return f"Clear: Safe - {'Recommended' if recommended else 'Not required yet'} ({reason})"
 
 
 def main() -> int:
@@ -1309,8 +1309,8 @@ def main() -> int:
     parser.add_argument("--resume-view", action="store_true",
                         help="read saved state with completed rows and older logs omitted")
     parser.add_argument("--compact-check", action="store_true",
-                        help="print 'Compact: Safe - Recommended|Not required yet (<reason>)' or "
-                             "'Compact: not yet: <reason>'; exit 2 if not safe")
+                        help="print 'Clear: Safe - Recommended|Not required yet (<reason>)' or "
+                             "'Clear: not yet: <reason>'; exit 2 if not safe")
     parser.add_argument("--running", nargs=2, metavar=("add|done", "NAME"),
                         help="record background work the session started (or finished)")
     parser.add_argument("--pending-question", choices=("set", "clear"),

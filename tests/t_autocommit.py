@@ -573,16 +573,16 @@ check("(i14) COMMITTED first, then the tick", lines14[0].startswith("COMMITTED:"
 check("(i14) hash lands in the chunk note", c14.get("note") == f"{short14}: parser", c14)
 check("(i14) trailer passes through", "Co-Authored-By: Example" in git(r14, "log", "-1", "--format=%B"))
 check("(i14) boundary printed", any(ln.startswith("Next chunk: c2") for ln in lines14), out)
-check("(i14) same targets: HOLD, then the compact line last",
-      any(ln.startswith("HOLD") for ln in lines14) and lines14[-1].startswith("Compact: "), out)
-check("(i14) a safe compact line under HOLD says not required yet, with the chunk reason",
-      not lines14[-1].startswith("Compact: Safe")
-      or lines14[-1].startswith("Compact: Safe - Not required yet (chunk "), lines14[-1])
+check("(i14) same targets: HOLD, then the clear line last",
+      any(ln.startswith("HOLD") for ln in lines14) and lines14[-1].startswith("Clear: "), out)
+check("(i14) a safe clear line under HOLD says not required yet, with the chunk reason",
+      not lines14[-1].startswith("Clear: Safe")
+      or lines14[-1].startswith("Clear: Safe - Not required yet (chunk "), lines14[-1])
 proj(r14, "chunk", "start", "--milestone", "m1", "--id", "c2")
 write(r14, "new.py", "z = 1\n")
 rc, out = proj(r14, "chunk", "done", "--milestone", "m1", "--id", "c2", "--commit", "--verified")
-check("(i14) last chunk: close verdict, no compact line",
-      out.startswith("COMMITTED:") and "all chunks done" in out and "Compact: " not in out, out)
+check("(i14) last chunk: close verdict, no clear line",
+      out.startswith("COMMITTED:") and "all chunks done" in out and "Clear: " not in out, out)
 r14b = make_repo("ac-i14b")
 add_chunk(r14b)
 start(r14b)

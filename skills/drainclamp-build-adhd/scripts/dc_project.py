@@ -1590,7 +1590,7 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--host", default=None,
                    help="claude, codex, ...: picks the PURGE resume line (default: detected)")
     d.add_argument("--commit", action="store_true",
-                   help="auto-commit the step first (as `commit`), then tick, boundary, compact line")
+                   help="auto-commit the step first (as `commit`), then tick, boundary, clear line")
     d.add_argument("--verified", action="store_true", help="with --commit: as `commit --verified`")
     d.add_argument("--trailer", action="append", default=[], help="with --commit: as `commit`")
     d.add_argument("--subject", default="", help="with --commit: as `commit`")
@@ -1824,7 +1824,7 @@ def main() -> int:
                            "commit", "verified", "trailer", "subject", "paths")}
     committed = op == "chunk.done" and args.commit
     if committed:
-        # One end-of-step call: commit, tick, boundary, compact line (phase4 order).
+        # One end-of-step call: commit, tick, boundary, clear line (phase4 order).
         lines = commit_step(root, args.milestone, args.id, args.verified, args.trailer,
                             args.subject, _targets(args.paths), args.home)
         print("\n".join(lines))
