@@ -531,6 +531,28 @@ check("(r150) sidecar error: one not-ticked line",
       len(got150) == 1 and got150[0].startswith("TODOS: not ticked (") and "sidecar locked" in got150[0]
       and "dc_project.py todo done" in got150[0], str(got150))
 
+# --- 1.21.4: a glob walks only the folder it names, never worktrees, modules or build caches ---
+walk = newrepo()
+for rel in ("src/a.py", "src/deep/b.py", "src/c.txt", "other/d.py", "top.py", ".worktrees/w/src/a.py",
+            "node_modules/m/x.py", "crate/target/debug/y.py", "crate/target/CACHEDIR.TAG", "crate/z.py"):
+    (walk / rel).parent.mkdir(parents=True, exist_ok=True)
+    (walk / rel).write_text("x", encoding="utf-8")
+
+
+def got_of(*entries):
+    members, unresolved, escaped = dc_state.expand(list(entries), walk)
+    return sorted(members), unresolved, escaped
+
+
+check("(1.21.4) glob in a folder, any depth", got_of("src/**")[0] == ["src/a.py", "src/c.txt", "src/deep/b.py"], str(got_of("src/**")))
+check("(1.21.4) glob below a wildcard folder", got_of("src/*/b.py")[0] == ["src/deep/b.py"], str(got_of("src/*/b.py")))
+check("(1.21.4) root glob leaves out worktrees, modules and caches",
+      got_of("*.py")[0] == ["crate/z.py", "other/d.py", "src/a.py", "src/deep/b.py", "top.py"], str(got_of("*.py")))
+check("(1.21.4) a folder target leaves out the cache below it", got_of("crate")[0] == ["crate/z.py"], str(got_of("crate")))
+check("(1.21.4) a cache named itself is still read", "crate/target/debug/y.py" in got_of("crate/target")[0], str(got_of("crate/target")))
+check("(1.21.4) nothing there is unresolved", got_of("nothing/**") == ([], ["nothing/**"], []), str(got_of("nothing/**")))
+check("(1.21.4) outside stays outside", got_of("../x") == ([], [], ["../x"]) and got_of("../*.py")[1] == ["../*.py"], str(got_of("../x", "../*.py")))
+
 print()
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)

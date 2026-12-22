@@ -160,7 +160,8 @@ Independent chunks build in parallel on their own worktrees. You plan, brief, me
    batch as below, or pass `--sequential "<reason>"` (no subagents, the user said so); the
    reason is recorded once per milestone. `SEQUENTIAL: <reason>` means build in order.
    Chunks under `then in order after the merge:` wait and are built in order once the batch is merged.
-3. At most 4 builders. Brief each with `dc_project.py brief --milestone <m> --chunk <c>`.
+3. At most 8 builders. Brief each with `dc_project.py brief --milestone <m> --chunk <c>`.
+   Heavy commands (full suites, compiles) take turns, two at a time; one builder, one chunk.
 4. Use host subagents with worktree isolation. A repo outside the host folder: make
    `<repo>/.worktrees/<project>-<chunk>` by hand and remove it after merge.
 5. Builder commits stay local on `dc/*`; the push gate refuses them. Over budget: stop, report.
