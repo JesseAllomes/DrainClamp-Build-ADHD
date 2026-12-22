@@ -521,6 +521,32 @@ def normalise(path: str, root: Path) -> str | None:
     return text.lower() if sys.platform == "win32" else text
 
 
+# Never a chunk's targets, and big: walking them made one `chunk done` take minutes in a repo with many worktrees.
+WALK_SKIP = {".git", ".hg", ".worktrees", "node_modules", ".venv", "__pycache__", ".svelte-kit"}
+WALK_MARK = {"CACHEDIR.TAG", "pyvenv.cfg"}  # a file that marks a build cache (cargo, pytest) or a virtual environment
+
+
+def files_under(base: Path):
+    """Every file below `base`, without WALK_SKIP folders and marked caches (base itself may be one)."""
+    for folder, dirs, names in os.walk(base):
+        if WALK_MARK & set(names) and Path(folder) != Path(base):
+            dirs[:] = []
+            continue
+        dirs[:] = [d for d in dirs if d not in WALK_SKIP]
+        for name in names:
+            yield Path(folder) / name
+
+
+def glob_base(raw: str, root: Path) -> Path:
+    """The deepest folder a glob names before its first wildcard, inside the root; else the root."""
+    fixed = []
+    for part in raw.split("/")[:-1]:
+        if GLOB_CHARS & set(part) or part in ("", ".", "..") or ":" in part:
+            break
+        fixed.append(part)
+    return root.joinpath(*fixed)
+
+
 def expand(entries: list[str], root: Path) -> tuple[set[str], list[str], list[str]]:
     """Return (members, unresolved patterns, escaped paths).
 
@@ -538,9 +564,8 @@ def expand(entries: list[str], root: Path) -> tuple[set[str], list[str], list[st
         if GLOB_CHARS & set(raw):
             hits = {
                 norm
-                for candidate in root.rglob("*")
-                if candidate.is_file()
-                and fnmatch.fnmatch(
+                for candidate in files_under(glob_base(raw, root))
+                if fnmatch.fnmatch(
                     candidate.relative_to(root).as_posix(), raw
                 )
                 and (norm := normalise(candidate.relative_to(root).as_posix(), root))
@@ -558,9 +583,8 @@ def expand(entries: list[str], root: Path) -> tuple[set[str], list[str], list[st
         if target.is_dir():
             hits = {
                 n
-                for child in target.rglob("*")
-                if child.is_file()
-                and (n := normalise(child.relative_to(root).as_posix(), root))
+                for child in files_under(target)
+                if (n := normalise(child.relative_to(root).as_posix(), root))
             }
             if hits:
                 members |= hits
@@ -857,7 +881,7 @@ def log_id(sentence: str, when: str) -> str:
 def find_agents_files(root: Path) -> list[Path]:
     """Repository-scoped AGENTS.md candidates, nearest first."""
     found = [root / "AGENTS.md"] if (root / "AGENTS.md").exists() else []
-    for path in sorted(root.rglob("AGENTS.md")):
+    for path in sorted(p for p in files_under(root) if p.name == "AGENTS.md"):
         if path == root / "AGENTS.md":
             continue
         rel = path.relative_to(root).parts

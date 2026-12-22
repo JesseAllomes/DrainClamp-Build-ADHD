@@ -123,12 +123,12 @@ rc, out = add(r5, "x", "--deps", "c7")
 check("unknown dep is an error", rc != 0 and "c7" in out, out)
 
 r6 = make_repo("many")
-for n in range(6):
+for n in range(10):
     add(r6, f"p{n}", "--targets", f"f{n}.py", "--size", "medium", "--parallel", "yes", "--why", "x")
 rc, out = fan(r6)
-check("at most four builders, the rest after the merge",
-      out.splitlines()[0].startswith("PARALLEL: c1, c2, c3, c4 ") and len(out.splitlines()) == 6
-      and out.splitlines()[-1] == "  then in order after the merge: c5, c6", out)
+check("at most eight builders, the rest after the merge",
+      out.splitlines()[0].startswith("PARALLEL: c1, c2, c3, c4, c5, c6, c7, c8 ") and len(out.splitlines()) == 10
+      and out.splitlines()[-1] == "  then in order after the merge: c9, c10", out)
 
 r8 = make_repo("mixed")
 add(r8, "one", "--targets", "a.py", "--size", "medium", "--parallel", "yes", "--why", "x")

@@ -2,7 +2,7 @@
   "version": 1,
   "plugins": {
     "drainclamp-build-adhd": {
-      "version": "1.21.3",
+      "version": "1.21.4",
       "components": {
         "skills": [
           {

@@ -510,7 +510,7 @@ def apply_op(data: dict, root: Path, op: str, a: dict, now: datetime | None = No
 # -- conductor build: chunk flags, fan-out test, builder brief, merge order -----
 
 SIZES = ("small", "medium", "large")
-MAX_BUILDERS = 4
+MAX_BUILDERS = 8
 
 
 def _fanout_fields(a: dict, siblings: list[dict]) -> dict:
