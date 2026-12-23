@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """dc_run.py - run one full check: queued, time-limited and measured.
 
-  run [--timeout S] [--max-wait S] -- <argv...>
+  run [--timeout S] [--max-wait S] [--record ID --digest D [--final]] -- <argv...>
       Exit 0 pass, 2 failed (the command's code is printed), 4 refused argument,
       5 time limit, 6 NOT RUN. The last line is
       `DCRUN: exit N, waited Xs, ran Ys, processes P`.
+      Lint, type checks, pytest on 1 or 2 test files and a selftest `--only` of
+      1 or 2 suites are quick and take no place, unless they last took over 120 s.
+      --record saves pass or fail for that DC:VERIFY entry, if the digest, the
+      argv and the folder are the entry's own.
   wait [-t S] FILE[=TEXT]...
       One process that looks every 15 s until every file holds its text
       (default `DCRUN: exit`). Exit 0 all found, 5 time up.
@@ -24,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -65,6 +70,13 @@ PASS, FAIL, TIMEOUT, NOT_RUN = "PASS", "FAIL", "TIMEOUT", "NOT-RUN"
 EXIT_FOR = {PASS: _dcio.EXIT_OK, FAIL: _dcio.EXIT_CHECK_FAILED,
             TIMEOUT: _dcio.EXIT_TIMEOUT, NOT_RUN: _dcio.EXIT_NO_CHECKS}
 CMD_META = set('&|<>^%!"\r\n')  # cmd.exe reads these even in an argument list
+
+SLOW_SECONDS = 120.0  # a command that last took longer is full
+DURATIONS = "durations.json"  # only the slow commands, beside the queue
+PYTHON = re.compile(r"python(\d+(\.\d+)?)?|py")
+PYTHON_FLAGS = {"-B", "-E", "-I", "-O", "-u"}
+PYTEST_FLAGS = re.compile(r"-[qvxsl]+|--(quiet|verbose|exitfirst|no-header|strict-markers)|--(tb|maxfail|color)=.*")
+CHANGES_OR_STAYS = {"-w", "--watch", "-b", "--build", "--unsafe-fixes"}  # a lint with one is full
 
 
 class Result(NamedTuple):
@@ -135,6 +147,127 @@ def _resolve(argv: list[str], cwd: str, env: dict) -> list[str] | None:
             raise DcError(f"{name!r} is a batch file, and an argument holds a character "
                           "cmd.exe would read as its own", _dcio.EXIT_UNSAFE_COMMAND)
     return [found, *argv[1:]]
+
+
+# -- quick or full ------------------------------------------------------------
+
+def _program(argv: list[str]) -> str:
+    """argv[0] without its folder and Windows suffix, lowercased."""
+    name = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return re.sub(r"\.(exe|cmd|bat|ps1)$", "", name)
+
+
+def _quick_lint(tool: str, args: list[str]) -> bool:
+    if any(a in CHANGES_OR_STAYS or a.startswith("--fix") for a in args):
+        return False
+    if tool == "ruff":
+        return args[:1] == ["check"] or (args[:1] == ["format"] and "--check" in args)
+    if tool == "black":
+        return "--check" in args
+    if tool == "tsc":
+        return "--noEmit" in args
+    if tool == "gofmt":
+        return "-l" in args
+    return tool in ("eslint", "flake8", "mypy", "pylint", "pyright")
+
+
+def _quick_pytest(args: list[str], cwd: str) -> bool:
+    """1 or 2 existing test files and only options that are known; anything else is full."""
+    files, words = 0, iter(args)
+    for word in words:
+        if word in ("-k", "-m"):
+            if next(words, None) is None:
+                return False
+        elif word == "-p":
+            if not next(words, "").startswith("no:"):
+                return False
+        elif not PYTEST_FLAGS.fullmatch(word):
+            path = Path(cwd, word)
+            if (word.startswith("-") or path.suffix != ".py" or path.name == "__init__.py"
+                    or not path.is_file()):
+                return False
+            files += 1
+    return 1 <= files <= 2
+
+
+def _quick_selftest(script: str, args: list[str], cwd: str) -> bool:
+    """`--only` matching 1 or 2 of the suites beside that script."""
+    only, words = None, iter(args)
+    for word in words:
+        if word == "--only":
+            only = next(words, None)
+        elif word.startswith("--only="):
+            only = word[len("--only="):]
+        elif word == "--jobs":
+            next(words, None)
+        elif not word.startswith("--jobs="):
+            return False
+    if not only:
+        return False
+    parents = Path(cwd, script).resolve().parents
+    if len(parents) < 4:
+        return False
+    return 1 <= sum(only in s.stem for s in (parents[3] / "tests").glob("t_*.py")) <= 2
+
+
+def _duration_key(argv: list[str], cwd: str | Path) -> str:
+    """A hash, so that no command line or folder is kept."""
+    where = os.path.normcase(os.path.abspath(cwd))
+    return hashlib.sha256(json.dumps([_program(argv), argv[1:], where]).encode("utf-8")).hexdigest()[:16]
+
+
+def _durations() -> dict:
+    """Seconds of the slow commands. A file that can't be read says nothing."""
+    try:
+        data = json.loads((base_dir() / DURATIONS).read_text(encoding="utf-8"))
+        return {k: v for k, v in data.items() if isinstance(v, (int, float))}
+    except (OSError, ValueError, RecursionError, AttributeError):
+        return {}
+
+
+def _note_time(argv: list[str], cwd: str, result: Result) -> None:
+    """Keep a slow run; forget it when it passes fast. Never changes the run's result."""
+    slow = result.ran > SLOW_SECONDS
+    if result.status == NOT_RUN or not (slow or result.status == PASS):
+        return
+    key = _duration_key(argv, cwd)
+    if not slow and key not in _durations():
+        return
+    with contextlib.suppress(OSError, ValueError, DcError):
+        if settings()["classic"]:
+            return
+        base_dir().mkdir(parents=True, exist_ok=True)
+        with _gate(base_dir()):
+            found = _durations()
+            if slow:
+                found[key] = round(result.ran, 1)
+            else:
+                found.pop(key, None)
+            _dcio.atomic_write(base_dir() / DURATIONS, json.dumps(found) + "\n")
+
+
+def is_quick(argv: list[str], cwd: str | Path) -> bool:
+    """May this run skip the queue? Only what is read for certain, else full."""
+    cwd = os.path.abspath(cwd)
+    tool, args = _program(argv), list(argv[1:])
+    if PYTHON.fullmatch(tool):
+        while args and args[0] in PYTHON_FLAGS:
+            args = args[1:]
+        if args[:1] == ["-m"] and len(args) > 1:
+            tool, args = args[1], args[2:]
+        elif args and Path(args[0]).name == "dc_selftest.py":
+            tool, args = "selftest", args
+        else:
+            return False
+    elif tool == "npx" and args[:1] in (["eslint"], ["tsc"]):
+        tool, args = args[0], args[1:]
+    if tool == "pytest":
+        quick = _quick_pytest(args, cwd)
+    elif tool == "selftest":
+        quick = _quick_selftest(args[0], args[1:], cwd)
+    else:
+        quick = _quick_lint(tool, args)
+    return quick and _duration_key(argv, cwd) not in _durations()
 
 
 # -- the queue ----------------------------------------------------------------
@@ -678,9 +811,11 @@ def execute(argv: list[str], cwd: str | Path | None = None, env: dict | None = N
         return Result(FAIL, None, 0.0, 0.0, NONE_STARTED, f"command not found: {argv[0]}")
     host = _Host(env)  # before the queue, so a session that ends during the wait starts nothing
     try:
-        return _take_turn(argv, resolved, cwd, env, timeout, max_wait, quick, host)
+        result = _take_turn(argv, resolved, cwd, env, timeout, max_wait, quick, host)
     finally:
         host.close()
+    _note_time(argv, cwd, result)
+    return result
 
 
 def _take_turn(argv: list[str], resolved: list[str], cwd: str, env: dict, timeout: float,
@@ -721,17 +856,75 @@ def _seconds(text: str) -> float:
     return value
 
 
+class _Record:
+    """The DC:VERIFY entry a run is for. Refuses unless the run is that entry's own."""
+
+    def __init__(self, entry_id: str | None, digest: str | None, final: bool, argv: list[str]):
+        import dc_verify  # here: dc_verify imports this module
+        self.verify, self.id, self.final = dc_verify, entry_id, final
+        try:
+            if not entry_id or not digest:
+                raise DcError("--record and --digest go together")
+            self.root = _dcio.project_root(None)
+            entries = {e["id"]: e for e in dc_verify.stored_entries(self.root)}
+            entry = entries.get(entry_id)
+            if entry is None:
+                raise DcError(f"no DC:VERIFY entry with id '{entry_id}'")
+            self.digest = dc_verify.digest_for(entry["argv"], entry.get("cwd", "."))
+            if digest != self.digest:
+                raise DcError(f"digest mismatch for '{entry_id}': got {digest}, entry hashes to {self.digest}")
+            if argv != entry["argv"]:
+                raise DcError(f"the command after -- is not the argv of entry '{entry_id}'")
+            if _dcio.resolve_cwd(entry.get("cwd", "."), self.root) != Path.cwd().resolve():
+                raise DcError(f"run it from the folder of entry '{entry_id}': {entry.get('cwd', '.')}")
+            self.agent = _dcio.agent_dir(self.root)
+        except (DcError, OSError, ValueError) as exc:
+            raise DcError(f"{exc}; nothing was run or recorded", _dcio.EXIT_UNSAFE_COMMAND) from exc
+
+    def start(self) -> None:
+        """An older result goes now, so a run that is stopped or killed leaves no pass."""
+        self.verify.save_record(self.agent, self.id, self.digest, "not-run", "")
+        self.before = self.verify.tree_fingerprint(self.root)
+
+    def save(self, result: Result) -> None:
+        status = {PASS: "pass", FAIL: "fail", TIMEOUT: "fail"}.get(result.status, "not-run")
+        tree = self.verify.tree_fingerprint(self.root)
+        if tree != self.before:
+            _say("the tree changed while it ran (or while it waited), so no pass is saved")
+            status, tree = "not-run" if status == "pass" else status, None
+        log, fail = "", ""
+        if status == "not-run":
+            tree = None  # a record with no tree is neither a pass nor a fail
+        else:
+            path = self.agent / f"dcrun-{re.sub(r'[^A-Za-z0-9_-]', '_', self.id)}.log"
+            _dcio.atomic_write(path, result.output + "\n")
+            log = str(path)
+            if status == "fail":
+                fail = self.verify.fail_hash(self.verify.log_failure(path))
+        self.verify.save_record(self.agent, self.id, self.digest, status, log, tree, fail, self.final)
+        _say(f"recorded {self.id}: {status}")
+
+
 def cmd_run(args, argv: list[str]) -> int:
+    result = None
     try:
-        result = execute(argv, timeout=args.timeout, max_wait=args.max_wait)
-    except DcError as exc:
+        record = None
+        if args.record is not None or args.digest is not None:
+            record = _Record(args.record, args.digest, args.final, argv)
+            record.start()
+        result = execute(argv, timeout=args.timeout, max_wait=args.max_wait,
+                         quick=is_quick(argv, os.getcwd()))
+        if result.output.strip():
+            print(result.output.rstrip("\n"))
+        if result.status == FAIL and result.code is not None:
+            print(f"DCRUN: command failed with code {result.code}")
+        if record:
+            record.save(result)
+    except (DcError, OSError) as exc:
+        code = getattr(exc, "code", _dcio.EXIT_CHECK_FAILED)
         print(f"DRAINCLAMP: {exc}", file=sys.stderr, flush=True)
-        print(_summary(exc.code), flush=True)  # `wait` looks for this line, so it is always there
-        return exc.code
-    if result.output.strip():
-        print(result.output.rstrip("\n"))
-    if result.status == FAIL and result.code is not None:
-        print(f"DCRUN: command failed with code {result.code}")
+        print(_summary(code, result), flush=True)  # `wait` looks for this line, so it is always there
+        return code
     code = EXIT_FOR[result.status]
     print(_summary(code, result), flush=True)
     return code
@@ -775,6 +968,9 @@ def main() -> int:
                      help="time limit in seconds, the queue wait outside it")
     run.add_argument("--max-wait", type=_seconds, default=DEFAULT_MAX_WAIT,
                      help="longest wait for a turn, then NOT RUN")
+    run.add_argument("--record", metavar="ID", help="save the result for this DC:VERIFY entry")
+    run.add_argument("--digest", help="the digest issued with the APPROVAL-REQUIRED record")
+    run.add_argument("--final", action="store_true", help="mark that record as made by a final run")
     wait = sub.add_parser("wait", help="wait for the last line of runs in the background")
     wait.add_argument("-t", "--time", type=_seconds, default=DEFAULT_WAIT, help="time limit in seconds")
     wait.add_argument("--every", type=_seconds, default=LOOK_SECONDS, help="seconds between looks")

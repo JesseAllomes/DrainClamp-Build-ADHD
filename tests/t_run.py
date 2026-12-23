@@ -17,6 +17,8 @@ SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "drainclamp-build-
 RUN = SCRIPTS / "dc_run.py"
 sys.path.insert(0, str(SCRIPTS))
 import dc_run  # noqa: E402
+import dc_testrepo  # noqa: E402
+import dc_verify  # noqa: E402
 
 fails = []
 tmp = Path(tempfile.mkdtemp(prefix="dcruntest-")).resolve()
@@ -679,8 +681,202 @@ def two_in_one():
     check("each run has its own result and count", got == [["TIMEOUT", count], ["PASS", count]], got)
 
 
+CHECK = """import pathlib, sys, time
+mode = pathlib.Path('.agent/mode').read_text() if pathlib.Path('.agent/mode').exists() else 'pass'
+pathlib.Path('.agent').mkdir(exist_ok=True)
+pathlib.Path('.agent/ran').write_text(mode)
+if mode == 'sleep':
+    time.sleep(8)
+if mode == 'touch':
+    pathlib.Path('new.txt').write_text('changed while running')
+if mode == 'fail':
+    print('FAILED test_x - boom')
+    sys.exit(1)
+"""
+
+
+def records():
+    c = Case("record")
+    root = c.folder = dc_testrepo.copy(c.dir / "repo", files={"check.py": CHECK, "sub/a.txt": "a"})
+    argv = [sys.executable, "-B", "check.py"]
+    entries = c.dir / "verify.json"
+    entries.write_text(json.dumps([{"id": "custom", "argv": argv, "cwd": ".", "tier": "milestone"}]),
+                       encoding="utf-8")
+    subprocess.run([sys.executable, "-B", str(SCRIPTS / "dc_state.py"), "--root", str(root),
+                    "--set", "VERIFY", "--file", str(entries)], check=True, capture_output=True, env=c.env())
+    agent = root / ".agent"
+    digest = dc_verify.digest_for(argv, ".")
+    opts = ("--record", "custom", "--digest", digest)
+    stored = lambda: dc_verify.load_records(agent).get("custom", {})
+
+    def run(mode, *more, command=argv, options=opts):
+        (agent / "mode").write_text(mode, encoding="utf-8")
+        (agent / "ran").unlink(missing_ok=True)
+        return c.run(command, *options, *more)
+
+    def refused(name, **how):
+        code, out = run("pass", **how)
+        check(f"--record {name}: exit 4, nothing started or recorded",
+              code == 4 and last(out).startswith("DCRUN: exit 4,") and not (agent / "ran").exists()
+              and not stored(), (code, out))
+
+    refused("with a wrong digest", options=("--record", "custom", "--digest", "sha256:deadbeefdead"))
+    refused("without --digest", options=("--record", "custom"))
+    refused("with an unknown id", options=("--record", "nope", "--digest", digest))
+    refused("with another argv", command=argv + ["extra"])
+    c.folder = root / "sub"
+    refused("from another folder", command=[sys.executable, "-B", "../check.py"])
+    refused("from another folder, same argv")
+    c.folder = root
+
+    code, out = run("pass")
+    got = stored()
+    check("a pass is saved from the exit code, for this tree, with the usual keys only",
+          code == 0 and got.get("status") == "pass" and got.get("tree") == dc_verify.tree_fingerprint(root)
+          and set(got) == {"digest", "tree", "status", "when", "log"}, (code, out, got))
+    verify = lambda: subprocess.run(
+        [sys.executable, "-B", str(SCRIPTS / "dc_verify.py"), "--root", str(root), "--tier", "milestone",
+         "--allow-no-state"], capture_output=True, text=True, env=c.env())
+    got = verify()
+    check("dc_verify takes that record", got.returncode == 0 and "host-approved record" in got.stdout,
+          got.stdout)
+
+    code, out = run("pass", "--final")
+    dc_verify.save_record(agent, "other", "d", "pass", "")
+    check("--final marks the record, and a later save keeps the mark",
+          code == 0 and stored().get("final") is True
+          and "final" not in dc_verify.load_records(agent)["other"], (code, out, stored()))
+
+    code, out = run("fail")
+    got = stored()
+    check("a fail is saved from the exit code, with its failure and log",
+          code == 2 and got.get("status") == "fail" and got.get("fail") and got.get("log"), (code, out, got))
+
+    run("pass")
+    code, out = run("sleep", "--timeout", "1")
+    check("a time limit leaves no pass behind", code == 5 and stored().get("status") == "fail",
+          (code, out, stored()))
+
+    run("pass")
+    holder = c.start("hold", c.job("h"))
+    c.seen("start h")
+    code, out = run("pass", "--max-wait", "0.3")
+    got = stored()
+    check("NOT RUN leaves no pass behind", code == 6 and got.get("status") == "not-run"
+          and got.get("tree") is None and not (agent / "ran").exists(), (code, out, got))
+    c.go("h")
+    c.finish(holder)
+    got = verify()
+    check("dc_verify then asks for the run again", got.returncode == 4
+          and dc_verify.APPROVAL in got.stdout, got.stdout)
+
+    code, out = run("touch")
+    got = stored()
+    check("a tree that changed while it ran saves no pass, and says so",
+          code == 0 and got.get("status") != "pass" and "changed while it ran" in out, (code, out, got))
+
+
+def quick():
+    c = Case("isquick")
+    f = c.folder
+    for name in ("t_a.py", "t_b.py", "t_c.py", "d/__init__.py", "repo/tests/t_one.py",
+                 "repo/tests/t_two.py", "repo/tests/t_twin.py", "repo/skills/s/scripts/dc_selftest.py"):
+        (f / name).parent.mkdir(parents=True, exist_ok=True)
+        (f / name).write_text("", encoding="utf-8")
+    os.environ["DC_QUEUE_DIR"] = str(c.queue)
+    py = [sys.executable, "-B", "-m", "pytest"]
+    self_ = [sys.executable, "-B", "repo/skills/s/scripts/dc_selftest.py"]
+    yes = [["ruff", "check", "."], ["ruff", "format", "--check"], ["black", "--check", "."],
+           ["mypy", "src"], ["npx", "eslint", "src"], ["tsc", "--noEmit"], ["gofmt", "-l", "."],
+           [sys.executable, "-m", "mypy", "."], ["pytest", "t_a.py"], py + ["-q", "t_a.py", "t_b.py"],
+           ["pytest", "-k", "x", "--tb=short", "-p", "no:cacheprovider", "t_a.py"],
+           self_ + ["--only", "one"], self_ + ["--only=tw", "--jobs", "2"]]
+    no = [["pytest"], py, ["pytest", "t_a.py", "t_b.py", "t_c.py"], ["pytest", "missing.py"],
+          ["pytest", "d"], ["pytest", "d/__init__.py"], ["pytest", "t_a.py::test_x"], ["pytest", "-k", "x"],
+          ["pytest", "--rootdir", "d", "t_a.py"], ["pytest", "-n", "4", "t_a.py"], ["pytest", "t_a.py", "-k"],
+          ["ruff", "check", "--fix"], ["ruff", "format", "."], ["black", "."], ["tsc"],
+          ["tsc", "--noEmit", "--watch"], ["eslint", "--fix"], ["gofmt", "-l", "-w", "."],
+          [sys.executable, "t_a.py"], [sys.executable, "-c", "pass"], ["npm", "test"],
+          self_, self_ + ["--only", "t"], self_ + ["--only", "nothing"], self_ + ["--only", "one", "--keep", "-x"]]
+    wrong = [a for a in yes if not dc_run.is_quick(a, str(f))]
+    check("lint, type checks, up to 2 pytest files and 2 suites are quick", not wrong, wrong)
+    wrong = [a for a in no if dc_run.is_quick(a, str(f))]
+    check("everything else is full", not wrong, wrong)
+
+    argv = ["pytest", "t_a.py"]
+    note = lambda status, ran, a=argv: dc_run._note_time(a, str(f), dc_run.Result(status, 0, 0.0, ran, 1, ""))
+    note("PASS", 500.0)
+    check("a slow last run makes it full, for this folder only",
+          not dc_run.is_quick(argv, str(f)) and dc_run.is_quick(["ruff", "check", "."], str(f)))
+    check("the program's path does not change which command it is",
+          not dc_run.is_quick([str(f / "bin" / "pytest.exe"), "t_a.py"], str(f)))
+    note("FAIL", 1.0)
+    note("NOT-RUN", 1.0)
+    check("a short fail or NOT RUN does not clear it", not dc_run.is_quick(argv, str(f)))
+    note("PASS", 1.0)
+    check("a short pass does", dc_run.is_quick(argv, str(f)))
+    note("TIMEOUT", 500.0)
+    check("a slow time limit counts too", not dc_run.is_quick(argv, str(f)))
+    path = c.queue / "durations.json"
+    for text in ("{", "[1]", '{"a": "b"}'):
+        path.write_text(text, encoding="utf-8")
+        check(f"a broken durations file {text} is unknown", dc_run.is_quick(argv, str(f)))
+    note("PASS", 500.0)
+    check("and the next slow run writes a good one", not dc_run.is_quick(argv, str(f)))
+
+    path.unlink()
+    real, dc_run.SLOW_SECONDS = dc_run.SLOW_SECONDS, 0.0
+    try:
+        command = [sys.executable, "-c", "pass"]
+        dc_run.execute(command, cwd=f, quick=True)
+        check("execute() notes how long a run took", len(json.loads(path.read_text())) == 1)
+        path.unlink()
+        (c.queue / "run.json").write_text('{"classic": true}', encoding="utf-8")
+        dc_run.execute(command, cwd=f)
+        check("classic keeps no durations", not path.exists())
+    finally:
+        dc_run.SLOW_SECONDS = real
+    os.environ.pop("DC_QUEUE_DIR")
+
+    writer = c.dir / "writer.py"
+    writer.write_text("import sys\nsys.path.insert(0, sys.argv[1])\nimport dc_run\n"
+                      "for i in range(8):\n    dc_run._note_time(['x', sys.argv[2], str(i)], '.', "
+                      "dc_run.Result('PASS', 0, 0.0, 500.0, 1, ''))\n", encoding="utf-8")
+    path.unlink(missing_ok=True)
+    (c.queue / "run.json").write_text("{}", encoding="utf-8")
+    both = [subprocess.Popen([sys.executable, "-B", str(writer), str(SCRIPTS), str(n)], env=c.env(),
+                             cwd=str(c.dir)) for n in range(4)]
+    started.extend(both)
+    codes = [p.wait(30) for p in both]
+    check("runs writing durations at once lose nothing",
+          codes == [0] * 4 and len(json.loads(path.read_text())) == 32, codes)
+
+
+def quick_while_held():
+    c = Case("held")
+    bin_dir = c.dir / "bin"
+    bin_dir.mkdir()
+    if os.name == "nt":
+        (bin_dir / "pytest.cmd").write_bytes(b"@echo fake pytest ran\r\n")
+    else:
+        (bin_dir / "pytest").write_bytes(b"#!/bin/sh\necho fake pytest ran\n")
+        (bin_dir / "pytest").chmod(0o755)
+    for name in ("t_a.py", "t_b.py", "t_c.py"):
+        (c.folder / name).write_text("", encoding="utf-8")
+    path = str(bin_dir) + os.pathsep + os.environ["PATH"]
+    holder = c.start("a", c.job("a"))
+    c.seen("start a")
+    code, out = c.run(["pytest", "t_a.py"], "--max-wait", "1", PATH=path)
+    check("a quick run starts while the only place is held, without a wait",
+          code == 0 and "fake pytest ran" in out and "waited 0.0s" in out and holder.poll() is None, (code, out))
+    code, out = c.run(["pytest", "t_a.py", "t_b.py", "t_c.py"], "--max-wait", "1", PATH=path)
+    check("a full one still waits its turn", code == 6 and "fake pytest ran" not in out, (code, out))
+    c.go("a")
+    c.finish(holder)
+
+
 try:
-    for part in (basics, settings, turns, two_places, killed_holder, never_a_turn, memory, way_back, waiting,
+    for part in (records, quick, quick_while_held, basics, settings, turns, two_places, killed_holder, never_a_turn, memory, way_back, waiting,
                  replaced, reused_id, cleanup, counting, two_in_one):
         part()
 finally:
