@@ -457,7 +457,14 @@ check("final fail then milestone pass: the Gate 6 packet refuses and names final
 rc, out = commit_under(red)
 check("final fail then milestone pass: the commit refuses",
       "not verified: it failed" in out and head_of(red) == tip, out)
-check("the commit names the tier that clears it", "run dc_verify.py --tier final, or pass" in out, out)
+check("the commit names the tier that clears it, and offers no --verified",
+      "run dc_verify.py --tier final again" in out and "--verified" not in out, out)
+rc, out = commit_under(red, "--verified")
+check("commit --verified does not get round a failed final on these files",
+      "not verified: it failed" in out and head_of(red) == tip, out)
+rc, out = proj(red, "chunk", "done", "--milestone", "m1", "--id", "c1", "--commit", "--verified")
+check("chunk done --commit --verified does not either, and leaves the chunk open",
+      "not verified: it failed" in out and head_of(red) == tip and "m1/c1 not ticked" in out, out)
 data = json.loads((red / ".agent" / "verify-records.json").read_text(encoding="utf-8"))
 data["tier:final"]["digest"] = "another DC:VERIFY"
 records(red, raw=json.dumps(data))

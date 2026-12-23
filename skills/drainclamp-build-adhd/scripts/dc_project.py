@@ -1117,12 +1117,16 @@ def commit_step(root: Path, mid: str, cid: str = "", verified: bool = False,
     hold = dc_verify.record_hold(root)
     if hold:  # --verified does not get round it, and only the hold's own way out clears it
         return [f"NOT COMMITTED: {hold}"]
-    if not verified:
-        import dc_review  # deferred: dc_review imports this module
-        vouched, why = dc_review.tier_record(root)
-        if not vouched:
+    import dc_review  # deferred: dc_review imports this module
+    vouched, why = dc_review.tier_record(root)
+    if not vouched:
+        failed = dc_review.failed_tier(root)
+        if failed:  # a recorded fail on these very files: --verified does not get round it either
             return [f"NOT COMMITTED: the step's DC:VERIFY tier is not verified: {why}; "
-                    f"run dc_verify.py --tier {dc_review.failed_tier(root) or 'fast'}, or pass --verified only after it passes"]
+                    f"run dc_verify.py --tier {failed} again"]
+        if not verified:
+            return [f"NOT COMMITTED: the step's DC:VERIFY tier is not verified: {why}; "
+                    "run dc_verify.py --tier fast, or pass --verified only after it passes"]
     chunk = _find(data["chunks"].get(mid, []), cid, f"chunk in {mid}") if cid else None
     snap = (chunk or {}).get("start") if cid else (data.get("milestone_start") or {}).get(mid)
     if not isinstance(snap, dict):

@@ -408,36 +408,16 @@ py -3 -B skills/drainclamp-build-adhd/scripts/dc_selftest.py               # the
 py -3 -B skills/drainclamp-build-adhd/scripts/dc_selftest.py --materialise # fixtures only
 ```
 
-Or one suite at a time:
+Or one suite at a time. Every `tests/t_*.py` runs on its own, and its first lines say what it covers:
 
 ```powershell
-py -3 -B tests/t_dcio.py       # atomicity, locking, PID liveness
-py -3 -B tests/t_sandbox.py    # argv, cwd containment, timeouts, normalisation
-py -3 -B tests/t_state.py      # schema v1, purge calculus
-py -3 -B tests/t_archive.py    # log rollover, crash recovery, promotion
-py -3 -B tests/t_map.py        # ast + regex index, cache, verdicts, paging
-py -3 -B tests/t_chunk.py      # ambiguity refusal, read sizing
-py -3 -B tests/t_audit.py      # freshness test, rollups, dead-code candidates
 py -3 -B tests/t_verify.py     # allowlist, verdict rules, approval handoff, stale records
-py -3 -B tests/t_gatestate.py  # verification refuses to run against no plan
-py -3 -B tests/t_deps.py       # milestone dependencies pick the next row
-py -3 -B tests/t_stale.py      # a returning writer cannot erase what landed
-py -3 -B tests/t_session.py    # registry and the Gate S menu
-py -3 -B tests/t_project.py    # sidecar: chunks, errors, to-dos, time, capsule
-py -3 -B tests/t_lifecycle.py  # create from a charter, complete, reopen (functions and CLI)
-py -3 -B tests/t_tokens.py     # token buckets, dedupe, chunk attribution, no text leaks
-py -3 -B tests/t_identity.py   # the checkout agrees about its own name
-py -3 -B tests/t_structure.py  # the layout install and forks assume
-py -3 -B tests/t_install.py    # ownership, refusal, never deleting the checkout
-py -3 -B tests/t_selftest.py   # the fixtures themselves
-py -3 -B tests/t_review.py     # Gate 6: packet, citations, merge, suppression, cap, scope, guard
-py -3 -B tests/t_review_feed.py # the review block project-board reads
-py -3 -B tests/t_review_e2e.py  # a live Gate 6 run (real agents) replayed: 3 planted defects, 1 decoy
-py -3 -B tests/t_skeleton.py   # one change through the core gates
-py -3 -B tests/t_group.py      # group repos: project root, scoped git, menu, siblings, overview
+py -3 -B tests/t_run.py        # dc_run.py: the queue, time limits, nothing left running
+py -3 -B tests/t_reuse.py      # when an earlier pass may stand in, and when it may not
+py -3 -B skills/drainclamp-build-adhd/scripts/dc_selftest.py --only t_review   # the suites whose name matches
 ```
 
-23 test suites, no third-party runner. Fixtures are generated, never hand-edited:
+44 test suites, no third-party runner. Fixtures are generated, never hand-edited:
 `dc_selftest.py --materialise` writes Python, JavaScript, an unsupported extension, malformed
 source, paths with spaces, a Unicode filename, CRLF, a directory link, and a git repository with an
 untracked file. The git fixture commits with a pinned identity and timestamp, so the same tree hashes
