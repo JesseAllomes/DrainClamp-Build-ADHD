@@ -1,6 +1,7 @@
 """Windows lock + atomic write checks for _dcio.py (skeleton step 2)."""
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -274,6 +275,39 @@ check("a line that only names the skill does not count",
       not _dcio.has_load_line(f"about {_dcio.SKILL_ID}\n"))
 check("a line with a version number does not count",
       not _dcio.has_load_line(f"load {_dcio.SKILL_ID} from 1.21.4/skills\n"))
+
+# 9. a time limit stops the whole tree: the clean-tree check's command has a child that holds
+# the output pipes
+TREE = (
+    "import subprocess, sys\n"
+    "kid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+    "open(sys.argv[1], 'w').write(str(kid.pid))\n"
+    "kid.wait()\n")
+repo, pid_file, kid = tmp / "treerepo", tmp / "kid.pid", 0
+repo.mkdir()
+(repo / "tree.py").write_text(TREE, encoding="utf-8")
+for args in (("init", "-q"), ("add", "tree.py"),
+             ("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "t")):
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+scratch = Path(tempfile.mkdtemp(prefix="dcio-scratch-"))
+limit, _dcio.CLEAN_TREE_TIMEOUT = _dcio.CLEAN_TREE_TIMEOUT, 4
+try:
+    started = time.monotonic()
+    why = _dcio._clean_tree(repo, "", "HEAD", [sys.executable, "tree.py", str(pid_file)], scratch)
+    took = time.monotonic() - started
+    kid = int(pid_file.read_text())
+    check("a clean-tree check returns at its limit", why == "clean-tree check timed out"
+          and took < 20, f"{took:.1f}s {why}")
+    for _ in range(50):
+        if not _dcio._process_alive(kid):
+            break
+        time.sleep(0.1)
+    check("and the grandchild is gone", not _dcio._process_alive(kid), str(kid))
+finally:
+    _dcio.CLEAN_TREE_TIMEOUT = limit
+    if kid and _dcio._process_alive(kid):
+        os.kill(kid, signal.SIGTERM)
+    _dcio._rmtree(scratch)
 
 print()
 print("FAILURES:", fails if fails else "none")

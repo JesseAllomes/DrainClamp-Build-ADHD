@@ -709,6 +709,47 @@ def _terminate_tree(proc: subprocess.Popen) -> None:
         pass
 
 
+def own_group() -> dict:
+    """Popen arguments that let `_terminate_tree` reach everything a child starts."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    return {"start_new_session": True}
+
+
+def finish_tree(proc: subprocess.Popen, timeout: float,
+                input: bytes | None = None) -> tuple[bytes, bytes, bool]:
+    """(stdout, stderr, timed out) of a child started with `own_group`.
+
+    Past the limit, or on an interrupt, the whole process tree is stopped.
+    """
+    try:
+        out, err = proc.communicate(input, timeout=timeout)
+        return out, err, False
+    except subprocess.TimeoutExpired:
+        _terminate_tree(proc)
+        try:
+            out, err = proc.communicate(timeout=10)
+        except (subprocess.TimeoutExpired, ValueError):
+            out, err = b"", b""
+        return out, err, True
+    except BaseException:
+        _terminate_tree(proc)
+        raise
+
+
+def run_tree(argv: list[str], timeout: float, input: bytes | None = None,
+             cwd: str | None = None) -> subprocess.CompletedProcess:
+    """`subprocess.run` with captured bytes whose time limit stops the whole tree.
+
+    A returncode of None means it timed out. An OSError from starting it is left to the caller.
+    """
+    proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
+                            **own_group())
+    out, err, timed_out = finish_tree(proc, timeout, input)
+    return subprocess.CompletedProcess(argv, None if timed_out else proc.returncode, out, err)
+
+
 def run_sandboxed(argv: list[str], root: Path, cwd: str | Path | None = None,
                   timeout: int = DEFAULT_TIMEOUT_SECONDS,
                   max_bytes: int = MAX_CAPTURE_BYTES) -> RunResult:
@@ -730,11 +771,8 @@ def run_sandboxed(argv: list[str], root: Path, cwd: str | Path | None = None,
         "stderr": subprocess.PIPE,
         "stdin": subprocess.DEVNULL,
         "shell": False,
+        **own_group(),
     }
-    if os.name == "nt":
-        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    else:
-        popen_kwargs["start_new_session"] = True
 
     started = time.monotonic()
     try:
@@ -744,16 +782,7 @@ def run_sandboxed(argv: list[str], root: Path, cwd: str | Path | None = None,
     except OSError as exc:
         raise DcError(f"cannot run {argv[0]!r}: {exc.strerror or exc}") from exc
 
-    timed_out = False
-    try:
-        raw_out, raw_err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _terminate_tree(proc)
-        try:
-            raw_out, raw_err = proc.communicate(timeout=10)
-        except (subprocess.TimeoutExpired, ValueError):
-            raw_out, raw_err = b"", b""
+    raw_out, raw_err, timed_out = finish_tree(proc, timeout)
     duration = time.monotonic() - started
 
     truncated = False
@@ -942,11 +971,10 @@ def _clean_tree(top: Path, prefix: str, commit: str, argv: list[str], scratch: P
         if not is_within(cwd, wt.resolve()) or not cwd.is_dir():
             return f"clean-tree cwd {sub} is not a folder in the new commit"
         try:
-            proc = subprocess.run(argv, cwd=str(cwd), capture_output=True,
-                                  timeout=CLEAN_TREE_TIMEOUT, stdin=subprocess.DEVNULL)
+            proc = run_tree(argv, CLEAN_TREE_TIMEOUT, cwd=str(cwd))
         except FileNotFoundError:
             return f"clean-tree command not found: {argv[0]}"
-        except subprocess.TimeoutExpired:
+        if proc.returncode is None:
             return "clean-tree check timed out"
         import dc_verify  # lazy: dc_verify imports this module
         got = dc_verify.classify(argv)
