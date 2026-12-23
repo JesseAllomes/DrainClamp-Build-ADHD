@@ -380,6 +380,87 @@ for stream in ("stdout", "stderr"):
           and f"\n[TRUNCATED at {_dcio.MAX_CAPTURE_BYTES} bytes]\n" in got
           and len(got) < _dcio.MAX_CAPTURE_BYTES + 100, f"{len(got)} chars")
 
+# 11. one `rev-parse` answers top level and prefix, once per process and folder
+starts = []
+
+
+class Counting(subprocess.Popen):
+    def __init__(self, args, *rest, **kw):
+        if list(args)[:1] == ["git"]:
+            starts.append(list(args))
+        super().__init__(args, *rest, **kw)
+
+
+real_popen, subprocess.Popen = subprocess.Popen, Counting
+
+
+def git_starts(fn):
+    starts.clear()
+    result = fn()
+    return result, len(starts)
+
+
+def where(folder):
+    return _dcio.repo_root(folder), _dcio.git_prefix(folder)
+
+
+repo = (tmp / "where").resolve()
+sub = repo / "a b"
+sub.mkdir(parents=True)
+check("outside git: the folder itself and no prefix", where(sub) == (sub, ""), str(where(sub)))
+missing = repo / "nowhere"
+check("a missing folder: itself and no prefix", where(missing) == (missing, ""))
+subprocess.run(["git", "init", "-q", str(repo)], capture_output=True, timeout=60)
+check("a repository made after the first call is seen", where(sub) == (repo, "a b/"), str(where(sub)))
+where(repo)
+got, n = git_starts(lambda: (where(repo), where(sub), _dcio.project_head(sub)))
+check("top level and prefix are not asked again", n == 0, f"{n} starts")
+check("and are the same answers", got[0] == (repo, "") and got[1] == (repo, "a b/")
+      and got[2] == ["log", "-1", "--format=%H", "--", "."], str(got))
+fresh = sub / "c"
+fresh.mkdir()
+got, n = git_starts(lambda: where(fresh))
+check("a new folder costs one start for both", got == (repo, "a b/c/") and n == 1, f"{got} {n}")
+here = os.getcwd()
+os.chdir(sub)
+check("no argument follows the current folder", _dcio.repo_root() == repo)
+os.chdir(here)
+subprocess.run(["git", "init", "-q", str(fresh)], capture_output=True, timeout=60)
+check("a repository made inside a cached folder is seen", where(fresh) == (fresh, ""), str(where(fresh)))
+
+# 12. the status and index readers behind pass reuse
+(repo / ".gitignore").write_text("*.log\ncache/\n", encoding="utf-8")
+(repo / "old name.txt").write_text("one two three\n" * 20, encoding="utf-8")
+(repo / "kept.txt").write_text("kept\n", encoding="utf-8")
+git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+       "-c", "core.autocrlf=false"]
+for args in (["add", ".gitignore", "old name.txt", "kept.txt"], ["commit", "-qm", "base"],
+             ["mv", "old name.txt", "new name.txt"]):
+    subprocess.run(git + args, capture_output=True, timeout=60)
+(repo / "kept.txt").write_text("changed\n", encoding="utf-8")
+(repo / "extra file").write_text("x", encoding="utf-8")
+(repo / "x.log").write_text("x", encoding="utf-8")
+(repo / "cache").mkdir()
+(repo / "cache" / "y").write_text("y", encoding="utf-8")
+subprocess.run(git + ["update-index", "--assume-unchanged", ".gitignore"], capture_output=True, timeout=60)
+status, n = git_starts(lambda: _dcio.tree_status(repo))
+check("status is one start", n == 1 and status is not None, f"{n} {status}")
+if status:
+    check("it names HEAD and the branch", len(status["head"]) >= 40 and bool(status["branch"]))
+    changed = {path: record[:4] for record, path in status["changed"]}
+    check("changed files, spaces and renames included",
+          changed == {"kept.txt": "1 .M", "new name.txt": "2 R."}, str(changed))
+    check("untracked files", "extra file" in status["untracked"], str(status["untracked"]))
+    check("ignored files and whole folders",
+          sorted(status["ignored"]) == ["cache/", "x.log"], str(status["ignored"]))
+index, n = git_starts(lambda: _dcio.index_files(repo))
+check("the index is one start", n == 1 and index is not None, f"{n}")
+check("and shows a file marked assume-unchanged",
+      {path: tag for tag, path in index or []}.get(".gitignore") == "h", str(index))
+check("no repository: no status and no index",
+      _dcio.tree_status(tmp / "nowhere") is None and _dcio.index_files(tmp / "nowhere") is None)
+subprocess.Popen = real_popen
+
 print()
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)
