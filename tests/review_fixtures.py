@@ -4,6 +4,7 @@ A suite sets DRAINCLAMP_HOME before it imports this. Each process gets one tempo
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ sys.path.insert(0, str(SCRIPTS))
 import dc_project  # noqa: E402
 import dc_review  # noqa: E402
 import dc_state  # noqa: E402
+import dc_testrepo  # noqa: E402
 import dc_verify  # noqa: E402
 
 fails = []
@@ -45,17 +47,33 @@ def git(root, *args):
     subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
 
 
+seeds = {}
+
+
+def seed(sub) -> Path:
+    """A repository with b.py committed as `base`, made once per `sub`; make_repo copies it without starting git."""
+    if sub not in seeds:
+        top = dc_testrepo.copy(tmp / f"seed-{len(seeds)}")
+        config = top / ".git" / "config"
+        # no autocrlf line: the system's line endings apply, as after `git init`
+        config.write_text(config.read_text(encoding="utf-8").replace(
+            dc_testrepo.CONFIG, "[user]\n\temail = t@example.com\n\tname = t\n"), encoding="utf-8", newline="\n")
+        (top / ".git" / "hooks").mkdir()
+        (top / ".git" / "info").mkdir()
+        (top / sub).mkdir(parents=True, exist_ok=True)
+        (top / sub / "b.py").write_text("X = 1\n", encoding="utf-8")
+        git(top / sub, "add", "b.py")
+        git(top / sub, "commit", "-q", "--amend", "--reset-author", "-m", "base")
+        seeds[sub] = top
+    return seeds[sub]
+
+
 def make_repo(name, sub="") -> Path:
     root = tmp / name / sub
     (root / ".agent").mkdir(parents=True)
-    git(tmp / name, "init", "-q")
+    shutil.copytree(seed(sub), tmp / name, dirs_exist_ok=True)
     if sub:
         (root / ".drainclamp-project").write_bytes(b"")
-    git(root, "config", "user.email", "t@example.com")
-    git(root, "config", "user.name", "t")
-    (root / "b.py").write_text("X = 1\n", encoding="utf-8")
-    git(root, "add", "b.py")
-    git(root, "commit", "-qm", "base")
     text = dc_state.template_text().replace(
         "<!-- DC:ROADMAP -->\n| id | goal | files | status |\n|---|---|---|---|\n",
         f"<!-- DC:ROADMAP -->\n{ROADMAP}\n")

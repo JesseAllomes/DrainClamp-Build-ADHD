@@ -161,6 +161,17 @@ def removable():
     check("a copy is removed by a plain rmtree", not two.exists())
 
 
+def remover():
+    repo = dc_testrepo.copy(tmp / "committed")
+    (repo / "a.txt").write_text("a\n", encoding="utf-8")
+    git(repo, "add", "a.txt")
+    git(repo, "commit", "-q", "-m", "more")  # its objects are read-only
+    dc_testrepo.remove(repo)
+    check("a repository with commits is removed", not repo.exists())
+    dc_testrepo.remove(repo)
+    check("removing a missing folder is fine", not repo.exists())
+
+
 def child(code, path_dirs=None, name="child"):
     """Run `code` in a fresh Python with its own temporary folder; -> (rc, output, that folder)."""
     scratch = tmp / f"scratch-{name}"
@@ -237,11 +248,13 @@ def vendor():
           done.returncode == 0 and out(tmp / "alone", "rev-list", "--count", "HEAD") == "1", done.stderr)
 
 
-for part in (first_and_later, clean, hook, independent, extra_files, bare, removable, no_git, half_built, vendor):
+for part in (first_and_later, clean, hook, independent, extra_files, bare, removable, remover, no_git, half_built, vendor):
     section(part.__name__, part)
 
-dc_testrepo._writable(tmp)  # commits made in the copies are read-only again
-shutil.rmtree(tmp, ignore_errors=True)
+try:
+    dc_testrepo.remove(tmp)  # commits made in the copies are read-only again
+except dc_testrepo.RepoError:  # a file still held open must not hide the result
+    pass
 print()
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)

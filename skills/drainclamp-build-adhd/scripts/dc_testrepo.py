@@ -8,7 +8,8 @@
 one empty commit, a made-up identity and hooks switched off in its own config. `dest` must be missing
 or an empty folder. `files` (relative path -> text) are written into the working tree and NOT
 committed, so a later copy starts no git. `bare=True` gives a bare repository with the same commit
-and takes no `files`. Any failure raises `RepoError`.
+and takes no `files`. Any failure raises `RepoError`. To delete a copy that has commits of its own,
+use `remove(folder)`: a plain rmtree fails on git's read-only objects on Windows.
 
 Stdlib only and self-contained. To put this file into any project:
 
@@ -71,6 +72,18 @@ def _remove(folder: Path, owner: int) -> None:
     except OSError:
         pass
     shutil.rmtree(folder, ignore_errors=True)
+
+
+def remove(folder: str | os.PathLike) -> None:
+    """Delete `folder`, git's read-only objects included. A missing folder is fine."""
+    folder = Path(folder)
+    if not folder.exists():
+        return
+    try:
+        _writable(folder)
+        shutil.rmtree(folder)
+    except OSError as exc:
+        raise RepoError(f"removing {folder} failed: {exc}") from exc
 
 
 def _build() -> Path:
