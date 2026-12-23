@@ -144,7 +144,7 @@ unscoped rather than an empty set being reported as a pass.
 | `UNSAFE-COMMAND` / `APPROVAL-REQUIRED` | nothing was executed | 4 |
 | `TIMEOUT` | killed with its process tree | 5 |
 | `NO-CHECKS-RUN` | nothing ran — never green | 6 |
-| `NOT RUN` | never got its turn in the queue; never a pass | 6 |
+| `NOT-RUN` | never got its turn in the queue; never a pass | 6 |
 | `NO-STATE` | no state, no roadmap row, or no decisions; nothing executed — never green | 6 |
 
 ## Test rules
@@ -165,9 +165,9 @@ unscoped rather than an empty set being reported as a pass.
 
 `dc_run.py run -- <command>` gives a full check its turn in one queue per PC, a time limit
 (`--timeout`, default 1200 s, the wait outside it), clean-up of everything it started, and a last
-line `DCRUN: exit N, waited Xs, ran Ys, processes P`. No turn within `--max-wait` (default 1800 s)
-is NOT RUN (exit 6). Lint, type checks and a run of one or two test files or suites skip the queue;
-no flag does.
+line `DCRUN: exit N, waited Xs, ran Ys, processes P` (or `processes: not counted on this system`). No turn within `--max-wait` (default 1800 s)
+is NOT RUN (exit 6). Lint, type checks, pytest on one or two test files and a selftest `--only` of
+one or two suites skip the queue, unless the command last took over 120 s. No flag skips it.
 
 `dc_run.py wait <log>...` is one process that waits for that last line in each log.
 

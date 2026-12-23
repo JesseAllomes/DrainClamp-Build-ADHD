@@ -87,8 +87,8 @@ it, then record the outcome:
 dc_verify.py --record <id> --digest <digest> --status pass|fail --log <path>
 ```
 
-At the `final` tier (not in classic) the printed line is this one instead. It runs the command
-through the queue and records its result:
+At the `final` tier (not in classic) the printed line is this one instead. Run it from the folder
+on the `cwd:` line; it takes its turn in the queue and records the result:
 
 ```
 dc_run.py run --final --record <id> --digest <digest> -- <argv>
