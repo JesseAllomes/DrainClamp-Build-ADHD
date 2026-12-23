@@ -734,6 +734,50 @@ check("open_not_run: an older or same-second stronger result does not",
 check("open_not_run: a later not-run is not a result",
       tiers(milestone=("not-run", 1), final=("not-run", 2)) == ["milestone", "final"])
 
+# record_hold: the one answer every reader of the records takes
+hold_of = getattr(dc_verify, "record_hold", lambda root: "record_hold is missing")
+rf = nr / ".agent" / dc_verify.RECORDS_NAME
+rf.unlink()
+check("record_hold: no records file is quiet", hold_of(nr) == "", hold_of(nr))
+tiers(milestone=("pass", 1), fast=("fail", 2))
+check("record_hold: nothing open is quiet", hold_of(nr) == "", hold_of(nr))
+tiers(milestone=("not-run", 1), fast=("pass", 2))
+got = hold_of(nr)
+check("record_hold: names the tier that never ran and the way out",
+      got == "NOT RUN: the milestone check never ran; run dc_verify.py --tier milestone again", got)
+tiers(milestone=("not-run", 1), final=("not-run", 2))
+got = hold_of(nr)
+check("record_hold: names every open tier, the strongest one to run",
+      got == "NOT RUN: the milestone and final checks never ran; run dc_verify.py --tier final again", got)
+tiers(milestone=("not-run", 1), final=("pass", 2))
+check("record_hold: a later stronger pass ends the hold", hold_of(nr) == "", hold_of(nr))
+WAY_OUT = "; move that file away, then run the tier again"
+for label, data, why in (
+        ("an empty file", b"", "is not JSON or UTF-8"), ("not JSON", b"{", "is not JSON or UTF-8"),
+        ("not UTF-8", b"\xff\xfe\x00", "is not JSON or UTF-8"),
+        ("nested too deep", b"[" * 100000, "is not JSON or UTF-8"),
+        ("a list", [], "is not an object"), ("null", None, "is not an object"),
+        ("a tier record that is text", {"tier:final": "pass"}, "holds a damaged tier:final record"),
+        ("a tier record that is null", {"tier:fast": None}, "holds a damaged tier:fast record"),
+        ("a tier record with no status", {"tier:final": {}}, "holds a damaged tier:final record"),
+        ("a tier record with an odd status", {"tier:final": {"status": "NOT-RUN"}},
+         "holds a damaged tier:final record"),
+        ("a tier record whose status is a list", {"tier:final": {"status": []}},
+         "holds a damaged tier:final record")):
+    records(data)
+    got = hold_of(nr)
+    check(f"record_hold: {label} holds and names the file",
+          got == f"DAMAGED RECORDS: .agent/{dc_verify.RECORDS_NAME} {why}{WAY_OUT}", got)
+records({"custom": "text"})
+check("record_hold: a damaged approval record alone is no hold", hold_of(nr) == "", hold_of(nr))
+rf.unlink()
+rf.mkdir()
+got = hold_of(nr)
+check("record_hold: a file that can't be opened holds, with no folder named",
+      got == f"DAMAGED RECORDS: .agent/{dc_verify.RECORDS_NAME} can't be opened{WAY_OUT}"
+      and nr.name not in got, got)
+rf.rmdir()
+
 approve = {"id": "a", "argv": ["custom-check"], "cwd": ".", "tier": "fast"}
 rec = {"digest": dc_verify.digest_for(["custom-check"], "."), "tree": "t", "status": "pass"}
 with patch.object(dc_verify, "tree_fingerprint", return_value="t"):

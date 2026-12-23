@@ -634,8 +634,14 @@ def verdict(root: Path, data: dict, milestone: str) -> tuple[str, int, list[str]
 
 
 def guard_roadmap(root: Path, old_rows: list[dict], new_rows: list[dict]) -> None:
-    """Refuse a roadmap write that closes a milestone Gate 6 has not cleared."""
+    """Refuse a roadmap write that closes a milestone on a check that never ran or on
+    records that can't be read (review on or off), or that Gate 6 has not cleared."""
     agent = root / _dcio.AGENT_DIR_NAME
+    before = {r["id"]: r["status"] for r in old_rows}
+    closing = [r["id"] for r in new_rows if r["status"] == "done" and before.get(r["id"]) != "done"]
+    hold = dc_verify.record_hold(root) if closing else ""
+    if hold:
+        raise DcError(hold, _dcio.EXIT_NO_CHECKS)
     # Read the mode leniently first: a project that never turned review on must not lose
     # roadmap writes to a damaged sidecar (dc_state.review_blocking is tolerant the same way).
     try:
@@ -651,8 +657,6 @@ def guard_roadmap(root: Path, old_rows: list[dict], new_rows: list[dict]) -> Non
     mode = rv["config"].get("mode", "off")
     if mode == "off":
         return
-    before = {r["id"]: r["status"] for r in old_rows}
-    closing = [r["id"] for r in new_rows if r["status"] == "done" and before.get(r["id"]) != "done"]
     if not closing:
         return
     finishing = all(r["status"] == "done" for r in new_rows)
@@ -890,7 +894,11 @@ def build_packet(root: Path, rid: str, ms: dict, depth: str, base: str | None,
 
 def tier_record(root: Path, tiers: tuple[str, ...] = ("final", "milestone", "fast")) -> tuple[str | None, str]:
     """("<tier> PASS <tree>", "") when a passing tier record vouches for the current tree,
-    else (None, why): "no record", "it failed" or "files changed since the check"."""
+    else (None, why): "no record", "it failed" or "files changed since the check".
+    A `record_hold` comes first and is the why: no other tier's pass stands in."""
+    hold = dc_verify.record_hold(root)
+    if hold:
+        return None, hold
     agent = root / _dcio.AGENT_DIR_NAME
     records = dc_verify.load_records(agent)
     tree = dc_verify.tree_fingerprint(root)
@@ -1254,7 +1262,8 @@ def record_breach(root: Path, pins: dict, old: dict) -> list[str]:
     the fixer and a later scope check (the documented order is scope, then tests)
     moves a record legitimately. A record is accepted when it vouches for the current
     tree, which only a real run can compute, and either the tree moved or the status
-    held. A flipped status on an unchanged tree is a breach.
+    held. A flipped status on an unchanged tree is a breach. A `not-run` record with
+    no tree is accepted: it vouches for nothing and holds until a real run.
     """
     tree = dc_verify.tree_fingerprint(root)
     records = dc_verify.load_records(root / _dcio.AGENT_DIR_NAME)
@@ -1265,6 +1274,8 @@ def record_breach(root: Path, pins: dict, old: dict) -> list[str]:
         if pins.get(rid) == now.get(rid):
             continue
         new, was = records.get(rid), old.get(rid)
+        if isinstance(new, dict) and new.get("status") == "not-run" and "tree" in new and new["tree"] is None:
+            continue
         fresh = isinstance(new, dict) and tree is not None and new.get("tree") == tree
         held = isinstance(was, dict) and isinstance(new, dict) and (
             was.get("tree") != new.get("tree") or was.get("status") == new.get("status"))
@@ -2267,6 +2278,10 @@ def main() -> int:
         gate3 = gate3_status(root)
         if gate3 is None:
             if not args.no_gate3:
+                hold = dc_verify.record_hold(root)
+                if hold:
+                    print(f"REVIEW GATE3-RED: {hold}. Nothing reviewed.")
+                    return _dcio.EXIT_NO_CHECKS
                 print("REVIEW GATE3-RED: no passing `dc_verify.py --tier milestone` (or final) "
                       "record for the current tree. Nothing reviewed.")
                 print("Run Gate 3 first; a model review of code the tests already fail wastes tokens.")

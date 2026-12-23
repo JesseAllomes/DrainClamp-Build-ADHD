@@ -479,12 +479,53 @@ def open_not_run(root: Path) -> list[str]:
         records = load_records(Path(root) / _dcio.AGENT_DIR_NAME)
     except OSError:
         return []
+    return _open_tiers(records)
+
+
+def _open_tiers(records: dict) -> list[str]:
     found = {t: records[TIER_RECORD_PREFIX + t] for t in TIER_ORDER
              if isinstance(records.get(TIER_RECORD_PREFIX + t), dict)}
     return [t for t, rec in found.items() if rec.get("status") == "not-run" and not any(
         TIER_ORDER[other] >= TIER_ORDER[t] and late.get("status") in ("pass", "fail")
         and str(late.get("when", "")) > str(rec.get("when", ""))
         for other, late in found.items())]
+
+
+def record_hold(root: Path) -> str:
+    """Why the records allow no pass and no close: one line, "" when nothing holds.
+
+    A check that never ran holds, and so does a records file that can't be trusted: only
+    a missing file is quiet. Every reader that could count a pass asks here.
+    """
+    path = records_path(Path(root) / _dcio.AGENT_DIR_NAME)
+    records, damage = None, ""
+    try:
+        text = _dcio.read_text(path)
+        if text is None and not os.path.lexists(path):
+            return ""
+        records = json.loads(text) if text is not None else None
+        if text is None:
+            damage = "can't be opened"
+    except (ValueError, RecursionError):  # not JSON, or not UTF-8
+        damage = "is not JSON or UTF-8"
+    except OSError:
+        damage = "can't be opened"
+    if not damage and not isinstance(records, dict):
+        damage = "is not an object"
+    if not damage:
+        for key, rec in records.items():
+            if key.startswith(TIER_RECORD_PREFIX) and not (
+                    isinstance(rec, dict) and rec.get("status") in ("pass", "fail", "not-run")):
+                damage = f"holds a damaged {_dcio.collapse(key, 40)} record"
+                break
+    if damage:
+        return (f"DAMAGED RECORDS: {_dcio.AGENT_DIR_NAME}/{RECORDS_NAME} {damage}; "
+                "move that file away, then run the tier again")
+    tiers = _open_tiers(records)  # weakest first: running the last one covers the others
+    if not tiers:
+        return ""
+    named = " and ".join(tiers) + (" checks" if len(tiers) > 1 else " check")
+    return f"NOT RUN: the {named} never ran; run dc_verify.py --tier {tiers[-1]} again"
 
 
 def spend_final(agent: Path, ids: list[str]) -> None:
