@@ -47,6 +47,14 @@ def gate(*args, root=None):
     return proc.returncode, proc.stdout + proc.stderr
 
 
+def says_where(line):
+    """A differing copy is replaced from the installed plugin, never from an ahead checkout."""
+    return all(part in line for part in (
+        "differs from this plugin", "install from the installed plugin",
+        "source checkout ahead of the release", "don't install from it",
+        "installed plugin's dc_pushgate.py --root <repo> check"))
+
+
 def git(repo, *args, check_rc=True):
     proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True,
                           encoding="utf-8")
@@ -128,7 +136,9 @@ check("the repository pre-push runs after a clean scan and can still block",
 rc, out = git(repo, "push", "-q", "origin", "HEAD:main", check_rc=False)
 check("a missing scanner refuses the push", rc != 0, out)
 rc, out = gate("status", root=repo)
-check("status reports the stale install", rc != 0 and "rerun dc_pushgate.py install" in out, out)
+said = next((ln for ln in out.splitlines() if ln.startswith("PUSH GATE: installed scanner")), "")
+check("status reports the stale install and where to install from", rc != 0 and says_where(said),
+      out)
 gate("install")
 
 # 7. a local hooksPath bypasses the global gate, and status says so
@@ -152,7 +162,10 @@ check("a repo with its own hooksPath may push but is told", rc == 0
 git(repo, "config", "--unset", "core.hooksPath")
 (home / "pii-gate" / "assets" / "given-names.txt").write_text("changed", encoding="utf-8")
 rc, out = gate("check", root=repo)
-check("a stale installed scanner holds the push", rc != 0 and "PUSH: hold (installed scanner is out of date" in out, out)
+verdict = (out.strip().splitlines() or [""])[-1]
+check("a stale installed scanner holds the push", rc != 0
+      and verdict.startswith("PUSH: hold (installed scanner differs"), out)
+check("the hold verdict says where to install from", says_where(verdict), verdict)
 gate("install")
 
 # 9. uninstall: our hooksPath unset, our files gone, a foreign file kept
