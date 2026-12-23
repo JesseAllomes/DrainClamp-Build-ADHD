@@ -9,6 +9,7 @@ import atexit
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -18,6 +19,8 @@ from pathlib import Path
 REAL = Path(os.environ.get("DC_REAL_HOME") or Path.home())
 # Live sessions write these all the time, so only a temporary folder named in them is ours.
 SHARED = ("projects.json", "resume", "resume-hook.log")
+# There only while a live session writes the registry: its lock and its half-written file.
+PASSING = re.compile(r"\.dc\.lock|\.projects\.json\.\d+\.tmp")
 TEMP = str(Path(tempfile.gettempdir()).resolve()).replace("\\", "/").casefold()
 
 
@@ -44,6 +47,8 @@ def look() -> dict:
     base = REAL / ".drainclamp"
     for path in _files(base):
         rel = path.relative_to(base).as_posix()
+        if PASSING.fullmatch(rel):
+            continue
         shared = rel.split("/")[0] in SHARED
         count = _temp_names(_read(path)) if shared else 0
         if not shared:

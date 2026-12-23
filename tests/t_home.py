@@ -58,13 +58,16 @@ for name, body, bad in (
         ("config", "(real / '.drainclamp/config.json').write_bytes(b'{\"x\": 1}')", True),
         ("new-file", "(real / '.drainclamp/git-hooks').mkdir()\n(real / '.drainclamp/git-hooks/pre-push').write_bytes(b'x')", True),
         ("temp-root", f"(real / '.drainclamp/projects.json').write_text({TEMP_ROOT!r})", True),
-        ("live-session", "(real / '.drainclamp/projects.json').write_bytes(b'{\"root\": \"D:/work/repo\"}')", False)):
+        ("live-session", "(real / '.drainclamp/projects.json').write_bytes(b'{\"root\": \"D:/work/repo\"}')", False),
+        ("live-lock", "(real / '.drainclamp/.dc.lock').write_bytes(b'{\"pid\": 1}')", False),
+        ("live-half-write", "(real / '.drainclamp/.projects.json.123.tmp').write_bytes(b'{')", False),
+        ("other-tmp", "(real / '.drainclamp/.config.json.123.tmp').write_bytes(b'{')", True)):
     rc, out, real = suite(name, body)
     if bad:
         check(f"a change to the real home fails the suite: {name}",
               rc == 1 and "the real home changed" in out and out.strip().splitlines()[-1].startswith("FAILURES: ["), (rc, out))
     else:
-        check("another session's registry write doesn't fail the suite", rc == 0 and "FAIL " not in out, (rc, out))
+        check(f"another session's registry write doesn't fail the suite: {name}", rc == 0 and "FAIL " not in out, (rc, out))
 
 late = [p.name for p in sorted(TESTS.glob("t_*.py"))
         if not re.match(r"import home_guard\b", re.sub(r'\A(?:#.*\n)*(?:""".*?"""\n)?\s*', "", p.read_text(encoding="utf-8"), count=1, flags=re.S))]
