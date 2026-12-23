@@ -281,6 +281,8 @@ rc, out = run("dc_session.py")
 check("G5 menu still prints", rc == 0 and "[g5]" in out, out)
 text = overview.read_text(encoding="utf-8") if overview.exists() else ""
 proj_lines = [ln for ln in text.splitlines() if ln.startswith("- ")]
+check("m54: group overview loads the skill, directly under its title",
+      _dcio.has_load_line(text) and text.splitlines()[1:2] == [_dcio.LOAD_LINE], text)
 check("G5 overview has one line per project", len(proj_lines) == 2, text)
 check("G5 line carries name, status, milestones, last log date",
       any(ln.startswith("- g5 \u203a a | active | 1/2 | last log 20") for ln in proj_lines)

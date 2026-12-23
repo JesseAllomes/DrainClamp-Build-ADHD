@@ -248,6 +248,33 @@ check("subdir is within root", _dcio.is_within(root / "pkg", root))
 check("root is within root", _dcio.is_within(root, root))
 check("sibling is not within root", not _dcio.is_within(tmp / "elsewhere", root))
 
+# 8. load line: under the title, once, line endings and byte order mark kept
+LINE = _dcio.LOAD_LINE
+titled = _dcio.with_load_line("# Restart\nstep one\n")
+check("load line goes under the title", titled == f"# Restart\n{LINE}\nstep one\n", repr(titled))
+check("load line goes first without a title",
+      _dcio.with_load_line("step one\n") == f"{LINE}\n\nstep one\n")
+check("a second pass changes nothing", _dcio.with_load_line(titled) == titled)
+crlf = _dcio.with_load_line("\ufeff# Restart\r\nstep one\r\n")
+check("CRLF and byte order mark are kept",
+      crlf == f"\ufeff# Restart\r\n{LINE}\r\nstep one\r\n", repr(crlf))
+for ends in ("# T\na\nb\nc\nd\ne\nf\r\ng\n", "# T\r\na\nb\nc\nd\ne\nf\n"):
+    mixed = _dcio.with_load_line(ends)
+    check("mixed line endings: the line goes under the title, once",
+          _dcio.has_load_line(mixed) and mixed.splitlines()[:3] == ["# T", LINE, "a"]
+          and _dcio.with_load_line(mixed) == mixed and mixed.replace(LINE, "", 1).endswith(ends[5:]), mixed)
+check("an empty note gets the line", _dcio.has_load_line(_dcio.with_load_line("")))
+check("a title with no newline gets the line on its own row",
+      _dcio.with_load_line("# Restart").splitlines()[:2] == ["# Restart", LINE])
+check("a line stamped by hand counts",
+      _dcio.has_load_line(f"# T\n\n**First load DrainClamp: `{_dcio.SKILL_ID}`.**\n"))
+check("a line far down the note does not count",
+      not _dcio.has_load_line("a\nb\nc\nd\ne\n" + LINE))
+check("a line that only names the skill does not count",
+      not _dcio.has_load_line(f"about {_dcio.SKILL_ID}\n"))
+check("a line with a version number does not count",
+      not _dcio.has_load_line(f"load {_dcio.SKILL_ID} from 1.21.4/skills\n"))
+
 print()
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)

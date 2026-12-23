@@ -256,6 +256,7 @@ def resume_text(state: "State", generation: int) -> str:
         next_step = "no roadmap action available"
     return (
         "# DrainClamp resume capsule\n"
+        f"{_dcio.LOAD_LINE}\n"
         f"Done: {finished}\n"
         f"In progress: {live}\n"
         f"Next: {next_step}\n"
@@ -733,7 +734,8 @@ def purge_resume_line(root: Path, host: str | None = None) -> str:
     Elsewhere a fresh session."""
     if resume_host(host) == "claude":
         return f"Run /clear now, then paste: {resume_prompt(root)}"
-    return f"Start a fresh session and resume with dc_session.py --resume {_quoted_root(root)}."
+    return ("Start a fresh session, load the drainclamp-build-adhd skill first, then resume with "
+            f"dc_session.py --resume {_quoted_root(root)}.")
 
 
 def _quoted_root(root: Path) -> str:
@@ -741,10 +743,16 @@ def _quoted_root(root: Path) -> str:
     return f'"{path}"' if " " in path else path
 
 
-def resume_prompt(root: Path) -> str:
-    """One prompt for a cleared Claude Code session: this checkout's dc_session.py by path."""
+def resume_command(root: Path) -> str:
+    """The resume instruction: this checkout's dc_session.py by path."""
     script = (Path(__file__).resolve().parent / "dc_session.py").as_posix()
-    return f'Resume DrainClamp: run python "{script}" --resume {_quoted_root(root)}'
+    return f'run python "{script}" --resume {_quoted_root(root)}'
+
+
+def resume_prompt(root: Path) -> str:
+    """One prompt for a cleared Claude Code session: load the skill, then resume."""
+    return (f"First load the skill `{_dcio.SKILL_ID}` with the Skill tool. "
+            f"Then resume DrainClamp: {resume_command(root)}")
 
 
 RESUME_MARK = "drainclamp-resume.json"

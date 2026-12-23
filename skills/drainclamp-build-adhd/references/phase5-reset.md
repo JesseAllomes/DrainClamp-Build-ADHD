@@ -48,25 +48,31 @@ It forces `PURGE` but never manufactures an overlap figure — an unknown overla
 
 ## 3. Report honestly
 
-You cannot invoke `/clear` or `/compact`. No host exposes them to the model. Gate 5 therefore
-**recommends** a purge; it never announces one.
+You cannot invoke `/clear` or `/compact` on your own session. No host exposes them to the model, and
+`/clear` sent as a message is plain text. Gate 5 therefore **recommends** a purge; it never announces
+one.
+
+In swarm mode (`platform-adapters.md` "Swarm leads"), a lead at a stage end saves the state, pushes
+its branch and writes the hand-over note with the load line. It reports and stops working. The
+coordinator then runs `dc_swarm.py next`.
 
 | Verdict | Output |
 |---|---|
 | `COMPLETE`, host documents a clear command | run `dc_project.py --root <root> complete --note "<one line>"` first, while context is loaded; then the script line and `Run /clear now.` |
 | `COMPLETE`, host support unknown | run `dc_project.py --root <root> complete --note "<one line>"` first; then the script line and `Start a fresh session.` |
-| `PURGE`, Claude Code | `DRAINCLAMP: State saved to .agent/drainclamp-state.md. Context purge recommended.`<br>`Run /clear now, then paste: Resume DrainClamp: run python "<checkout>/scripts/dc_session.py" --resume <root>` |
-| `PURGE`, host support unknown | first line, then `Start a fresh session and resume with dc_session.py --resume <root>.` |
+| `PURGE`, Claude Code | `DRAINCLAMP: State saved to .agent/drainclamp-state.md. Context purge recommended.`<br>``Run /clear now, then paste: First load the skill `drainclamp-build-adhd:drainclamp-build-adhd` with the Skill tool. Then resume DrainClamp: run python "<checkout>/scripts/dc_session.py" --resume <root>`` |
+| `PURGE`, host support unknown | first line, then `Start a fresh session, load the drainclamp-build-adhd skill first, then resume with dc_session.py --resume <root>.` |
+| `HOLD` | `DRAINCLAMP: State saved to .agent/drainclamp-state.md. Context retained (overlap NN%).` |
+| `HOLD`, overlap unresolved | `DRAINCLAMP: State saved to .agent/drainclamp-state.md. Context retained (overlap unknown: <reason>).` |
 
 The script prints both PURGE lines (`--purge-check`, `--close`, and `chunk done` at a chunk boundary);
 relay them as printed. `--host <h>` picks the second line; Claude Code is detected from its shell.
 Claude Code gets `/clear`, not `/compact`: compacting reads the whole context to summarise it,
-clearing costs nothing, and the resume reads disk, not a summary. The prompt after `paste:` names
+clearing costs nothing, and the resume reads disk, not a summary. The prompt after `paste:` loads
+the skill first. It names
 this checkout's `dc_session.py` by absolute path, so a cleared session never runs an older cached
 copy, and it skips the Gate S menu. A Claude Code PURGE line (and a `Clear: Safe - Recommended`
 line) also writes the one-shot marker `.agent/drainclamp-resume.json` the resume hook reads.
-| `HOLD` | `DRAINCLAMP: State saved to .agent/drainclamp-state.md. Context retained (overlap NN%).` |
-| `HOLD`, overlap unresolved | `DRAINCLAMP: State saved to .agent/drainclamp-state.md. Context retained (overlap unknown: <reason>).` |
 
 Print the `/clear` line **only** for Claude Code; check `platform-adapters.md` before assuming any
 other host has it.
@@ -176,8 +182,8 @@ typed (Claude Code hooks reference). No setting or variable for that delay is do
 `dc_install.py --resume-hook [on|off]` adds or removes a Claude Code `SessionStart` hook (matcher
 `clear`) in the same settings file. The user types `/clear`, then a short word (`go`, `next`).
 No interactive session can start a turn by itself (`initialUserMessage` works only with `-p`), so
-the hook prints `DrainClamp resume after /clear:`, the `dc_project.py next` capsule and an
-instruction to run the resume on that first word; Claude Code adds hook stdout to the new context
+the hook prints `DrainClamp resume after /clear:`, the load line, the `dc_project.py next` capsule and
+an instruction to load the skill and run the resume on that first word; Claude Code adds hook stdout to the new context
 (10,000 character cap).
 
 Which project: inside Claude Code, a PURGE or Recommended line also writes

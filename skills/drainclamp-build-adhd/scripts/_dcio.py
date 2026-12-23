@@ -274,6 +274,46 @@ def read_text(path: Path) -> str | None:
 
 
 # --------------------------------------------------------------------------
+# Load line: a restart, resume or hand-over note opens by loading the skill
+# --------------------------------------------------------------------------
+# A fresh session that follows a note without the skill loaded works outside the
+# gates. The line names no person, date or version: a version would go stale.
+
+SKILL_ID = "drainclamp-build-adhd:drainclamp-build-adhd"
+LOAD_LINE = (f"**FIRST, before anything else here: load the DrainClamp skill, `{SKILL_ID}` "
+             "(Claude Code: with the Skill tool), and work by it from the first action. "
+             "Every lead, tab or agent you start loads it first too.**")
+LOAD_LINE_WITHIN = 5
+_VERSION_TEXT = re.compile(r"\d+\.\d+\.\d+")
+
+
+def has_load_line(text: str) -> bool:
+    """True when one of the first lines loads the skill by its full id, with no version number."""
+    head = [ln for ln in text.lstrip("\ufeff").splitlines() if ln.strip()][:LOAD_LINE_WITHIN]
+    return any(SKILL_ID in ln and re.search(r"\bload", ln, re.I) and not _VERSION_TEXT.search(ln)
+               for ln in head)
+
+
+def with_load_line(text: str) -> str:
+    """`text` with LOAD_LINE under its title (or first), unless it already has one.
+
+    Keeps a byte order mark; the new line ends as the text's first line does.
+    """
+    if has_load_line(text):
+        return text
+    bom = "\ufeff" if text.startswith("\ufeff") else ""
+    body = text[len(bom):]
+    first = (body.splitlines(keepends=True) or [""])[0]
+    nl = "\r\n" if first.endswith("\r\n") else "\n"  # a note may mix both
+    title = first if body.startswith("#") else ""
+    rest = body[len(title):]
+    if title and not title.endswith(("\n", "\r")):
+        title += nl
+    gap = nl if rest.strip() and not rest.startswith(("\n", "\r")) and not title else ""
+    return f"{bom}{title}{LOAD_LINE}{nl}{gap}{rest}"
+
+
+# --------------------------------------------------------------------------
 # Locking
 # --------------------------------------------------------------------------
 

@@ -150,6 +150,72 @@ def _hash(root: Path, rel: str) -> str:
         return "absent"
 
 
+def _object_ids(root: Path, rels: list[str]) -> list[str] | None:
+    """Git object ids of the working files through git's clean filters, in order; None on failure."""
+    prefix = _dcio.git_prefix(root)
+    # hash-object reads stdin paths from the repository top, whatever folder it starts in.
+    top = root.resolve()
+    for _ in range(prefix.count("/")):
+        top = top.parent
+    try:
+        done = subprocess.run(["git", "hash-object", "--stdin-paths"], cwd=str(top), capture_output=True,
+                              input="".join(f"{prefix}{p}\n" for p in rels).encode("utf-8"), timeout=60)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    ids = done.stdout.decode("ascii", errors="replace").split()
+    return ids if done.returncode == 0 and len(ids) == len(rels) else None
+
+
+def _filtered(root: Path, rels: list[str]) -> set:
+    """Paths git cleans by more than line endings, where an edit could leave the object id alone.
+
+    All of them when git can't say.
+    """
+    try:
+        done = subprocess.run(["git", "check-attr", "-z", "--stdin", "filter", "ident",
+                               "working-tree-encoding"], cwd=str(root), capture_output=True,
+                              input="".join(f"{p}\0" for p in rels).encode("utf-8"), timeout=60)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return set(rels)
+    said = done.stdout.decode("utf-8", errors="replace").split("\0")
+    if done.returncode != 0 or len(said) // 3 != 3 * len(rels):
+        return set(rels)
+    return {rel for rel, value in zip(said[::3], said[2::3]) if value not in ("unspecified", "unset")}
+
+
+def _git_stamps(root: Path, paths: list[str]) -> dict:
+    """`git:<object id>` for each path whose index version is LF text; others are left out."""
+    listing = _git(root, "ls-files", "--eol", "-z") or ""
+    eols: dict = {}
+    for record in listing.split("\0"):
+        info, tab, rel = record.partition("\t")
+        if tab:
+            eols.setdefault(rel, set()).add((info.split() or [""])[0])
+    # One missing file aborts the whole batch, and a newline or leading quote changes how it is read.
+    eligible = [p for p in paths if eols.get(p) == {"i/lf"} and "\n" not in p and not p.startswith('"')
+                and (root / p).is_file() and not (root / p).is_symlink()]
+    if eligible:
+        filtered = _filtered(root, eligible)
+        eligible = [p for p in eligible if p not in filtered]
+    ids = _object_ids(root, eligible) if eligible else None
+    return {p: f"git:{i}" for p, i in zip(eligible, ids or [])}
+
+
+def _stamps(root: Path, paths) -> dict:
+    """What a finished round records per file, so git rewriting line endings is not an edit."""
+    paths = list(paths)
+    by_git = _git_stamps(root, paths)
+    return {p: by_git.get(p) or _hash(root, p) for p in paths}
+
+
+def _moved(root: Path, stamp: dict) -> list[str]:
+    """The stamped paths whose working file no longer matches the stamp."""
+    by_git = [p for p, h in stamp.items() if str(h).startswith("git:")]
+    now = _git_stamps(root, by_git) if by_git else {}
+    return [p for p, h in stamp.items()
+            if (now.get(p) if str(h).startswith("git:") else _hash(root, p)) != h]
+
+
 def _source(root: Path, rel: str) -> str | None:
     """A repository file as text, or None when absent or not UTF-8 (binary, say)."""
     try:
@@ -543,7 +609,7 @@ def verdict(root: Path, data: dict, milestone: str) -> tuple[str, int, list[str]
     stamp: dict = {}
     for r in done:
         stamp.update(r.get("stamp") or {})
-    moved = [p for p, h in stamp.items() if not (_is_cache(p) and p not in tracked) and _hash(root, p) != h]
+    moved = _moved(root, {p: h for p, h in stamp.items() if not (_is_cache(p) and p not in tracked)})
     if moved:
         return "STALE", _dcio.EXIT_TIMEOUT, ["changed since review: " + ", ".join(moved[:5])
                                              + (f" (+{len(moved) - 5})" if len(moved) > 5 else "")]
@@ -2607,7 +2673,7 @@ def main() -> int:
                            | set(permitted))
             missing = _introduced_unreviewed(rv, rnd["milestone"], inventory, set(files), rnd)
             rnd["inventory"] = inventory
-            rnd["stamp"] = {p: _hash(root, p) for p in files}
+            rnd["stamp"] = _stamps(root, files)
             rnd["finished"] = _now()
             still = blocking(mine)
             rnd["verdict"] = (f"FINDINGS {len(still)}" if still else
@@ -2872,7 +2938,7 @@ def main() -> int:
             rv["rounds"].append({
                 "id": rid, "milestone": ms["id"], "depth": "skipped", "base": args.base, "at": now,
                 "gate3": gate3, "files": files, "runs": [], "coverage": "skipped", "packet_lines": 0,
-                "removed": {}, "fix": None, "finished": now, "stamp": {p: _hash(root, p) for p in files},
+                "removed": {}, "fix": None, "finished": now, "stamp": _stamps(root, files),
                 "inventory": inventory,
                 "verdict": "SKIPPED", "skipped": _clip(args.reason, TEXT_CAP["reason"]),
                 "decided_by": "user"})

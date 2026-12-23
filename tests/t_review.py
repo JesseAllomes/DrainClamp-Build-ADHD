@@ -44,10 +44,12 @@ def git(root, *args):
     subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
 
 
-def make_repo(name) -> Path:
-    root = tmp / name
+def make_repo(name, sub="") -> Path:
+    root = tmp / name / sub
     (root / ".agent").mkdir(parents=True)
-    git(root, "init", "-q")
+    git(tmp / name, "init", "-q")
+    if sub:
+        (root / ".drainclamp-project").write_bytes(b"")
     git(root, "config", "user.email", "t@example.com")
     git(root, "config", "user.name", "t")
     (root / "b.py").write_text("X = 1\n", encoding="utf-8")
@@ -1426,6 +1428,138 @@ rc, out = rv(nr, "resolve", "--round", "R1", "--file", "-",
 check("a batch resolve with no registered re-check run is refused",
       rc != 0 and "no registered re-check run" in out
       and [f["status"] for f in side(nr)["findings"]] == ["fixing"], out)
+
+# -- a line-ending rewrite by git itself is not an edit ----------------------------------------
+LF = A_PY.encode("utf-8")
+CRLF = LF.replace(b"\n", b"\r\n")
+
+
+def eol_repo(name, sub="", files=None, add=()):
+    """A repo with core.autocrlf on, `files` written byte for byte and `add` staged as LF/as is."""
+    root = make_repo(name, sub)
+    git(root, "config", "core.autocrlf", "true")
+    git(root, "config", "core.safecrlf", "warn")  # git warns on stderr; that must not matter
+    for rel, data in (files or {}).items():
+        (root / rel).write_bytes(data)
+    for rel in add:
+        git(root, "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "add", rel)
+    return root
+
+
+def reviewed(root, *packet_args):
+    rv(root, "config", "--mode", "milestone")
+    green(root)
+    rc, out = rv(root, "packet", "--milestone", "m1", *packet_args)
+    rv(root, "run", "--round", "R1", "--role", "critic-a", "--model", "test")
+    rv(root, "ingest", "--round", "R1", "--role", "critic-a", "--file", "-", stdin="NO FINDINGS\n")
+    rc2, out2 = rv(root, "finish", "--round", "R1")
+    check(root.name + " round passes", rc == 0 and rc2 == 0 and "REVIEW-PASS" in out2, out + out2)
+    return side(root)["rounds"][0]["stamp"]
+
+
+def verdict_is(name, root, passes):
+    rc, out = rv(root, "check", "--milestone", "m1")
+    check(name, (rc == 0 and "REVIEW-PASS" in out) if passes else
+          (rc == 5 and "changed since review" in out), out)
+
+
+def rewritten_by_git(root):
+    """git rewrites the unchanged, committed a.py with CRLF."""
+    raw = dc_review._hash(root, "a.py")
+    (root / "a.py").unlink()
+    git(root, "checkout", "--", "a.py")
+    status = subprocess.run(["git", "status", "--porcelain", "--", "a.py"], cwd=root,
+                            capture_output=True, text=True).stdout
+    check(root.name + " git rewrote the bytes and shows no difference",
+          (root / "a.py").read_bytes() == CRLF and not status and raw != dc_review._hash(root, "a.py"), status)
+
+
+for label, sub in (("eol-top", ""), ("eol-sub", "p")):
+    er = eol_repo(label, sub, add=("a.py",))
+    git(er, "commit", "-qm", "parser")
+    stamp = reviewed(er, "--base", "HEAD~1")
+    check(label + ": a tracked LF file is stamped by git object id", stamp["a.py"].startswith("git:"), stamp)
+    rewritten_by_git(er)
+    verdict_is(label + ": a CRLF rewrite by git still passes", er, True)
+    if not sub:
+        rc, out = set_roadmap(er, "done")
+        check(label + ": the roadmap guard closes the row after the rewrite", rc == 0, out)
+    for how, data in (("one changed character", LF.replace(b"total = 0", b"total = 1")),
+                      ("one changed character with CRLF", CRLF.replace(b"total = 0", b"total = 1"))):
+        (er / "a.py").write_bytes(data)
+        verdict_is(f"{label}: {how} is STALE", er, False)
+    git(er, "add", "a.py")
+    verdict_is(label + ": a staged edit is STALE", er, False)
+    (er / "a.py").unlink()
+    verdict_rc, out = rv(er, "check", "--milestone", "m1")
+    check(label + ": a deleted reviewed file is STALE", verdict_rc == 5, out)
+
+mixed = eol_repo("eol-mixed", files={"bin.dat": b"\0one\r\ntwo\n", "win.py": b"A = 1\r\nB = 2\r\n",
+                                     "loose.py": b"C = 3\n"}, add=("bin.dat", "win.py"))
+stamp = reviewed(mixed)
+check("binary, CRLF-stored and untracked files keep raw stamps",
+      all(stamp[p] == dc_review._hash(mixed, p) for p in ("bin.dat", "win.py", "loose.py", "a.py")), stamp)
+for label, rel, data in (("a changed CR byte in a binary file", "bin.dat", b"\0one\ntwo\n"),
+                         ("a line-ending change in an untracked file", "loose.py", b"C = 3\r\n"),
+                         ("a CRLF-stored file rewritten to LF", "win.py", b"A = 1\nB = 2\n")):
+    keep = (mixed / rel).read_bytes()
+    (mixed / rel).write_bytes(data)
+    verdict_is(label + " is STALE", mixed, False)
+    (mixed / rel).write_bytes(keep)
+verdict_is("the restored files pass again", mixed, True)
+git(mixed, "add", "a.py", "loose.py")
+git(mixed, "commit", "-qm", "committed unchanged")
+verdict_is("a file untracked at review and committed unchanged still passes", mixed, True)
+
+clean = eol_repo("eol-filter", files={".gitattributes": b"a.py filter=strip\n", "b.py": b"B = 1\n"},
+                 add=(".gitattributes", "a.py", "b.py"))
+git(clean, "config", "filter.strip.clean", "sed -e /local/d")
+stamp = dc_review._stamps(clean, ["a.py", "b.py"])
+check("a file with a clean filter of its own keeps a raw stamp, others don't",
+      stamp["a.py"] == dc_review._hash(clean, "a.py") and stamp["b.py"].startswith("git:"), stamp)
+(clean / "a.py").write_bytes((clean / "a.py").read_bytes() + b"run()  # local\n")
+check("an edit the filter would hide counts as moved", dc_review._moved(clean, stamp) == ["a.py"])
+with patch.object(dc_review.subprocess, "run", side_effect=OSError("no git")):
+    check("git can't say: every path counts as filtered", dc_review._filtered(clean, ["b.py"]) == {"b.py"})
+
+old = eol_repo("eol-old-stamp", add=("a.py",))
+reviewed(old)
+raw = dc_review._hash(old, "a.py")
+
+
+def _old_stamp(data):
+    data["review"]["rounds"][0]["stamp"]["a.py"] = raw
+    return data
+
+
+dc_project.mutate(old / ".agent", _old_stamp)
+verdict_is("an old raw stamp passes on unchanged bytes", old, True)
+(old / "a.py").write_bytes(CRLF)
+verdict_is("an old raw stamp reads a line-ending rewrite as STALE", old, False)
+
+skipped = eol_repo("eol-skip", add=("a.py",))
+rv(skipped, "config", "--mode", "milestone")
+rc, out = rv(skipped, "skip", "--milestone", "m1", "--reason", "docs only")
+check("a skipped round stamps by git object id too",
+      rc == 0 and side(skipped)["rounds"][0]["stamp"]["a.py"].startswith("git:"), out)
+
+fail = eol_repo("eol-gitfail", add=("a.py",))
+good = dc_review._stamps(fail, ["a.py"])
+for label, ids in (("git fails", None), ("git returns the wrong number of ids", [])):
+    with patch.object(dc_review, "_object_ids", lambda *a: ids):
+        check(label + ": stamps fall back to raw hashes",
+              dc_review._stamps(fail, ["a.py"]) == {"a.py": dc_review._hash(fail, "a.py")})
+        check(label + ": a git stamp counts as moved", dc_review._moved(fail, good) == ["a.py"])
+
+# Names Windows can't make, so the file system is patched.
+odd, asked = ["a.py", "link.py", "new\nline.py", '"quoted.py'], []
+with patch.object(dc_review, "_git", lambda *a: "".join(f"i/lf w/lf attr/\t{p}\0" for p in odd)), \
+        patch.object(dc_review, "_object_ids", lambda r, rels: asked.extend(rels) or ["0" * 40] * len(rels)), \
+        patch.object(Path, "is_file", lambda p: True), \
+        patch.object(Path, "is_symlink", lambda p: p.name == "link.py"):
+    got = dc_review._git_stamps(fail, odd)
+check("a symlink, a newline or a leading quote in the name keeps the raw stamp",
+      asked == ["a.py"] and got == {"a.py": "git:" + "0" * 40}, (asked, got))
 
 # r58: a batch re-check cannot override a waived finding
 wv = make_repo("batch-ignored")

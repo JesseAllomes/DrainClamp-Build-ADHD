@@ -67,7 +67,8 @@ context when finished target files total fewer than 240 lines; `--context-high` 
 
 These are the parts worth stealing even if you never install it.
 
-**Never claim an event that did not happen.** No CLI exposes `/clear` or `/compact` to the model, so
+**Never claim an event that did not happen.** No CLI lets a session `/clear` or `/compact` itself
+(a swarm coordinator can only end a lead it started and start a fresh one), so
 Gate 5 *recommends* a purge and prints the resume instruction. Only a genuinely fresh session may
 say a reset occurred. Nothing ever emits a `[SYSTEM: …]` prefix — that impersonates the host.
 
@@ -110,6 +111,7 @@ is unignored you get one warning and nothing else.
 | `dc_map.py` | Symbol index: Python via stdlib `ast`, JavaScript via a bounded regex scanner; cached on `path + mtime_ns + size` |
 | `dc_chunk.py` | Range reader; refuses ambiguous symbols; advises on read sizing |
 | `dc_state.py` | Schema v1 state, read-only `--resume-view`, crash-recoverable log rollover, purge calculus, narrow promotion; `--compact-check` prints the one `Clear: Safe - Recommended|Not required yet (<reason>)` / `Clear: not yet: <reason>` line after a completed step (`--running`, `--pending-question` feed it); on Claude Code a PURGE says `/clear` and gives one prompt to paste |
+| `dc_swarm.py` | Swarm mode, run by the coordinator only, with two or more project leads: `start`, `list`, `next`, `end`, `note`, `forget`. Each lead is its own Claude Code session in a named tab; its save is checked before it is ended and replaced |
 | `dc_registry.py` | Cross-repository project index at `~/.drainclamp/projects.json`; prunes on read, never indexes a temp-directory repo, never trusts a corrupt file |
 | `dc_session.py` | Gate S: the project menu (grouped for group repos), plus `--complete` and `--reopen`; session presence (a second session sees `IN USE: <session> (last active n min ago)`; entries over 2 hours are ignored) and `--handoff` (SendMessage on Claude Code, a paste line elsewhere) |
 | `dc_project.py` | Project sidecar `.agent/drainclamp-project.json`: chunks with targets, errors, to-dos, time, tokens; `next` resume capsule; `create` / `complete` / `reopen` from a charter; `intake`: a new project's one-question-at-a-time readiness card, so Gate 2 starts with the decisions made (resumed projects never see it); `chunk start` / `commit --verified` / `config`: auto-commit of a verified step's own files (never a push) |
