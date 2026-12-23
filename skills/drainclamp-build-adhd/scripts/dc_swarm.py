@@ -50,6 +50,7 @@ STOP_WAIT = 15.0     # a stopped session leaving the listing
 SETTLE_WAIT = 4.0    # a second look at a session that says idle but is labelled working
 CLAIM_WAIT = 1.5     # another next, end or forget on the same lead
 ENDED_KEPT = 50
+SAVED_FILES = (_dcio.STATE_NAME, "drainclamp-project.json", "drainclamp-compact.json")
 NO_HOST = "SWARM: this host can't start leads as sessions; leads run as before."
 
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,59}")
@@ -243,6 +244,22 @@ def _scope(prefix: str) -> list[str]:
     return ["--", prefix.rstrip("/")] if prefix else []
 
 
+def _seen(path: Path) -> str:
+    """What is at an uncommitted path: a file's hash, a link, or a nested repository's own state."""
+    if path.is_symlink():
+        return f"link:{os.readlink(path)}:{_dcio._file_hash(path)}"
+    if not path.is_dir():
+        return _dcio._file_hash(path)
+    here = path.resolve()
+    if not os.path.lexists(here / ".git"):
+        return "folder"  # it took a tracked file's place; git lists what is in it one by one
+    if dc_registry._key(_dcio.repo_root(here)) != dc_registry._key(here):
+        raise DcError(f"can't read the nested repository {path.name}")
+    head = _dcio._git(here, "rev-parse", "--verify", "-q", "HEAD")[1].strip()
+    inside = {rel: [code, _seen(here / rel)] for rel, code in _dcio.dirty_files(here).items()}
+    return "repo:" + hashlib.sha256(json.dumps([head, inside], sort_keys=True).encode()).hexdigest()
+
+
 def git_baseline(root: Path | str) -> dict:
     """Uncommitted files (with hashes) in every worktree, and commits on no remote.
 
@@ -252,7 +269,7 @@ def git_baseline(root: Path | str) -> dict:
     """
     root = Path(root).resolve()
     out: dict = {"git": False, "has_remote": False, "worktrees": {}, "missing": [],
-                 "unpushed": [], "errors": []}
+                 "unpushed": [], "errors": [], "records": {}}
     top = _dcio.repo_root(root)
     if _dcio._git(top, "rev-parse", "--show-toplevel")[0] != 0:
         return out
@@ -269,14 +286,18 @@ def git_baseline(root: Path | str) -> dict:
         if not (tree / prefix).is_dir():
             out["missing"].append(tree.as_posix())
             continue
+        agent = tree / prefix / _dcio.AGENT_DIR_NAME
+        if dc_registry._key(agent.parent.resolve()) != dc_registry._key(root) \
+                and any((agent / name).is_file() for name in SAVED_FILES):
+            out["records"][tree.as_posix()] = [_dcio._file_hash(agent / name) for name in SAVED_FILES]
         try:
-            found = _dcio.dirty_files(tree / prefix)
-        except DcError as exc:
+            found = {rel: [code, _seen(tree / rel)]
+                     for rel, code in _dcio.dirty_files(tree / prefix).items()
+                     if dc_registry._key((tree / rel).resolve()) not in nested}
+        except (DcError, OSError) as exc:
             out["errors"].append(str(exc))
             continue
-        out["worktrees"][tree.as_posix()] = {
-            rel: [code, _dcio._file_hash(tree / rel)] for rel, code in found.items()
-            if dc_registry._key((tree / rel).resolve()) not in nested}
+        out["worktrees"][tree.as_posix()] = found
     heads = [t.head for t in trees if t.head]  # a detached HEAD is on no branch
     rc, text, err = _dcio._git(top, "log", "--branches", *heads, "--not", "--remotes",
                                "--format=%H", *_scope(prefix))
@@ -328,13 +349,25 @@ def find_lead(data: dict, name: str) -> tuple[str | None, dict | None]:
     return None, None
 
 
+def project_id(root: Path) -> str:
+    """The same for a project in every worktree of its repository; its own folder outside git."""
+    rc, text, _ = _dcio._git(root, "rev-parse", "--git-common-dir", "--show-prefix")
+    if rc != 0 or not text.strip():
+        return dc_registry._key(root)
+    common, _, prefix = text.partition("\n")
+    return f"{dc_registry._key((root / common.strip()).resolve())}|{prefix.strip()}"
+
+
 def reserve(root: Path, name: str, coordinator: str) -> str:
     """Hold the project in the record before a launch, so two starts can't both run."""
     token = uuid.uuid4().hex
+    mine = project_id(root)
 
     def apply(data: dict) -> None:
         key = dc_registry._key(root)
-        held = data["leads"].get(key)
+        held = data["leads"].get(key) or next(
+            (one for one in data["leads"].values()
+             if one.get("root") and project_id(Path(one["root"])) == mine), None)
         if held is not None:
             who = held.get("name")
             raise DcError(f"already a lead on record for this project: {who}. Use `next` or `end`, "
@@ -438,6 +471,13 @@ class NothingStarted(DcError):
     """A failure from before the first launch."""
 
 
+def let_go(root: Path, name: str) -> None:
+    try:
+        dc_registry.release_presence(root, name)
+    except (DcError, OSError) as exc:
+        print(f"presence not released: {_dcio.collapse(str(exc), 200)}")
+
+
 def launch(claude: str, root: Path, name: str, model: str, prompt: str, with_mcp: bool) -> Launch:
     """Start one background session and say what really happened.
 
@@ -493,12 +533,25 @@ def open_tab(claude: str, name: str, sid: str) -> bool:
 
 def start_lead(claude: str, root: Path, *, name: str, coordinator: str, model: str, note: Path,
                note_sha: str, baseline: dict, with_mcp: bool, no_tab: bool, free: int | None) -> int:
-    """Launch a lead whose checks passed, record it, then presence, tab and summary.
+    """Take the project, launch a lead whose checks passed, record it, then tab and summary.
 
     Returns once the lead is recorded or nothing was started. Raises
     NothingStarted, or any other error when a session may be running.
     """
-    result = launch(claude, root, name, model, lead_prompt(name, note, coordinator), with_mcp)
+    try:  # before the launch: two sessions can't both take the project
+        busy = dc_registry.claim_presence(root, "claude", name)
+    except (DcError, OSError) as exc:
+        raise NothingStarted(f"presence not recorded: {_dcio.collapse(str(exc), 200)}",
+                             _dcio.EXIT_CHECK_FAILED) from None
+    if busy:
+        raise NothingStarted(busy, _dcio.EXIT_CHECK_FAILED)
+    try:
+        result = launch(claude, root, name, model, lead_prompt(name, note, coordinator), with_mcp)
+    except NothingStarted:
+        let_go(root, name)
+        raise
+    if result.outcome in ("untrusted", "failed"):
+        let_go(root, name)
     if result.outcome == "untrusted":
         tab = (f"wt.exe -w 0 new-tab -d \"{root}\" claude" if WINDOWS
                else f"cd \"{root}\" then claude")
@@ -526,12 +579,6 @@ def start_lead(claude: str, root: Path, *, name: str, coordinator: str, model: s
         raise DcError(f"lead {result.sid} is running but could not be recorded: {exc}") from exc
     for line in result.say:
         print(line)
-    try:
-        busy = dc_registry.claim_presence(root, "claude", name)
-        if busy:
-            print(busy)
-    except (DcError, OSError) as exc:
-        print(f"presence not recorded: {_dcio.collapse(str(exc), 200)}")
     tabbed = not no_tab and open_tab(claude, name, result.sid)
     how = "tab opened" if tabbed else f"Open it with: claude attach {result.sid}"
     print(f"SWARM: started lead {name} | id {result.sid} | free memory before: {memory_text(free)}")
@@ -625,7 +672,7 @@ def cmd_note(args) -> int:
 
 
 def is_running(entry: dict, rows: list[dict]) -> bool:
-    """Whether the recorded session has a process. With no id: any of its name in its folder."""
+    """Whether the recorded session has a process. With no id: any of its name in its repository."""
     sid, session = entry.get("id"), entry.get("sessionId")
     for row in rows:
         if not row.get("pid"):
@@ -633,7 +680,8 @@ def is_running(entry: dict, rows: list[dict]) -> bool:
         if sid:
             if row.get("id") == sid or (session and row.get("sessionId") == session):
                 return True
-        elif row.get("name") == entry.get("name") and same_folder(row.get("cwd"), entry.get("root")):
+        elif (row.get("name") == entry.get("name") and entry.get("root")
+              and _inside(row.get("cwd"), Path(entry["root"]))):  # its folder moves into a worktree
             return True
     return False
 
@@ -665,10 +713,7 @@ def forget_lead(name: str) -> int:
     mutate(apply)
     root = Path(str(entry.get("root", "")))
     if entry.get("root") and root.is_dir():
-        try:
-            dc_registry.release_presence(root, entry["name"])
-        except (DcError, OSError) as exc:
-            print(f"presence not released: {_dcio.collapse(str(exc), 200)}")
+        let_go(root, entry["name"])
     print(f"SWARM: forgot {entry['name']}.")
     return _dcio.EXIT_OK
 
@@ -765,6 +810,13 @@ def save_problems(root: Path) -> list[str]:
     return [] if safe else [f"not saved: {reason}"]
 
 
+def copy_problems(root: Path, base: dict, now: dict) -> list[str]:
+    """The save check on each other worktree's own `.agent` that changed since the start."""
+    was, prefix = base.get("records") or {}, _dcio.git_prefix(root)
+    return [f"worktree {Path(tree).name}: {problem}" for tree, seen in now.get("records", {}).items()
+            if was.get(tree) != seen for problem in save_problems(Path(tree) / prefix)]
+
+
 def dirt_problems(base: dict, now: dict) -> list[str]:
     """Files uncommitted now that weren't, just so, when the lead started. No option passes these."""
     found = []
@@ -840,6 +892,7 @@ def git_problems(root: Path, base: dict, accept: list[str]) -> tuple[list[str], 
         print("no git: the push was not checked")
         return [f"--accept-unpushed {name}: no git here" for name in accept], []
     found = [f"git check failed: {e}" for e in now.get("errors", [])] + dirt_problems(base, now)
+    found += copy_problems(root, base, now)
     try:
         more, accepted = push_problems(root, base, now, accept)
     except DcError as exc:
@@ -980,10 +1033,7 @@ def close_lead(args, name: str, fresh: bool) -> int:
         reservation = {"root": str(root), "name": name, "coordinator": plan.coordinator,
                        "id": None, "status": "starting", "token": uuid.uuid4().hex}
     record_end(key, ended, reservation)
-    try:
-        dc_registry.release_presence(root, name)
-    except (DcError, OSError) as exc:
-        print(f"presence not released: {_dcio.collapse(str(exc), 200)}")
+    let_go(root, name)
     print(f"SWARM: ended lead {name} | id {entry['id']}")
     if not plan:
         return _dcio.EXIT_OK

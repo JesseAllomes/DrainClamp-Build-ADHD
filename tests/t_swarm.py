@@ -288,6 +288,15 @@ good(fake, root)
 code, out = start(root, note)
 check("a stale presence is fine", code == 0 and presence(root)["session"] == "alpha", out)
 
+root, note = fresh()
+fake = Fake()
+install(fake)
+dc_swarm.free_memory = lambda: dc_registry.claim_presence(root, "claude", "someone-else")  # after the check
+code, out = start(root, note)
+check("a session that takes the project during the checks blocks the launch",
+      code != 0 and "IN USE: someone-else" in out and not fake.launched() and not leads()
+      and presence(root)["session"] == "someone-else", out)
+
 # -- 4. memory ---------------------------------------------------------------
 root, note = fresh()
 fake = Fake()
@@ -316,6 +325,7 @@ code, out = start(root, note)
 check("untrusted folder: nothing started, tab command printed",
       code == _dcio.EXIT_CHECK_FAILED and len(fake.launched()) == 1 and not leads() and not fake.tabs()
       and f'wt.exe -w 0 new-tab -d "{root}" claude' in out, out)
+check("a start that did not happen lets the project go", presence(root) is None, presence(root))
 
 root, note = fresh()
 fake = Fake()
@@ -405,7 +415,7 @@ for label, bad in (("fails", ran("[]", rc=1)), ("is no list", ran('{"a": 1}'))):
     fake.listing_bad = bad
     code, out = start(root, note)
     check(f"a listing that {label} before the launch starts nothing",
-          code != 0 and not fake.launched() and not leads(), out)
+          code != 0 and not fake.launched() and not leads() and presence(root) is None, out)
 
 # a reservation is on record while the launch runs
 root, note = fresh()
@@ -702,8 +712,8 @@ check("next: stopped, then a new id under the same name",
       code == 0 and fake.stops() == [[CLAUDE, "stop", SID]] and entry.get("id") == NEW
       and entry.get("name") == "alpha" and entry.get("coordinator") == "boss" and entry.get("model") == "opus"
       and entry.get("note") == str(hand) and "status" not in entry, (code, out, entry))
-check("next: the place is reserved and presence released while starting",
-      seen.get("status") == "starting" and seen.get("presence") is None, seen)
+check("next: the place is reserved and the project held while starting",
+      seen.get("status") == "starting" and (seen.get("presence") or {}).get("session") == "alpha", seen)
 check("next: old entry in ended, presence with the new lead",
       dc_swarm.load_record()["ended"][-1]["id"] == SID and presence(root)["session"] == "alpha", out)
 
@@ -1042,6 +1052,92 @@ code, out = end(hand)
 check("a worktree made inside the repo is no uncommitted file; a listed folder in it is accepted",
       code == 0 and fake.stops(), out)
 
+hand, fake = at_start()
+commit(work, "f.txt")
+real_git = _dcio._git
+_dcio._git = lambda top, *a, **k: (1, "", "boom") if a[0] == "rev-list" else real_git(top, *a, **k)
+refused("a failing git rev-list is a failed check", fake, lambda: end(hand), "git rev-list: boom")
+_dcio._git = real_git
+
+hand, fake = at_start()
+commit(work, "f.txt")
+real_git = _dcio._git
+_dcio._git = lambda top, *a, **k: (1, "", "boom") if a[0] == "for-each-ref" else real_git(top, *a, **k)
+refused("a failing git for-each-ref is a failed check", fake, lambda: end(hand), "git for-each-ref: boom")
+_dcio._git = real_git
+
+hand, fake = at_start()
+side = tree("side", "-b", "feature")
+shutil.copytree(work / ".agent", side / ".agent")
+code, out = start(side, side / ".agent" / "note.md", name="beta")
+check("a second lead from another worktree of the project is refused",
+      code != 0 and "already a lead on record for this project: alpha" in out
+      and not fake.launched() and len(leads()) == 1, out)
+(side / "part").mkdir()
+check("one project in every worktree, another in a sub-folder",
+      dc_swarm.project_id(side) == dc_swarm.project_id(work) != dc_swarm.project_id(side / "part"))
+
+side_state = trees / "side" / ".agent" / "drainclamp-state.md"
+
+
+def state_copy():
+    tree("side", "-b", "feature")
+    side_state.parent.mkdir()
+    side_state.write_text("old")
+
+
+dc_state.compact_check = lambda where: (where.name != "side", "Gate 6 round open")
+hand, fake = at_start(state_copy)
+side_state.write_text("new")
+refused("an unsaved .agent copy in a worktree", fake, lambda: end(hand),
+        "worktree side: not saved: Gate 6 round open")
+side_state.write_text("old")
+code, out = end(hand)
+check("a copy untouched since the start is not checked", code == 0, out)
+dc_state.compact_check = lambda where: (True, "")
+
+inner = work / "tools" / "x"
+
+
+def nested_repo():
+    inner.mkdir(parents=True)
+    git(inner, "init", "-q", "-b", "main")
+    commit(inner, "in.txt")
+    (inner / "in.txt").write_text("mine")
+
+
+hand, fake = at_start(nested_repo)
+(inner / "in.txt").write_text("more")
+refused("more edits in a nested repository that was dirty", fake, lambda: end(hand), "proj/tools/x")
+(inner / "in.txt").write_text("mine")
+commit(inner, "c.txt")
+refused("a new commit in a nested repository that was dirty", fake, lambda: end(hand), "proj/tools/x")
+git(inner, "reset", "-q", "--hard", "HEAD~1")
+(inner / "in.txt").write_text("mine")
+code, out = end(hand)
+check("a nested repository as it was at the start is allowed", code == 0, out)
+
+
+def file_to_folder():
+    (work / "a.txt").unlink()
+    (work / "a.txt").mkdir()
+    (work / "a.txt" / "one.txt").write_text("1")
+
+
+hand, fake = at_start(file_to_folder)
+(work / "a.txt" / "one.txt").write_text("2")
+refused("a file in a folder that took a tracked file's place, changed", fake, lambda: end(hand),
+        "uncommitted since the start: proj/a.txt/one.txt")
+(work / "a.txt" / "one.txt").write_text("1")
+code, out = end(hand)
+check("a folder in a tracked file's place, as it was at the start, is allowed", code == 0, out)
+
+hand, fake = at_start(id=None, sessionId=None, status="unknown")
+fake.rows = [row(OTHER, cwd=tree("side", "-b", "feature"))]
+code, out = swarm("forget", "--name", "alpha")
+check("an entry with no id is kept while that name runs in another worktree",
+      code != 0 and lead(work) and "is running" in out, out)
+
 root, hand, fake = setup()
 dc_swarm.git_baseline = lambda r: {"git": True, "errors": ["git status failed: x"], "has_remote": False}
 refused("a git read error is a failed check", fake, lambda: end(hand), "git status failed", "no remote")
@@ -1051,6 +1147,13 @@ refused("git gone since the start", fake, lambda: end(hand), "git can't read")
 root, hand, fake = setup()
 code, out = end(hand)
 check("no git: said, and goes on", code == 0 and "no git: the push was not checked" in out, out)
+
+for started in (None, "nonsense"):
+    root, hand, fake = setup(started=started)
+    refused(f"a record that starts at {started}", fake, lambda: end(hand), "doesn't say when this lead started")
+
+root, hand, fake = setup()
+refused("--accept-unpushed with no git", fake, lambda: end(hand, "--accept-unpushed", "main"), "main: no git here")
 
 check("no call anywhere ever removes a session",
       not any(a[0] == CLAUDE and a[1] == "rm" for f in every for a, _ in f.calls))

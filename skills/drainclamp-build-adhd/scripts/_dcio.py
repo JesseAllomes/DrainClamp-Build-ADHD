@@ -297,18 +297,19 @@ def has_load_line(text: str) -> bool:
 def with_load_line(text: str) -> str:
     """`text` with LOAD_LINE under its title (or first), unless it already has one.
 
-    Keeps a byte order mark and the text's own line endings.
+    Keeps a byte order mark; the new line ends as the text's first line does.
     """
     if has_load_line(text):
         return text
     bom = "\ufeff" if text.startswith("\ufeff") else ""
     body = text[len(bom):]
-    nl = "\r\n" if "\r\n" in body else "\n"
-    title, rest = "", body
-    if body.startswith("#"):
-        title, _, rest = body.partition(nl)
+    first = (body.splitlines(keepends=True) or [""])[0]
+    nl = "\r\n" if first.endswith("\r\n") else "\n"  # a note may mix both
+    title = first if body.startswith("#") else ""
+    rest = body[len(title):]
+    if title and not title.endswith(("\n", "\r")):
         title += nl
-    gap = nl if rest.strip() and not rest.startswith(nl) and not title else ""
+    gap = nl if rest.strip() and not rest.startswith(("\n", "\r")) and not title else ""
     return f"{bom}{title}{LOAD_LINE}{nl}{gap}{rest}"
 
 

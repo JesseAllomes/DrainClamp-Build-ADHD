@@ -97,12 +97,12 @@ Each lead is its own Claude Code session in a named Windows Terminal tab. Only t
 - **Record.** `~/.drainclamp/swarm.json`. Names are letters, digits, spaces, dots, dashes and
   underscores. They hold no personal data.
 - **Checks before an end.** The session is not busy and not waiting on a question. `--compact-check`
-  says Safe. Nothing is uncommitted or unpushed in any worktree of the project beyond what was there
+  says Safe, also for an `.agent` copy in another worktree that changed since the start. Nothing is uncommitted or unpushed in any worktree of the project beyond what was there
   at the start. The hand-over note changed since the lead started. With no remote, it says the push
   was not checked. The session must match the record by both of its ids, never by name or folder
   alone: the listed folder moves when a lead enters a worktree.
 - **Refused.** `start` refuses a bad name, a note without the load line, a second lead for a project
-  and another live session in it. `next` and
+  (its other worktrees count as the same project) and another live session in it. `next` and
   `end` refuse a session that does not match the record. A failed check stops nothing.
 - **Held-back branch.** For a branch rightly not pushed, `next` and `end` take
   `--accept-unpushed BRANCH` (repeatable). It is printed and kept on the record. Uncommitted files

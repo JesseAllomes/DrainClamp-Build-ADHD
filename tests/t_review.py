@@ -1540,6 +1540,16 @@ for label, ids in (("git fails", None), ("git returns the wrong number of ids", 
               dc_review._stamps(fail, ["a.py"]) == {"a.py": dc_review._hash(fail, "a.py")})
         check(label + ": a git stamp counts as moved", dc_review._moved(fail, good) == ["a.py"])
 
+# Names Windows can't make, so the file system is patched.
+odd, asked = ["a.py", "link.py", "new\nline.py", '"quoted.py'], []
+with patch.object(dc_review, "_git", lambda *a: "".join(f"i/lf w/lf attr/\t{p}\0" for p in odd)), \
+        patch.object(dc_review, "_object_ids", lambda r, rels: asked.extend(rels) or ["0" * 40] * len(rels)), \
+        patch.object(Path, "is_file", lambda p: True), \
+        patch.object(Path, "is_symlink", lambda p: p.name == "link.py"):
+    got = dc_review._git_stamps(fail, odd)
+check("a symlink, a newline or a leading quote in the name keeps the raw stamp",
+      asked == ["a.py"] and got == {"a.py": "git:" + "0" * 40}, (asked, got))
+
 # r58: a batch re-check cannot override a waived finding
 wv = make_repo("batch-ignored")
 rv(wv, "config", "--mode", "milestone")

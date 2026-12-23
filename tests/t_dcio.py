@@ -258,6 +258,11 @@ check("a second pass changes nothing", _dcio.with_load_line(titled) == titled)
 crlf = _dcio.with_load_line("\ufeff# Restart\r\nstep one\r\n")
 check("CRLF and byte order mark are kept",
       crlf == f"\ufeff# Restart\r\n{LINE}\r\nstep one\r\n", repr(crlf))
+for ends in ("# T\na\nb\nc\nd\ne\nf\r\ng\n", "# T\r\na\nb\nc\nd\ne\nf\n"):
+    mixed = _dcio.with_load_line(ends)
+    check("mixed line endings: the line goes under the title, once",
+          _dcio.has_load_line(mixed) and mixed.splitlines()[:3] == ["# T", LINE, "a"]
+          and _dcio.with_load_line(mixed) == mixed and mixed.replace(LINE, "", 1).endswith(ends[5:]), mixed)
 check("an empty note gets the line", _dcio.has_load_line(_dcio.with_load_line("")))
 check("a title with no newline gets the line on its own row",
       _dcio.with_load_line("# Restart").splitlines()[:2] == ["# Restart", LINE])
