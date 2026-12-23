@@ -344,6 +344,8 @@ def materialise(dest: Path, *, clean: bool = True) -> dict:
     template, head = fixture_repo()
     keep = shutil.ignore_patterns(".git") if (repo / ".git").exists() else None
     shutil.copytree(template, repo, ignore=keep, dirs_exist_ok=True)
+    if keep:  # the repository that was kept has its own HEAD
+        head = git(repo, "rev-parse", "HEAD").stdout.strip()
     if not head:
         notes.append("git fixture SKIPPED: git unavailable or commit refused")
     write(repo / "notes_untracked.py", "def untracked_entry():\n    return 1\n")
@@ -406,7 +408,10 @@ def child_job():
             while dogs:
                 pid, pipe = dogs.pop()
                 os.close(pipe)
-                os.waitpid(pid, 0)
+                try:
+                    os.waitpid(pid, 0)
+                except OSError:
+                    pass
 
         return (lambda proc: dogs.append(dc_run._watchdog(proc.pid))), end
     import ctypes
@@ -474,7 +479,7 @@ def run_suites(tests: Path, root: Path, only: str | None, jobs: int, *,
             return script.stem, None, ""
         started = time.monotonic()
         row = run_suite(script)
-        if times is not None:
+        if times is not None and row[1] is not None:
             times[script.stem] = time.monotonic() - started
         if stop_first and row[1] not in (0, None):
             halted.set()
@@ -500,8 +505,8 @@ def run_suites(tests: Path, root: Path, only: str | None, jobs: int, *,
                 env={**env, "DC_FIXTURES": str(fixtures), "DRAINCLAMP_HOME": str(home)},
                 **_dcio.own_group(),
             )
+            live.add(proc)  # first, so a failed join still ends it
             join_job(proc)
-            live.add(proc)
         out, err, timed_out = _dcio.finish_tree(proc, SUITE_TIMEOUT)
         with lock:
             live.discard(proc)
@@ -597,7 +602,7 @@ def run_matrix(tests: Path, args: argparse.Namespace, *, queued: bool) -> int:
     for name, code, tail in results:
         print(f"NOT RUN  {name}" if code is None else f"{'PASS' if code == 0 else 'FAIL'}  {name}  {tail}")
     skipped = sum(1 for _name, code, _tail in results if code is None)
-    print(f"RESULT: {'FAIL' if failed else 'PASS'} "
+    print(f"RESULT: {'FAIL' if failed or skipped else 'PASS'} "
           f"({len(results) - failed - skipped}/{len(results)} suites"
           f"{f', {skipped} NOT RUN' if skipped else ''})")
     if queued:
@@ -606,7 +611,7 @@ def run_matrix(tests: Path, args: argparse.Namespace, *, queued: bool) -> int:
         print("SLOWEST: " + ", ".join(f"{name} {seconds:.1f}s" for name, seconds in slow))
     if args.keep:
         print(f"fixtures kept: {temp}")
-    return _dcio.EXIT_CHECK_FAILED if failed else _dcio.EXIT_OK
+    return _dcio.EXIT_CHECK_FAILED if failed or skipped else _dcio.EXIT_OK
 
 
 def version_changed(root: Path) -> bool:
@@ -641,13 +646,19 @@ def run_queued(tests: Path, args: argparse.Namespace) -> int:
         when = dc_reuse.lookup(before)
         if when:
             print(f"RESULT: PASS (reused: the identical full run passed {when}; --final runs it again)")
+            print(dc_run._summary(_dcio.EXIT_OK))  # `dc_run.py wait` looks for this line
             return _dcio.EXIT_OK
 
     result = dc_run.execute(argv, cwd=root, env=env, timeout=RUN_TIMEOUT, max_wait=MAX_WAIT,
                             quick=dc_run.is_quick(argv, root))
     encoding = sys.stdout.encoding or "utf-8"  # the console may not take every character
-    if result.output.strip():
-        print(result.output.rstrip("\n").encode(encoding, "replace").decode(encoding))
+    output = result.output.rstrip("\n")
+    if result.status in (dc_run.NOT_RUN, dc_run.TIMEOUT):  # a stopped run's own PASS doesn't count
+        output = "\n".join(line for line in output.split("\n") if not line.startswith("RESULT: PASS"))
+    if output.strip():
+        print(output.encode(encoding, "replace").decode(encoding))
+    if result.status == dc_run.TIMEOUT:
+        print("RESULT: FAIL (stopped at the time limit)")
     if result.status == dc_run.NOT_RUN:
         print("RESULT: NOT RUN (this is not a pass)")
     elif result.status == dc_run.PASS:
@@ -655,11 +666,11 @@ def run_queued(tests: Path, args: argparse.Namespace) -> int:
             dc_reuse.save(key(), before)
     elif result.code != _dcio.EXIT_NO_CHECKS:
         dc_reuse.save(key(), before, passed=False)
-    counted = ("not counted on this system" if result.processes is None else result.processes)
-    print(f"DCRUN: waited {result.waited:.1f}s, ran {result.ran:.1f}s, processes: {counted}")
+    code = dc_run.EXIT_FOR[result.status]
     if result.status == dc_run.FAIL and result.code is not None:
-        return result.code
-    return dc_run.EXIT_FOR[result.status]
+        code = result.code
+    print(dc_run._summary(code, result))
+    return code
 
 
 def main() -> int:
@@ -705,12 +716,12 @@ def main() -> int:
             _dcio.EXIT_NO_CHECKS,
         )
 
-    if os.environ.get(CHILD_ENV):
-        return run_matrix(tests, args, queued=True)
     if dc_run.settings()["classic"]:  # read before anything of the queue is touched
         if args.fix:
             print("--fix is off in classic mode")
         return run_matrix(tests, args, queued=False)
+    if os.environ.get(CHILD_ENV):
+        return run_matrix(tests, args, queued=True)
     return run_queued(tests, args)
 
 

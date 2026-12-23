@@ -527,12 +527,14 @@ def runs(out, name="t_a"):
 repo, out, queue, env = checkout(t_a="", t_b="", t_c="")
 code, text = selftest(repo, env)
 check("a full run passes and reports the process count",
-      code == 0 and "RESULT: PASS (3/3 suites)" in text and re.search(r"processes(:)? ", text) is not None,
+      code == 0 and "RESULT: PASS (3/3 suites)" in text and "DCRUN: exit 0," in text
+      and re.search(r"processes(:)? ", text) is not None,
       f"rc={code} {flat(text)}")
 check("the slowest suites are listed", "SLOWEST:" in text, flat(text))
 code, text = selftest(repo, env)
 check("a second identical run reuses the pass and says so",
-      code == 0 and "reused" in text and runs(out) == 1, f"rc={code} runs={runs(out)} {flat(text)}")
+      code == 0 and "reused" in text and "DCRUN: exit 0," in text and runs(out) == 1,
+      f"rc={code} runs={runs(out)} {flat(text)}")
 code, text = selftest(repo, env, "--final")
 check("--final runs again", code == 0 and "reused" not in text and runs(out) == 2,
       f"rc={code} runs={runs(out)} {flat(text)}")
@@ -586,8 +588,15 @@ with patch.dict(os.environ, {"DC_QUEUE_DIR": str(queue), "STUB_OUT": str(out)}),
             code = exc.code
 text = stdout.getvalue()
 check("a selftest that never got its turn exits 6 and is no pass",
-      code == 6 and "NOT RUN" in text and "RESULT: PASS" not in text and runs(out) == 0,
-      f"rc={code} {flat(text)}")
+      code == 6 and "NOT RUN" in text and "DCRUN: exit 6," in text
+      and "RESULT: PASS" not in text and runs(out) == 0, f"rc={code} {flat(text)}")
+
+# The place is free again and no pass is stored yet: a passing part must not store one.
+code, text = selftest(repo, env, "--only", "t_a")
+code2, text2 = selftest(repo, env)
+check("--only never saves a full pass",
+      code == 0 and code2 == 0 and "reused" not in text2 and runs(out) == 2,
+      f"rc={code},{code2} runs={runs(out)} {flat(text2)}")
 
 # classic: no queue and no reuse, even where the queue folder cannot be made.
 repo, out, queue, env = checkout(t_a="")
@@ -596,7 +605,10 @@ code, text = selftest(repo, env)
 check("without classic an unusable queue is NOT RUN", code == 6 and runs(out) == 0,
       f"rc={code} {flat(text)}")
 (queue / "run.json").write_text('{"classic": true}', encoding="utf-8")
+held = sorted(p.name for p in queue.rglob("*"))
 got = [selftest(repo, env) for _ in range(2)]
+now = sorted(p.name for p in queue.rglob("*"))
+check("classic writes nothing beside the queue", now == held, f"{held} -> {now}")
 check("classic runs every time with an unusable queue",
       [c for c, _t in got] == [0, 0] and runs(out) == 2
       and not any("reused" in t or "DCRUN" in t for _c, t in got),
