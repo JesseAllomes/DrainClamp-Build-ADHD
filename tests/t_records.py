@@ -166,6 +166,12 @@ rc, out = script("dc_review.py", "scope", "--round", "R1")
 check("an old open fix passes scope with nothing changed", rc == 0, out)
 check("its sidecar loses the paths at that write", "drainclamp-project.json" not in leaks(), leaks())
 
+current = records()
+current["old"] = {**current["old"], "tree": dc_verify.tree_fingerprint(root), "log": str(root / "logs" / "in.log")}
+(agent / "verify-records.json").write_text(json.dumps(current), encoding="utf-8")
+row = dc_verify.run_entry(entries[3], root, agent)
+check("an old full log path is still read", row.get("fail_key") == "assert 1 == 2", row)
+
 old_files()
 record("outside", outside / "out.log")  # a real run in the fix window rewrites the records file
 check("an old records file loses the paths at the next record", "verify-records.json" not in leaks(), leaks())
