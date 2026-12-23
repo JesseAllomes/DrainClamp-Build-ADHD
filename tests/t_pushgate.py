@@ -173,6 +173,84 @@ check("a stale installed scanner holds the push", rc != 0
 check("the hold verdict says where to install from", says_where(verdict), verdict)
 gate("install")
 
+# 8b. A check that never ran, or records that can't be trusted, holds the push
+def records(where, *rows, raw=None):
+    """rows: (tier, status, seconds past a fixed time). No rows and no raw: no file."""
+    path = where / ".agent" / "verify-records.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.unlink(missing_ok=True)
+    if rows:
+        raw = json.dumps({f"tier:{tier}": {"status": status, "when": f"2026-01-01T00:00:{sec:02d}+00:00"}
+                          for tier, status, sec in rows})
+    if raw is not None:
+        path.write_text(raw, encoding="utf-8")
+
+
+def verdict_of(root=repo):
+    rc, out = gate("check", root=root)
+    return rc, (out.strip().splitlines() or [""])[-1]
+
+
+never = ("PUSH: hold (NOT RUN: the final check never ran; run dc_verify.py --tier final again)")
+(repo / ".git" / "info" / "exclude").write_text(".agent/\n", encoding="utf-8")
+records(repo, ("final", "pass", 1))
+rc, verdict = verdict_of()
+check("a recorded pass goes on", rc == 0 and verdict == "PUSH: go", verdict)
+records(repo, ("final", "not-run", 10), ("milestone", "pass", 1))
+rc, verdict = verdict_of()
+check("an older pass then a check that never ran holds the push",
+      rc == _dcio.EXIT_CHECK_FAILED and verdict == never, (rc, verdict))
+records(repo, ("final", "not-run", 10), ("fast", "pass", 20))
+rc, verdict = verdict_of()
+check("a lower tier passing later does not clear the hold", rc != 0 and verdict == never, verdict)
+git(repo, "config", "core.hooksPath", ".husky")
+rc, verdict = verdict_of()
+check("a repo with its own hooksPath is held too", rc != 0 and verdict == never, verdict)
+git(repo, "config", "--unset", "core.hooksPath")
+records(repo, raw="{")
+rc, verdict = verdict_of()
+check("a damaged records file holds the push", rc != 0
+      and verdict.startswith("PUSH: hold (DAMAGED RECORDS: .agent/verify-records.json is not JSON"), verdict)
+records(repo)
+(repo / ".agent" / "verify-records.json").mkdir()
+rc, verdict = verdict_of()
+check("a records file that can't be opened holds the push", rc != 0
+      and verdict.startswith("PUSH: hold (DAMAGED RECORDS"), verdict)
+(repo / ".agent" / "verify-records.json").rmdir()
+records(repo, ("final", "not-run", 10))
+commit(repo, "d.txt", "clean words\n", "clean commit under a hold")
+rc, out = git(repo, "push", "-q", "origin", "HEAD:main", check_rc=False)
+check("the installed hook stays a scan only: it commits and pushes under a hold, without dc_verify",
+      rc == 0 and not list((home / "pii-gate").rglob("dc_verify*")) and gate("status", root=repo)[0] == 0, out)
+commit(repo, "e.txt", J("ring 0412", " 345", " 678\n"), "phone under a hold")
+rc, verdict = verdict_of()
+check("found PII is still named first", rc != 0 and verdict.startswith("PUSH: hold (PII found"), verdict)
+git(repo, "reset", "-q", "--hard", "HEAD~1")
+with patch.dict(sys.modules, {"dc_verify": None}):
+    rc, lines = dc_pushgate.check(repo, None)
+check("records that can't be asked about hold the push", rc != 0
+      and lines[-1].startswith("PUSH: hold (the check records could not be read"), lines)
+records(repo, ("final", "not-run", 10), ("final", "pass", 20))
+rc, verdict = verdict_of()
+check("after a real pass the push goes on", rc == 0 and verdict == "PUSH: go", verdict)
+records(repo)
+rc, verdict = verdict_of()
+check("with no records file the push goes on as before", rc == 0 and verdict == "PUSH: go", verdict)
+
+# a project in a sub-folder of a group repo keeps its own records
+member = repo / "member"
+member.mkdir()
+(member / ".drainclamp-project").write_text("", encoding="utf-8")
+records(member, ("final", "not-run", 10))
+rc, verdict = verdict_of(member)
+check("a sub-folder project's hold holds its push", rc != 0 and verdict == never, verdict)
+records(member)
+records(repo, ("final", "not-run", 10))
+rc, verdict = verdict_of(member)
+check("the repository's own hold reaches a sub-folder project", rc != 0 and verdict == never, verdict)
+records(repo)
+shutil.rmtree(member)
+
 # 9. uninstall: our hooksPath unset, our files gone, a foreign file kept
 (hooks / "notes.txt").write_text("mine", encoding="utf-8")
 rc, out = gate("uninstall")

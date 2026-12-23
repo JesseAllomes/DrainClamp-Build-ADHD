@@ -195,8 +195,12 @@ def status(root: Path | None, home: str | None) -> tuple[bool, list[str]]:
     return ok, lines
 
 
-def check(root: Path, home: str | None) -> tuple[int, list[str]]:
-    """Gate P: scan what pushing the current branch would publish."""
+def check(root: Path, home: str | None, project: Path | None = None) -> tuple[int, list[str]]:
+    """Gate P: scan what pushing the current branch would publish.
+
+    The check records hold it too: the repository's and, in a group repo, those of the
+    `project` folder asked about. It runs no checks itself.
+    """
     head = _git("rev-parse", "HEAD", cwd=root)
     if not head:
         raise DcError("no commits to push")
@@ -222,18 +226,24 @@ def check(root: Path, home: str | None) -> tuple[int, list[str]]:
             if ln.startswith("WARN")]
     if drift.returncode is None:
         out.append(f"WARN: the drift check timed out after {DRIFT_TIMEOUT}s")
-    verdict = push_verdict(scan_rc, gate_lines)
+    try:
+        import dc_verify  # here only: the git hook's copy of these scripts has no dc_verify
+        hold = dc_verify.record_hold(project or root) or dc_verify.record_hold(root)
+    except Exception as exc:  # no answer is not a yes
+        hold = f"the check records could not be read: {type(exc).__name__}"
+    verdict = push_verdict(scan_rc, gate_lines, hold)
     out.append(verdict)
     return (_dcio.EXIT_OK if verdict.startswith("PUSH: go") else _dcio.EXIT_CHECK_FAILED), out
 
 
-def push_verdict(scan_rc: int, gate_lines: list[str]) -> str:
+def push_verdict(scan_rc: int, gate_lines: list[str], hold: str = "") -> str:
     """The one line Gate P acts on: push only on `PUSH: go`.
 
     Hold when the scan found anything or failed, and when the hook is missing or its
-    copied scanner differs (the hook and this check must run the same scanner). A repo
-    with its own hooksPath may still push after a clean check: the gate covered this
-    push, not the user's manual ones.
+    copied scanner differs (the hook and this check must run the same scanner). Hold too
+    on a `hold` from the check records; the holds above are named first. A repo with its
+    own hooksPath may still push after a clean check: the gate covered this push, not the
+    user's manual ones.
     """
     text = " ".join(gate_lines)
     if scan_rc == _dcio.EXIT_CHECK_FAILED:
@@ -244,6 +254,8 @@ def push_verdict(scan_rc: int, gate_lines: list[str]) -> str:
         return "PUSH: hold (push gate not installed: the user runs dc_pushgate.py install)"
     if "differs from this plugin" in text:
         return f"PUSH: hold (installed scanner differs from this plugin: {WHERE_TO_INSTALL})"
+    if hold:
+        return f"PUSH: hold ({hold})"
     if "INACTIVE" in text:
         return "PUSH: go (manual pushes from this repo are not covered by the hook)"
     return "PUSH: go"
@@ -272,7 +284,7 @@ def main() -> int:
         ok, lines = status(root, args.home)
         print("\n".join(lines))
         return _dcio.EXIT_OK if ok else _dcio.EXIT_CHECK_FAILED
-    rc, lines = check(root, args.home)
+    rc, lines = check(root, args.home, _dcio.project_root(args.root))
     print("\n".join(lines))
     return rc
 
