@@ -10,6 +10,7 @@ These checks pin the refusal: no state means nothing executes, the exit code
 is the existing NO-CHECKS code rather than a new one, discovery still works
 before Gate 2 has run, and the escape hatch is explicit.
 """
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import os
 import subprocess
 import sys

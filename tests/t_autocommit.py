@@ -1,5 +1,6 @@
 """G9 auto-commit at a completed step: chunk start snapshot, guards, PII scan, work branch,
 clean-tree check, opt-out. Temp git repos only; reserved example data."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import subprocess

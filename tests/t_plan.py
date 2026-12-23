@@ -1,4 +1,5 @@
 """Planning gate and mandatory fan-out rule: dc_plan.py through dc_project.py plan / chunk start."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import subprocess

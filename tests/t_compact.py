@@ -1,4 +1,5 @@
 """G8: dc_state --compact-check conditions, agent records, and the opt-in idle hook."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import subprocess

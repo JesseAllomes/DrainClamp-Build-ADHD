@@ -1,4 +1,5 @@
 """Sidecar checks for dc_project.py: chunks, errors, to-dos, time, capsule; no board fields."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import subprocess

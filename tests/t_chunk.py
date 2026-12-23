@@ -1,4 +1,5 @@
 """dc_chunk.py checks: ambiguity refusal and read sizing."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import os
 import subprocess
 import sys

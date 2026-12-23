@@ -1,4 +1,5 @@
 """DC:LOG rollover and --promote-to-agents checks for dc_state.py."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import os
 import subprocess
 import sys

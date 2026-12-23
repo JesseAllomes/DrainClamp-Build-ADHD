@@ -3,6 +3,7 @@
 Sample PII is assembled at run time (J(...)) so that no line of this file matches a
 detector and trips the gate on its own repository.
 """
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import hashlib
 import io
 import json

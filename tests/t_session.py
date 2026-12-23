@@ -1,4 +1,5 @@
 """Registry and session-menu checks for dc_registry.py / dc_session.py."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import subprocess
