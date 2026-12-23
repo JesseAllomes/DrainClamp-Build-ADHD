@@ -28,9 +28,11 @@ for name in ("DC_SLOT", "DC_QUEUE_DIR", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID"):
 JOB = tmp / "job.py"
 JOB.write_text("""import os, sys, time
 log, name, limit, release = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4]
-def note(word):
-    with open(log, 'a') as f:
-        f.write(word + ' ' + name + '\\n')
+def note(word):  # one file a note: appends from several processes can overwrite each other on Windows
+    path = os.path.join(log, '%020d-%d' % (time.time_ns(), os.getpid()))
+    with open(path + '.part', 'w') as f:
+        f.write(word + ' ' + name)
+    os.replace(path + '.part', path)
 note('start')
 end = time.time() + limit
 while time.time() < end and not os.path.exists(release):
@@ -55,7 +57,8 @@ class Case:
         self.folder = self.dir / "proj-" f"{name}"
         self.folder.mkdir(parents=True)
         self.queue.mkdir()
-        self.log = self.dir / "log.txt"
+        (self.dir / "log").mkdir()
+        self.log = self.dir / "log"
         self.outputs = {}
         config = {"places": 1, "floor_gb": 0, "classic": False, **config}
         (self.queue / "run.json").write_text(json.dumps(config), encoding="utf-8")
@@ -97,7 +100,7 @@ class Case:
         return self.finish(self.start(f"run{self.count}", argv, *options, **extra))
 
     def lines(self):
-        return self.log.read_text().splitlines() if self.log.exists() else []
+        return [p.read_text() for p in sorted(self.log.iterdir()) if p.suffix != ".part"]
 
     def seen(self, line, limit=10):
         end = time.time() + limit
