@@ -369,6 +369,11 @@ check("a damaged records file: the close line names it",
 out = capsule_under(off, ("final", "not-run", 10), ("final", "pass", 20))
 check("after a real pass the close line is back", "All chunks done: close the milestone" in out, out)
 records(gate)
+(gate / ".agent" / "verify-records.json").mkdir()
+out = gate_capsule(off)
+check("a records file that can't be opened: the close line names it",
+      "do not close the milestone yet: DAMAGED RECORDS:" in out and "--close" not in out, out)
+(gate / ".agent" / "verify-records.json").rmdir()
 
 
 def held_repo(name):
@@ -417,6 +422,12 @@ rc, out = commit_under(held, "--verified")
 check("a damaged records file refuses the commit",
       out.startswith("NOT COMMITTED: DAMAGED RECORDS:") and "--verified" not in out
       and head_of(held) == tip, out)
+records(held)
+(held / ".agent" / "verify-records.json").mkdir()
+rc, out = commit_under(held, "--verified")
+check("a records file that can't be opened refuses the commit",
+      out.startswith("NOT COMMITTED: DAMAGED RECORDS:") and head_of(held) == tip, out)
+(held / ".agent" / "verify-records.json").rmdir()
 records(held, ("milestone", "not-run", 10), ("milestone", "pass", 20))
 rc, out = commit_under(held)
 check("after a real pass the commit goes on",
