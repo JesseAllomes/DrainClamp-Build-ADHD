@@ -37,7 +37,7 @@ from _dcio import DcError
 FIXTURE_SCHEMA = 1
 MANIFEST_NAME = "MANIFEST.txt"
 MAX_JOBS = 8
-SUITE_TIMEOUT = 20 * 60  # seconds for one suite; t_review.py takes about 10 minutes on a busy PC
+SUITE_TIMEOUT = 20 * 60  # seconds for one suite; the slowest takes minutes on a busy PC
 
 # --------------------------------------------------------------------------
 # Fixture bodies
