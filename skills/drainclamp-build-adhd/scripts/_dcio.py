@@ -100,22 +100,47 @@ class GenerationMismatch(DcError):
 # --------------------------------------------------------------------------
 
 
+_WHERE: dict[tuple, tuple[str, str]] = {}
+
+
+def git_where(start: Path | str) -> tuple[str, str] | None:
+    """(top level, prefix) of `start` as git prints them; None where git has no top level.
+
+    One `rev-parse` answers both, once per process and folder. Only an answer is kept: a
+    folder outside git is asked again, since a repository can be made there later. A kept
+    answer is checked against the disk (no repository gone, none made below it).
+    """
+    base = Path(start).resolve()
+    key = (str(base), os.environ.get("GIT_DIR"), os.environ.get("GIT_WORK_TREE"),
+           os.environ.get("GIT_CEILING_DIRECTORIES"))
+    found = _WHERE.get(key)
+    if found and _still_top(base, Path(found[0]).resolve()):
+        return found
+    try:
+        out = subprocess.run(["git", "rev-parse", "--show-toplevel", "--show-prefix"],
+                             cwd=str(base), capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = out.stdout.split("\n")  # the prefix line is empty at the top level
+    if out.returncode != 0 or not lines[0].strip():
+        return None
+    found = (lines[0].strip(), lines[1].strip() if len(lines) > 1 else "")
+    _WHERE[key] = found
+    return found
+
+
+def _still_top(base: Path, top: Path) -> bool:
+    for folder in (base, *base.parents):
+        if (folder / ".git").exists():
+            return folder == top and base.is_dir()
+    return False
+
+
 def repo_root(start: Path | str | None = None) -> Path:
     """Canonical repository root, falling back to cwd outside a git repo."""
     base = Path(start).resolve() if start else Path.cwd().resolve()
-    try:
-        out = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            cwd=str(base),
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return base
-    if out.returncode == 0 and out.stdout.strip():
-        return Path(out.stdout.strip()).resolve()
-    return base
+    found = git_where(base)
+    return Path(found[0]).resolve() if found else base
 
 
 PROJECT_MARKER = ".drainclamp-project"
@@ -166,12 +191,8 @@ def git_prefix(root: Path) -> str:
     Status and diff output is repo-relative whatever the cwd; this is what to strip
     to make it project-relative.
     """
-    try:
-        out = subprocess.run(["git", "rev-parse", "--show-prefix"], cwd=str(root),
-                             capture_output=True, text=True, timeout=15)
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    text = out.stdout.strip().replace("\\", "/") if out.returncode == 0 else ""
+    found = git_where(root)
+    text = found[1].replace("\\", "/") if found else ""
     return text if text.endswith("/") and "\0" not in text else ""  # a prefix always ends in `/`
 
 
@@ -883,6 +904,49 @@ def _file_hash(path: Path) -> str:
 
 def _in_agent_dir(rel: str, prefix: str) -> bool:
     return rel.startswith(prefix + AGENT_DIR_NAME + "/")
+
+
+def tree_status(top: Path) -> dict | None:
+    """HEAD, changes, untracked and ignored paths of the whole tree, from one `git status`.
+
+    {"head", "branch", "changed": [(record, path)], "untracked": [path], "ignored": [path]};
+    a `record` is the porcelain v2 text before the path (state, modes, object ids), and an
+    ignored path ending in `/` is a whole folder whose contents are not listed. None when
+    git cannot say.
+    """
+    rc, out, _ = _git(top, "--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z",
+                      "--untracked-files=all", "--ignored=matching", binary=True)
+    if rc != 0:
+        return None
+    found = {"head": "", "branch": "", "changed": [], "untracked": [], "ignored": []}
+    fields = iter(os.fsdecode(out).split("\0"))
+    spaces = {"1": 8, "2": 9, "u": 10}  # fields before the path, by record type
+    for entry in fields:
+        kind = entry[:1]
+        if entry.startswith("# branch.oid "):
+            found["head"] = entry[13:]
+        elif entry.startswith("# branch.head "):
+            found["branch"] = entry[14:]
+        elif kind in spaces:
+            parts = entry.split(" ", spaces[kind])
+            record, path = " ".join(parts[:-1]), parts[-1]
+            if kind == "2":
+                record += " " + next(fields, "")  # the old path is its own field
+            found["changed"].append((record, path))
+        elif kind == "?":
+            found["untracked"].append(entry[2:])
+        elif kind == "!":
+            found["ignored"].append(entry[2:])
+    return found
+
+
+def index_files(top: Path) -> list[tuple[str, str]] | None:
+    """[(tag, path)] of the index. A lower-case tag is assume-unchanged and `S` is
+    skip-worktree: files `git status` says nothing about. None when git cannot say."""
+    rc, out, _ = _git(top, "ls-files", "-v", "-z", binary=True)
+    if rc != 0:
+        return None
+    return [(entry[0], entry[2:]) for entry in os.fsdecode(out).split("\0") if len(entry) > 2]
 
 
 def dirty_files(root: Path) -> dict[str, str]:
