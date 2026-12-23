@@ -1213,24 +1213,30 @@ def scope_check(root: Path, fix: dict) -> tuple[list[str], list[str]]:
     return modified, [p for p in modified if p not in allowed]
 
 
-def _batches(rnd: dict) -> list[dict]:
-    """The round's fix batches, oldest first, the current one last."""
-    return [b for b in [*(rnd.get("accepted_fix_batches") or []), rnd.get("fix")] if b]
-
-
 def unjudged(root: Path, rnd: dict, fid: str) -> str:
-    """Why a ticket can't be marked fixed: its files aren't what the re-check read. Empty when they are.
+    """Why a ticket can't be marked fixed: its files aren't what scope and the re-check read. Empty when they are.
 
-    With no re-check on record for these files, only a ticket that changed nothing is refused.
+    `saw` on a re-check run holds each ticket's files as it was given them; a newer ticket voids it
+    (None). With no re-check on record, only a ticket whose latest fix changed nothing is refused.
     """
-    batches = [b for b in _batches(rnd) if fid in (b.get("allow") or {})]
-    paths = {p for b in batches for p in b["allow"][fid]}
-    saw = next((r["saw"] for r in reversed(rnd["runs"]) if isinstance(r.get("saw"), dict)), {})
-    if paths and paths <= set(saw):
-        moved = sorted(p for p in paths if _hash(root, p) != saw[p])
+    fix = rnd.get("fix") or {}
+    checked, before = fix.get("checked_hashes") or {}, fix.get("files") or {}
+    batches = [b for b in [*(rnd.get("accepted_fix_batches") or []), fix] if fid in (b.get("allow") or {})]
+    if not batches:
+        return ""
+    paths = sorted(batches[-1]["allow"][fid])
+    stale = [p for p in paths if (p in checked or p in before) and _hash(root, p) != checked.get(p, before.get(p))]
+    if stale:
+        return f"{', '.join(stale[:5])} changed since scope"
+    record = next((r["saw"] for r in reversed(rnd["runs"]) if fid in (r.get("saw") or {})), None)
+    if record is not None:
+        saw = record[fid]
+        if saw is None:
+            return "its ticket is newer than the re-check"
+        moved = [p for p in paths if _hash(root, p) != saw.get(p)]
         return f"{', '.join(moved[:5])} changed since the re-check read it" if moved else ""
-    if paths and not any(paths & set(b.get("modified") or []) for b in batches):
-        return f"its fix changed none of {', '.join(sorted(paths)[:5])}"
+    if not set(paths) & set(batches[-1].get("modified") or []):
+        return f"its fix changed none of {', '.join(paths[:5])}"
     return ""
 
 
@@ -2334,8 +2340,9 @@ def main() -> int:
                 fix["records_at"] = dc_verify.load_records(agent)
             run = {"role": args.role, "model": _clip(args.model, 40), "at": _now(), "found": None}
             if args.role == "recheck":  # its verdict stands only for the content it is given now
-                run["saw"] = {p: _hash(root, p) for b in _batches(rnd)
-                              for paths in (b.get("allow") or {}).values() for p in paths}
+                run["saw"] = {fid: {p: _hash(root, p) for p in paths}
+                              for b in [*(rnd.get("accepted_fix_batches") or []), rnd.get("fix") or {}]
+                              for fid, paths in (b.get("allow") or {}).items()}  # latest batch wins
             rnd["runs"].append(run)
             used = sum(1 for r in rnd["runs"] if r["role"] not in UNCAPPED_ROLES)
             out.append(f"REVIEW {args.round} run {used}/{cap}: {args.role} ({args.model})"
@@ -2521,6 +2528,9 @@ def main() -> int:
             f["ticket"] = text
             f["ticket_round"] = rnd["id"]
             fix = snapshot(root, rnd, args.id, allow)
+            for r in rnd["runs"]:  # an earlier re-check never read this ticket's fix
+                if args.id in (r.get("saw") or {}):
+                    r["saw"][args.id] = None
             if not fix.get("guard"):
                 fix["guard"] = guard_digest(root, rv, records=False)
                 fix["records"] = record_pins(root)
@@ -2544,7 +2554,7 @@ def main() -> int:
             if isinstance(judged, dict):  # a verdict stands only for the content it was given on
                 now = {p: _hash(root, p) for p in modified}
                 breach = breach + [f"{p} (changed after the re-check)"
-                                   for p in sorted({*judged, *now}) if judged.get(p) != now.get(p) and p not in breach]
+                                   for p in sorted(judged) if judged[p] != now.get(p) and p not in breach]
             pinned = isinstance(fix.get("records"), dict)
             if fix.get("guard") and guard_digest(root, rv, records=not pinned) != fix["guard"]:
                 breach = breach + [".agent/ (review findings or config, state, charter or verify records)"]
@@ -2609,8 +2619,8 @@ def main() -> int:
                               "run dc_review.py scope first")
             why = unjudged(root, rnd, f["id"])
             if why:
-                raise DcError(f"STALE: {f['id']}: {why}; nothing recorded. Run scope, then register "
-                              "and run a new re-check, or reopen it", _dcio.EXIT_TIMEOUT)
+                raise DcError(f"STALE: {f['id']}: {why}; nothing recorded. Run scope; if it is still "
+                              "refused, register and run a new re-check, or reopen it", _dcio.EXIT_TIMEOUT)
             f["status"] = "fixed"
             f["fix_note"] = _clip(note, TEXT_CAP["note"])
             f["resolved_at"] = _now()
@@ -2659,7 +2669,12 @@ def main() -> int:
             apply_resolve(rv)
             for pin in held:
                 pin["guard"] = digest(pin)
-                pin["judged"] = dict(pin.get("checked_hashes") or {})  # what the verdict was about
+                # What the verdicts were about: the files of tickets marked fixed, None when unchanged.
+                judged = {p: (pin.get("checked_hashes") or {}).get(p)
+                          for fid, paths in (pin.get("allow") or {}).items()
+                          if _finding(rv, fid)["status"] == "fixed" for p in paths}
+                if judged:
+                    pin["judged"] = judged
         change(repin_resolve)
         if batch:
             fixed = [ln.split()[1] for ln in out]

@@ -1138,6 +1138,57 @@ rc, out = rv(s11, "resolve", "--round", "R1", "--file", "-",
              stdin=RESOLVED + "\n" + RESOLVED.replace("r1", "r2"))
 check("one re-check after two batches resolves both", rc == 0 and "2 fixed" in out, out)
 
+# -- a second try needs its own re-check; an edit scope never saw goes back to scope ---------------
+def recheck(root):
+    rv(root, "run", "--round", "R1", "--role", "recheck", "--model", "sonnet")
+
+
+def ticket(root, allow, fid="r1"):
+    return rv(root, "ticket", "--round", "R1", "--id", fid, "--allow", allow, "--file", "-", stdin="TICKET\n")
+
+
+s12 = passed_scope("second-ticket-wider", ONE)
+recheck(s12)
+ticket(s12, "a.py;b.py")
+put(s12, FIX + "# late\n")
+rescope("a wider ticket's scope is ok", s12, True)
+rc, out = rv(s12, "resolve", "--round", "R1", "--file", "-", stdin=RESOLVED)
+check("a ticket newer than the re-check can't take its verdict", rc == 5 and "newer" in out, (rc, out))
+recheck(s12)
+rc, out = rv(s12, "resolve", "--round", "R1", "--file", "-", stdin=RESOLVED)
+check("a new re-check of the wider ticket is accepted", rc == 0 and "1 fixed" in out, out)
+
+for name, judged in (("rejected", True), ("no-recheck", False)):
+    s13 = passed_scope(f"retry-blocked-{name}", ONE)
+    if judged:
+        recheck(s13)
+    rv(s13, "resolve", "--id", "r1", "--reopen", "--note", "NOT-RESOLVED")
+    rv(s13, "decide", "--set", "r1=fix")
+    ticket(s13, "a.py")
+    rescope(f"a retry that changed nothing passes scope ({name})", s13, True)
+    rc, out = rv(s13, "resolve", "--id", "r1", "--fixed")
+    check(f"a retry that changed nothing can't be marked fixed ({name})", rc == 5, (rc, out))
+
+s14 = passed_scope("edit-before-recheck", ONE)
+put(s14, FIX + "# late\n")
+recheck(s14)
+rc, out = rv(s14, "resolve", "--round", "R1", "--file", "-", stdin=RESOLVED)
+check("an edit scope never saw is refused, and sent to scope", rc == 5 and "since scope" in out, (rc, out))
+rescope("scope takes the edit", s14, True)
+rc, out = rv(s14, "resolve", "--round", "R1", "--file", "-", stdin=RESOLVED)
+check("the re-check read that content, so it still counts", rc == 0 and "1 fixed" in out, out)
+rc, out = rv(s14, "finish", "--round", "R1")
+check("and the round finishes, not stuck", rc == 0 and "REVIEW-PASS" in out, out)
+
+s15 = passed_scope("reopen-after-edit", ONE)
+recheck(s15)
+put(s15, FIX + "# late\n")
+rv(s15, "resolve", "--id", "r1", "--reopen", "--note", "edited")
+rescope("scope is ok after a reopen that fixed nothing", s15, True)
+rv(s15, "decide", "--set", "r1=fix")
+rc, out = ticket(s15, "a.py")
+check("and the finding takes a new ticket", rc == 0 and "stored" in out, out)
+
 # -- verify records: a real run after the fixer is no breach, a forged record is ---------------
 vr = fixing_repo("records-rerun", finding("loop stops one item early", "for i in range(len(items) - 1):"))
 dc_verify.save_record(vr / ".agent", "selftest", "sha256:abc", "pass", "s.log", dc_verify.tree_fingerprint(vr))
