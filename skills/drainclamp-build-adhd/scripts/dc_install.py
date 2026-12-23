@@ -934,10 +934,10 @@ def resume_hook_run() -> int:
         if root is not None:
             lines = dc_project.capsule(root, dc_project.load(root / _dcio.AGENT_DIR_NAME))
             text = chr(10).join([
-                "DrainClamp resume after /clear:", *lines,
+                "DrainClamp resume after /clear:", _dcio.LOAD_LINE, *lines,
                 "On the user's first message (a short word such as go, next or continue), "
-                "run this first and continue from its Next line: "
-                + dc_state.resume_prompt(root).split(": ", 1)[1]])
+                "load that skill, then run this and continue from its Next line: "
+                + dc_state.resume_command(root)])
         try:
             log = dc_registry.home_dir() / "resume-hook.log"
             log.parent.mkdir(parents=True, exist_ok=True)

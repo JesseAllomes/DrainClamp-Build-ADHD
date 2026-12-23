@@ -66,7 +66,10 @@ check("unignored .agent warning emitted once",
       "not ignored" in r1.stdout and "not ignored" not in r2.stdout)
 capsule = repo / ".agent" / dc_state.RESUME_NAME
 check("resume capsule emitted", capsule.exists())
-check("resume capsule is bounded", capsule.stat().st_size < 512)
+check("resume capsule is bounded", capsule.stat().st_size < 1024)
+check("m54: capsule loads the skill, directly under its title",
+      _dcio.has_load_line(capsule.read_text(encoding="utf-8"))
+      and capsule.read_text(encoding="utf-8").splitlines()[1] == _dcio.LOAD_LINE)
 check("resume capsule carries generation", "Generation: 3" in capsule.read_text(encoding="utf-8"))
 
 # --- --mark / --close ------------------------------------------------------
@@ -446,8 +449,12 @@ pg_posix = str(pg.resolve()).replace("\\", "/")
 r = run(pg, "--purge-check", "--host", "claude")
 lines = r.stdout.splitlines()
 SESSION_PY = (SCRIPTS / "dc_session.py").resolve().as_posix()
+LOAD_PROMPT = (f"First load the skill `{_dcio.SKILL_ID}` with the Skill tool. "
+               "Then resume DrainClamp: run python ")
+check("m54: resume_command is the bare command the hook prints",
+      dc_state.resume_command(pg) == f'run python "{SESSION_PY}" --resume {pg_posix}')
 check("t21: PURGE prints the /clear prompt for Claude Code", len(lines) == 3 and lines[0].startswith("PURGE")
-      and lines[2] == f'Run /clear now, then paste: Resume DrainClamp: run python "{SESSION_PY}" --resume {pg_posix}',
+      and lines[2] == f'Run /clear now, then paste: {LOAD_PROMPT}"{SESSION_PY}" --resume {pg_posix}',
       r.stdout + r.stderr)
 marker = pg / ".agent" / "drainclamp-resume.json"
 check("m47: a Claude PURGE line leaves a resume marker",
@@ -455,7 +462,7 @@ check("m47: a Claude PURGE line leaves a resume marker",
 marker.unlink(missing_ok=True)
 r = run(pg, "--purge-check", "--host", "other")
 check("t21: another host gets the fresh-session line",
-      r.stdout.splitlines()[-1] == f"Start a fresh session and resume with dc_session.py --resume {pg_posix}.", r.stdout)
+      r.stdout.splitlines()[-1] == f"Start a fresh session, load the drainclamp-build-adhd skill first, then resume with dc_session.py --resume {pg_posix}.", r.stdout)
 check("m47: a non-Claude PURGE leaves no resume marker", not marker.exists(), str(marker))
 run(pg, "--set", "ROADMAP", "--file", str(roadmap(pg, [("m1", "one", "a.py", "done"), ("m2", "two", "a.py", "active")])))
 r = run(pg, "--purge-check", "--host", "claude")
@@ -472,7 +479,7 @@ r = run(sp_root, "--purge-check", "--host", "claude")
 sp_posix = str(sp_root.resolve()).replace("\\", "/")
 check("r116: a path with spaces is quoted in the resume line",
       r.stdout.splitlines()[-1]
-      == f'Run /clear now, then paste: Resume DrainClamp: run python "{SESSION_PY}" --resume "{sp_posix}"',
+      == f'Run /clear now, then paste: {LOAD_PROMPT}"{SESSION_PY}" --resume "{sp_posix}"',
       r.stdout + r.stderr)
 
 
