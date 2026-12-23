@@ -813,6 +813,35 @@ check("classic: no queue, no reuse, no added -n, even with the queue folder unus
           and "DCRUN" not in o.stdout + o.stderr for o in outs) and "ARGV []" in log,
       outs[1].stdout + outs[1].stderr + log)
 
+again = real_repo("classic-reuse", [suite()])
+with queue_dir() as folder:
+    outs = [verify(again, "--tier", "milestone") for _ in range(2)]
+    (folder / "run.json").write_text('{"classic": true}', encoding="utf-8")
+    outs.append(verify(again, "--tier", "milestone"))
+check("classic reuses no pass that the queue would reuse",
+      "reused from" in outs[1].stdout and outs[2].returncode == 0
+      and "reused" not in outs[2].stdout and "RAN:" not in outs[2].stdout,
+      outs[1].stdout + outs[2].stdout + outs[2].stderr)
+
+for label, entry in (("allowlisted", suite()),
+                     ("approval", suite(rid="custom", argv=[sys.executable, "check.py"]))):
+    locked = real_repo("locked-" + label, [entry], **{"check.py": "print('ok')\n"})
+    (locked / ".agent" / dc_verify.RECORDS_NAME).mkdir()
+    for extra in ([], ["--fix"]):
+        out = verify(locked, "--tier", "milestone", *extra)
+        check(f"unreadable records, {label} {extra}: no PASS and not exit 0",
+              out.returncode != 0 and "RESULT: PASS" not in out.stdout + out.stderr,
+              out.stdout + out.stderr)
+try:
+    status = dc_verify.run_entry(entry, locked, locked / ".agent", classic=True)["status"]
+except OSError as exc:
+    status = repr(exc)
+check("unreadable records: an entry that needs approval asks for it",
+      status == dc_verify.APPROVAL, status)
+line = dc_verify.ran_line([{"id": "a", "waited": 0.0, "processes": None, "duration": 1.0}])
+check("an uncounted process total is worded as planned",
+      "processes: not counted on this system" in line, line)
+
 ran, programs = [], []
 
 

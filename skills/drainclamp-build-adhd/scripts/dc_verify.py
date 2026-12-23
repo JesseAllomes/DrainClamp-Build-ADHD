@@ -786,7 +786,10 @@ def run_entry(entry: dict, root: Path, agent: Path, final: bool = False,
             row.update(status=UNSAFE, detail=_dcio.collapse(str(exc), 160))
             return row
     if known is None:
-        record = load_records(agent).get(entry["id"])
+        try:
+            record = load_records(agent).get(entry["id"])
+        except OSError:  # not inside load_records: save_record would drop the stored ones
+            record = None
         digest = digest_for(argv, cwd)
         if isinstance(record, dict) and record.get("digest") == digest:
             tree = tree_fingerprint(root)
@@ -978,9 +981,10 @@ def ran_line(rows: list[dict]) -> str:
     if not ran:
         return ""
     counts = [r["processes"] for r in ran]
-    processes = "not counted on this system" if None in counts else sum(counts)
+    processes = "processes: not counted on this system" if None in counts \
+        else f"processes {sum(counts)}"
     slowest = sorted(ran, key=lambda r: -r["duration"])[:5]
-    return (f"RAN: waited {sum(r['waited'] for r in ran):.1f}s, processes {processes}, slowest: "
+    return (f"RAN: waited {sum(r['waited'] for r in ran):.1f}s, {processes}, slowest: "
             + ", ".join(f"{r['id']} {r['duration']:.1f}s" for r in slowest))
 
 
@@ -1161,6 +1165,11 @@ def main() -> int:
     # nothing to look at. Skipping them is honest; running them unscoped would
     # quietly turn the fast tier into the final one.
     idle = args.tier == "fast" and origin != "unavailable" and not changed
+    try:
+        load_records(agent)  # found now, not after a PASS is printed
+    except OSError as exc:
+        raise DcError(f"cannot read {records_path(agent)}: {_dcio.collapse(str(exc), 160)}. "
+                      "Nothing was run.", _dcio.EXIT_INTERNAL)
     classic = dc_run.settings()["classic"]  # before anything of the queue is touched
     final = args.tier == "final"
     rows: list[dict] = []
