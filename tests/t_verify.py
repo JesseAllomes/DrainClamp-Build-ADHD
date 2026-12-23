@@ -618,6 +618,19 @@ for label, base_rel, site in (("Windows", "Python312", "Python312/site-packages"
         (base / "pyvenv.cfg").write_text("home = elsewhere\n", encoding="utf-8")
         check(f"{label} a venv ignores the per-user folder", dc_verify.has_xdist(exe) is False)
 
+with machine(have), patch.dict(os.environ, {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}):
+    check("plugin autoload off: xdist would not load, so no -n",
+          full_argv(plain)["pytest"] == ["pytest"] and advice(plain, ["pytest"]) == "")
+userbase = xd / "user-only"
+package(userbase / "Python312" / "site-packages", "xdist")
+install(xd / "off" / "Python312", False)
+with machine(xd, userbase=userbase), patch.dict(os.environ, {"PYTHONNOUSERSITE": "1"}):
+    check("PYTHONNOUSERSITE: the per-user folder does not count",
+          dc_verify.has_xdist(xd / "off" / "Python312" / "python.exe") is False)
+with machine(have), patch.object(dc_verify, "has_xdist", side_effect=RuntimeError("no home")):
+    check("a lookup that fails gives no advice and no error",
+          full_argv(plain)["pytest"] == ["pytest"] and advice(plain, ["pytest"]) == "")
+
 
 def run_main(root, *args):
     out, err = io.StringIO(), io.StringIO()

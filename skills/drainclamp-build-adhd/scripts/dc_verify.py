@@ -315,7 +315,8 @@ _TAKES_FILE = {"-c", "--junitxml", "--junit-xml", "--ignore", "--deselect", "--c
 def has_xdist(exe: Path) -> bool | None:
     """Whether the Python that `exe` belongs to has xdist; None when no pytest is found there."""
     prefix = exe.parent.parent if exe.parent.name.lower() in ("scripts", "bin") else exe.parent
-    venv = (prefix / "pyvenv.cfg").is_file()
+    # A venv, or this switch, leaves the per-user folder out.
+    no_user = bool(os.environ.get("PYTHONNOUSERSITE")) or (prefix / "pyvenv.cfg").is_file()
     user = os.environ.get("PYTHONUSERBASE") or (
         Path(os.environ.get("APPDATA") or Path.home()) / "Python" if os.name == "nt"
         else Path.home() / ".local")
@@ -327,13 +328,13 @@ def has_xdist(exe: Path) -> bool | None:
         roots = [prefix, prefix / "local"] if prefix.name == "usr" else [prefix]
         sites = [r / lib / name / kind for r in roots for lib in ("lib", "lib64")
                  for name in (f"python{ver}", "python3") for kind in ("site-packages", "dist-packages")]
-        if not venv:
+        if not no_user:
             sites.append(Path(user) / "lib" / f"python{ver}" / "site-packages")
         groups.append(sites)
     if not groups:  # Windows
         sites = [prefix / "Lib" / "site-packages", prefix / "site-packages"]
         tag = re.fullmatch(r"(?i)python(\d+)", prefix.name)
-        if tag and not venv:
+        if tag and not no_user:
             sites.append(Path(user) / f"Python{tag[1]}" / "site-packages")
         groups.append(sites)
     found = [any((d / "xdist" / "plugin.py").is_file() for d in sites)
@@ -368,15 +369,17 @@ def full_suite(root: Path, argv: list[str], cwd: str) -> bool:
 def side_by_side(root: Path, argv: list[str], cwd: str) -> tuple[bool, list[str]] | None:
     """(xdist is there, the argv with -n) for a full pytest run without -n, else None."""
     workers = min(MAX_WORKERS, os.cpu_count() or 1)
-    if workers < 2 or not full_suite(root, argv, cwd) or any(_HAS_N.match(a) for a in argv[1:]):
+    if workers < 2 or os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD"):
         return None
     try:
+        if not full_suite(root, argv, cwd) or any(_HAS_N.match(a) for a in argv[1:]):
+            return None
         workdir = _dcio.resolve_cwd(cwd, root)
         exe = _resolved_executable(argv[0], workdir)  # the one run_entry would start
         there = None if exe is None else has_xdist(exe)
         if there is None or addopts_has_n(root) or addopts_has_n(workdir):
             return None
-    except (DcError, OSError, UnicodeError):
+    except (DcError, OSError, RuntimeError, UnicodeError):  # RuntimeError: no home folder
         return None
     dist = [] if any(a.startswith("--dist") for a in argv) else ["--dist", "loadfile"]
     return there, [*argv, "-n", str(workers), *dist]
@@ -387,9 +390,12 @@ def xdist_advice(root: Path, entries: list[dict]) -> str:
 
     The first full-suite pytest entry decides: stored ones come before discovered ones.
     """
-    entry = next((e for e in entries
-                  if full_suite(root, e["argv"], e.get("cwd", "."))), None)
-    hit = entry and side_by_side(root, entry["argv"], entry.get("cwd", "."))
+    try:
+        entry = next((e for e in entries
+                      if full_suite(root, e["argv"], e.get("cwd", "."))), None)
+        hit = entry and side_by_side(root, entry["argv"], entry.get("cwd", "."))
+    except (OSError, ValueError):
+        return ""  # advice never changes a run
     if not hit:
         return ""
     there, argv = hit
