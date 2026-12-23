@@ -547,7 +547,11 @@ before = runs(out)
 codes = [selftest(repo, env)[0] for _ in range(2)]
 check("a changed plugin.json turns reuse off", codes == [0, 0] and runs(out) == before + 2,
       f"{codes} runs={runs(out) - before}")
-plugin.write_text('{"version": "1.0.0"}\n', encoding="utf-8")
+plugin.write_bytes(b'{"version": "1.0.0"}\n')  # the committed bytes, with no CRLF
+before = runs(out)
+code, text = selftest(repo, env)
+check("a restored plugin.json turns reuse on again",
+      code == 0 and "reused" in text and runs(out) == before, f"rc={code} {flat(text)}")
 
 (out / "fail-t_b").write_text("x")
 code, text = selftest(repo, env, "--final")
@@ -606,7 +610,8 @@ check("without classic an unusable queue is NOT RUN", code == 6 and runs(out) ==
       f"rc={code} {flat(text)}")
 (queue / "run.json").write_text('{"classic": true}', encoding="utf-8")
 held = sorted(p.name for p in queue.rglob("*"))
-got = [selftest(repo, env) for _ in range(2)]
+# The second carries the queued child's marker: classic is still read first.
+got = [selftest(repo, env), selftest(repo, {**env, "DC_SELFTEST_CHILD": "1"})]
 now = sorted(p.name for p in queue.rglob("*"))
 check("classic writes nothing beside the queue", now == held, f"{held} -> {now}")
 check("classic runs every time with an unusable queue",
