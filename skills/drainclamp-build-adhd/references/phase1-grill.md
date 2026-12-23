@@ -60,7 +60,8 @@ prevent.
 Every material decision goes into `DC:DECISIONS`, one per line, in the form
 `<question> -> <answer> (<source: user | charter | repo convention | assumed | Claude default>)`.
 
-`dc_state.py --set DECISIONS` checks only the lines a write adds. An added line with no source
+`dc_state.py --set DECISIONS` checks the source of the lines a write adds, and refuses a write that
+drops or edits one (`phase2-blueprint.md`, DC:ROADMAP). An added line with no source
 parenthetical is refused. A line whose only source is Claude (`Claude default`, `Claude`) is a
 direction you picked alone: consult first (`dc_review.py consult --kind direction`, see
 `phase4-implement.md`, "Advisor gate") and write `advice V<n>` in its parenthetical, or

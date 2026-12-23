@@ -22,6 +22,7 @@ import posixpath
 import re
 import subprocess
 import sys
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -451,6 +452,24 @@ def load(state_path: Path) -> State:
     return State.parse(text)
 
 
+def fix_window(agent: Path) -> str | None:
+    """The open Gate 6 round whose current fix has had a fixer run, or None.
+
+    Its scope check holds a hash of the state file, so any state write now reads as a
+    breach. A sidecar that cannot be read, or has an odd shape, blocks nothing.
+    """
+    try:
+        data = json.loads(_dcio.read_text(agent / "drainclamp-project.json") or "{}")
+        for rnd in data["review"]["rounds"]:
+            fix = rnd.get("fix")
+            if (not (rnd.get("finished") or rnd.get("aborted")) and fix and fix.get("guard")
+                    and any(r.get("role") == "fixer" for r in rnd["runs"][fix["runs_at"]:])):
+                return str(rnd["id"])
+    except (OSError, ValueError, LookupError, TypeError, AttributeError):
+        pass
+    return None
+
+
 def mutate(state_path: Path, lock_dir: Path, apply_fn, expect: int | None = None) -> int:
     """Locked read-modify-replace. Returns the committed generation.
 
@@ -468,6 +487,16 @@ def mutate(state_path: Path, lock_dir: Path, apply_fn, expect: int | None = None
     than overwritten.
     """
     with _dcio.FileLock(lock_dir):
+        rid = fix_window(lock_dir)
+        if rid:  # before apply_fn, which may move log lines to the archive
+            review = (f'python "{(Path(__file__).resolve().parent / "dc_review.py").as_posix()}" '
+                      f'--root {_quoted_root(lock_dir.parent)}')
+            raise DcError(
+                f"state not written: Gate 6 round {rid} has an open fix, and a state write now "
+                f"would be a SCOPE-BREACH.\nEither finish the round: {review} finish --round {rid}\n"
+                f'or abort it: {review} abort --round {rid} --reason "<why>"\n'
+                "To save now (usage running out), write it in the next-step note, a plain file "
+                "that is not blocked: .agent/next-steps.md", _dcio.EXIT_CHECK_FAILED)
         text = _dcio.read_text(state_path)
         fresh_file = text is None
         state = State.parse(template_text() if fresh_file else text)
@@ -1124,6 +1153,50 @@ def supersede_decision(raw: str, n: int, by: int) -> str:
     return "\n".join(lines)
 
 
+DROP_SHOWN = 5
+
+
+def guard_drop(section: str, old: str, new: str, allow: int | None) -> None:
+    """Refuse a `--set ROADMAP|DECISIONS` that loses rows or decisions, unless `--allow-drop`
+    gives the exact number. A stale file given to --set once wiped every newer decision."""
+    import dc_review  # lazy: dc_review -> dc_project -> dc_state
+
+    def entries(raw: str) -> list[str]:
+        if section == "ROADMAP":
+            return [row["id"] for row in parse_roadmap(raw)]
+        return [ln.strip() for ln in raw.splitlines()
+                if ln.strip() and ln.strip().lower() != "no open questions"]
+
+    left = Counter(entries(new))
+    lost = []
+    for item in entries(old):  # in the order on disk; a repeated line counts each time
+        if left[item]:
+            left[item] -= 1
+        else:
+            lost.append(item)
+    if len(lost) == (allow or 0):
+        return
+    what = "roadmap row(s)" if section == "ROADMAP" else "decision(s)"
+    text = [f"state not written: DC:{section} would lose {len(lost)} {what}."]
+    if allow is not None:
+        text[0] += f" --allow-drop {allow} is not that number."
+    if lost:
+        text.append("The file given may be stale: compare it with that section of "
+                    f".agent/{_dcio.STATE_NAME} as it is now.")
+        if section == "DECISIONS":
+            text.append("An edited line counts as one dropped.")
+        shown = lost[:DROP_SHOWN]
+        text.append(f"SHOWING {len(shown)}/{len(lost)} lost:")
+        if section == "ROADMAP":
+            text.append("  " + ", ".join(shown))
+        else:
+            text.extend(f"  {dc_review._clip(ln, 80)}" for ln in shown)
+        text.append(f"If dropping them is meant, run again with --allow-drop {len(lost)}.")
+    else:
+        text.append("Leave the flag out.")
+    raise DcError("\n".join(text), _dcio.EXIT_CHECK_FAILED)
+
+
 COMPACT_NAME = "drainclamp-compact.json"
 LOG_STAMP = re.compile(r"^-\s+(\d{4}-\d{2}-\d{2}T\S+)")
 
@@ -1321,6 +1394,8 @@ def main() -> int:
     parser.add_argument("--root", default=None)
     parser.add_argument("--set", dest="section", choices=SECTIONS)
     parser.add_argument("--file", dest="source")
+    parser.add_argument("--allow-drop", type=int, metavar="N",
+                        help="with --set ROADMAP|DECISIONS: let it lose exactly N rows or decisions")
     parser.add_argument("--append-log", dest="log_entry")
     parser.add_argument("--mark", action="append", default=[], metavar="ID=STATUS",
                         help="set roadmap row status (pending|active|done); repeatable or comma-separated")
@@ -1354,6 +1429,8 @@ def main() -> int:
     parser.add_argument("--confirm", action="store_true",
                         help="actually write; without it the block is only shown")
     args = parser.parse_args()
+    if args.allow_drop is not None and args.section not in ("ROADMAP", "DECISIONS"):
+        parser.error("--allow-drop goes with --set ROADMAP or --set DECISIONS")
 
     root = _dcio.project_root(args.root)
     if args.compact_check:
@@ -1468,6 +1545,8 @@ def main() -> int:
                 # Advisor gate: added lines name a source; a Claude-only pick carries its advice.
                 import dc_review  # lazy, as above
                 dc_review.guard_decisions(root, state.sections["DECISIONS"], content)
+            if args.section in ("ROADMAP", "DECISIONS"):
+                guard_drop(args.section, state.sections[args.section], content, args.allow_drop)
             state.sections[args.section] = content.strip("\n")
 
         gen = mutate(state_path, agent, apply_set, expect=args.expect)

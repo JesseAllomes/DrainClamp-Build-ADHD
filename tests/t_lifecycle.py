@@ -1,4 +1,5 @@
 """Project lifecycle: create from a charter, complete, reopen -- functions and the CLI other tools call."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import subprocess

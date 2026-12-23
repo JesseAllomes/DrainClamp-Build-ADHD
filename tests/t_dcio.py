@@ -1,6 +1,8 @@
 """Windows lock + atomic write checks for _dcio.py (skeleton step 2)."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -274,6 +276,109 @@ check("a line that only names the skill does not count",
       not _dcio.has_load_line(f"about {_dcio.SKILL_ID}\n"))
 check("a line with a version number does not count",
       not _dcio.has_load_line(f"load {_dcio.SKILL_ID} from 1.21.4/skills\n"))
+
+# 9. a time limit stops the whole tree: the clean-tree check's command has a child that holds
+# the output pipes
+TREE = (
+    "import subprocess, sys\n"
+    "kid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+    "open(sys.argv[1], 'w').write(str(kid.pid))\n"
+    "kid.wait()\n")
+repo, pid_file, kid = tmp / "treerepo", tmp / "kid.pid", 0
+repo.mkdir()
+(repo / "tree.py").write_text(TREE, encoding="utf-8")
+for args in (("init", "-q"), ("add", "tree.py"),
+             ("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "t")):
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+scratch = Path(tempfile.mkdtemp(prefix="dcio-scratch-"))
+limit, _dcio.CLEAN_TREE_TIMEOUT = _dcio.CLEAN_TREE_TIMEOUT, 4
+try:
+    started = time.monotonic()
+    why = _dcio._clean_tree(repo, "", "HEAD", [sys.executable, "tree.py", str(pid_file)], scratch)
+    took = time.monotonic() - started
+    kid = int(pid_file.read_text())
+    check("a clean-tree check returns at its limit", why == "clean-tree check timed out"
+          and took < 20, f"{took:.1f}s {why}")
+    for _ in range(50):
+        if not _dcio._process_alive(kid):
+            break
+        time.sleep(0.1)
+    check("and the grandchild is gone", not _dcio._process_alive(kid), str(kid))
+finally:
+    _dcio.CLEAN_TREE_TIMEOUT = limit
+    if kid and _dcio._process_alive(kid):
+        os.kill(kid, signal.SIGTERM)
+    _dcio._rmtree(scratch)
+
+# 9a. the same when the first process has already exited and only its child holds the pipes
+def gone(pid):
+    end = time.monotonic() + 5
+    while time.monotonic() < end:
+        if not _dcio._process_alive(pid):
+            return True
+        time.sleep(0.1)
+    os.kill(pid, signal.SIGTERM)
+    return False
+
+
+pid_file.unlink()
+started = time.monotonic()
+done = _dcio.run_tree([sys.executable, "-c", TREE.replace("kid.wait()", "print('said')"), str(pid_file)], 4)
+took = time.monotonic() - started
+check("a call whose first process has exited returns at its limit",
+      done.returncode is None and took < 20, f"{took:.1f}s {done}")
+check("the child it left behind is stopped", gone(int(pid_file.read_text())))
+check("what was printed before is kept", done.stdout.strip() == b"said", str(done))
+
+# 9b. an interrupt while waiting stops the tree and comes out
+pid_file.unlink()
+proc = subprocess.Popen([sys.executable, "-c", TREE, str(pid_file)], stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, **_dcio.own_group())
+
+
+def interrupt(*_args, **_kw):
+    for _ in range(200):
+        if pid_file.exists() and pid_file.read_text():
+            break
+        time.sleep(0.05)
+    raise KeyboardInterrupt
+
+
+proc.communicate = interrupt
+try:
+    _dcio.finish_tree(proc, 30)
+    came_out = False
+except KeyboardInterrupt:
+    came_out = True
+check("an interrupt comes out of the wait", came_out)
+check("and stops the process and its child", proc.poll() is not None and gone(int(pid_file.read_text())))
+proc.stdout.close()
+proc.stderr.close()
+
+# 9c. a run that ends in time leaves what it started alone
+pid_file.unlink()
+quiet_kid = TREE.replace("'-c', 'import time; time.sleep(120)']",
+                         "'-c', 'import time; time.sleep(120)'], stdin=subprocess.DEVNULL, "
+                         "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL")
+done = _dcio.run_tree([sys.executable, "-c", quiet_kid.replace("kid.wait()", ""), str(pid_file)], 20)
+kid = int(pid_file.read_text())
+check("a run that ends in time stops nothing", done.returncode == 0 and _dcio._process_alive(kid), str(done))
+os.kill(kid, signal.SIGTERM)
+
+# 10. output over the cap keeps its start and its end, where the failure summary is
+LOUD = ("import sys\n"
+        "out = getattr(sys, sys.argv[1])\n"
+        "out.write('first line\\n' + 'a passing line\\n' * 20000 + 'FAILED: the last check\\n')\n")
+for stream in ("stdout", "stderr"):
+    r = _dcio.run_sandboxed([sys.executable, "-c", LOUD, stream], tmp)
+    got = getattr(r, stream)
+    check(f"long {stream} keeps a failure at its end",
+          _dcio.first_failure_line(r.output) == "FAILED: the last check",
+          _dcio.first_failure_line(r.output))
+    check(f"long {stream} keeps its start, with the marker in between",
+          r.truncated and got.startswith("first line")
+          and f"\n[TRUNCATED at {_dcio.MAX_CAPTURE_BYTES} bytes]\n" in got
+          and len(got) < _dcio.MAX_CAPTURE_BYTES + 100, f"{len(got)} chars")
 
 print()
 print("FAILURES:", fails if fails else "none")

@@ -1,4 +1,5 @@
 """Schema v1 conformance + purge calculus for dc_state.py (skeleton step 3)."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import subprocess
@@ -559,6 +560,222 @@ check("(1.21.4) a folder target leaves out the cache below it", got_of("crate")[
 check("(1.21.4) a cache named itself is still read", "crate/target/debug/y.py" in got_of("crate/target")[0], str(got_of("crate/target")))
 check("(1.21.4) nothing there is unresolved", got_of("nothing/**") == ([], ["nothing/**"], []), str(got_of("nothing/**")))
 check("(1.21.4) outside stays outside", got_of("../x") == ([], [], ["../x"]) and got_of("../*.py")[1] == ["../*.py"], str(got_of("../x", "../*.py")))
+
+# --- m57: a state write can't break an open fix window -------------------------
+import dc_verify  # noqa: E402
+
+
+def script(root, name, *args, stdin=None):
+    return subprocess.run(
+        [sys.executable, "-B", str(SCRIPTS / name), *args], capture_output=True,
+        text=True, env=TEST_ENV, input=stdin, cwd=root, timeout=60,
+    )
+
+
+def rv(root, *args, stdin=None):
+    return script(root, "dc_review.py", "--root", str(root), *args, stdin=stdin)
+
+
+def fix_window():
+    """A repository with one confirmed finding, ticketed; no fixer registered yet."""
+    d = newrepo()
+    (d / ".gitignore").write_text(".agent/\n", encoding="utf-8")
+    (d / "tool.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8", newline="\n")
+    rows = roadmap(Path(tempfile.mkdtemp(prefix="dcrm-")), [("m1", "add", "tool.py", "active")])
+    run(d, "--set", "ROADMAP", "--file", str(rows))
+    finding = json.dumps({"severity": "high", "category": "correctness", "file": "tool.py",
+                          "line": 2, "symbol": "add", "claim": "add subtracts",
+                          "scenario": "add(1, 2) returns -1", "evidence": "    return a - b",
+                          "confidence": 0.9, "decision": ""})
+    dc_verify.save_record(d / ".agent", dc_verify.TIER_RECORD_PREFIX + "milestone",
+                          dc_verify.verify_digest(d), "pass", "v.log", dc_verify.tree_fingerprint(d))
+    steps = [rv(d, "config", "--mode", "milestone"),
+             rv(d, "packet", "--milestone", "m1", "--depth", "final"),
+             rv(d, "run", "--round", "R1", "--role", "critic-a", "--model", "x"),
+             rv(d, "ingest", "--round", "R1", "--role", "critic-a", "--file", "-", stdin=finding)]
+    found = dc_project.load(d / ".agent")["review"]["findings"]
+    if not found:
+        raise SystemExit("m57 fixture: " + " | ".join(p.stdout + p.stderr for p in steps))
+    fid = found[0]["id"]
+    steps += [rv(d, "run", "--round", "R1", "--role", "refuter", "--model", "x"),
+              rv(d, "adjudicate", "--round", "R1", "--file", "-", stdin=json.dumps(
+                  {"id": fid, "verdict": "CONFIRMED", "note": "tool.py:2 subtracts"})),
+              rv(d, "decide", "--set", f"{fid}=fix"),
+              rv(d, "ticket", "--round", "R1", "--id", fid, "--allow", "tool.py", "--file", "-",
+                 stdin="TICKET\n")]
+    bad = [p.stdout + p.stderr for p in steps if p.returncode != 0]
+    check("(m57) fix window fixture built", not bad, str(bad[:2]))
+    return d
+
+
+def fixer(d):
+    return rv(d, "run", "--round", "R1", "--role", "fixer", "--model", "x")
+
+
+def state_bytes(d):
+    return (d / ".agent" / "drainclamp-state.md").read_bytes()
+
+
+fw = fix_window()
+check("(m57) a write works before the fixer", run(fw, "--append-log", "before").returncode == 0)
+fixer(fw)
+held = state_bytes(fw)
+for name, args in (("--append-log", ["--append-log", "during"]), ("--mark", ["--mark", "m1=pending"]),
+                   ("--set", ["--set", "ARCH", "--file", str(fw / "tool.py")])):
+    w = run(fw, *args)
+    check(f"(m57) {name} refused in the fix window, state unchanged",
+          w.returncode == 2 and state_bytes(fw) == held, f"rc={w.returncode} {w.stderr.strip()}")
+text = run(fw, "--append-log", "during").stderr
+check("(m57) refusal names the round, both ways out and where to save",
+      "R1" in text and "dc_review.py" in text and "finish --round R1" in text
+      and 'abort --round R1 --reason' in text and ".agent/next-steps.md" in text, text)
+
+# DrainClamp's own writes do not go through the state write, so they still run.
+(fw / ".agent" / "next-steps.md").write_text("saved\n", encoding="utf-8")
+own = [run(fw, "--compact-check", "--host", "claude"), run(fw, "--running", "add", "job"),
+       run(fw, "--running", "done", "job"), run(fw, "--pending-question", "set"),
+       run(fw, "--pending-question", "clear"),
+       script(fw, "dc_session.py", "--resume", str(fw), "--host", "claude", "--session", "s1"),
+       script(fw, "dc_install.py", "--compact-hook", stdin=json.dumps({"cwd": str(fw)}))]
+# The hook body is --resume-hook-run; plain --resume-hook would install it into the real home.
+dc_state.mark_resume(fw)
+own.append(script(fw, "dc_install.py", "--resume-hook-run", stdin=json.dumps({"cwd": str(fw)})))
+check("(m57) the resume hook prints its capsule in the fix window",
+      "DrainClamp resume after /clear" in own[-1].stdout, own[-1].stdout + own[-1].stderr)
+# --compact-check answers 2 for "not yet"; that is its verdict, not a failure.
+check("(m57) automatic writes run in the fix window",
+      own[0].returncode in (0, 2) and all(p.returncode == 0 for p in own[1:])
+      and not any("Traceback" in p.stderr for p in own) and state_bytes(fw) == held,
+      str([(p.returncode, p.stderr.strip()[:200]) for p in own]))
+scoped = rv(fw, "scope", "--round", "R1")
+check("(m57) scope is ok after all of that", scoped.returncode == 0, scoped.stdout + scoped.stderr)
+check("(m57) still refused after scope, until the round closes",
+      run(fw, "--append-log", "after scope").returncode == 2)
+ab = rv(fw, "abort", "--round", "R1", "--reason", "test abort")
+w = run(fw, "--append-log", "after abort")
+check("(m57) a write works after abort", "aborted" in ab.stdout and w.returncode == 0,
+      ab.stdout + ab.stderr + w.stderr)
+
+# Shapes the sidecar can take, edited by hand.
+fw = fix_window()
+fixer(fw)
+side = fw / ".agent" / "drainclamp-project.json"
+good = side.read_text(encoding="utf-8")
+
+
+def writes_with(change):
+    data = json.loads(good)
+    change(data["review"]["rounds"][0])
+    side.write_text(json.dumps(data), encoding="utf-8")
+    return run(fw, "--append-log", "shape").returncode
+
+
+check("(m57) a finished round does not block", writes_with(lambda r: r.update(finished="2026-01-01")) == 0)
+check("(m57) a new fix batch with no fixer yet does not block",
+      writes_with(lambda r: r["fix"].update(runs_at=len(r["runs"]))) == 0)
+check("(m57) a ticket with no guard does not block", writes_with(lambda r: r["fix"].pop("guard")) == 0)
+for name, raw in (("garbage", b"{not json"), ("not text", b"\xff\xfe\x00"), ("a list", b"[]"),
+                  ("review a number", b'{"review": 5}'), ("rounds a string", b'{"review": {"rounds": "x"}}'),
+                  ("odd round", b'{"review": {"rounds": [1, {"fix": {"guard": "g", "runs_at": 0}, "runs": [1]}]}}')):
+    side.write_bytes(raw)
+    w = run(fw, "--append-log", "unreadable")
+    check(f"(m57) sidecar {name}: the write is not blocked", w.returncode == 0, w.stderr.strip()[-300:])
+side.unlink()
+check("(m57) no sidecar: the write is not blocked", run(fw, "--append-log", "none").returncode == 0)
+
+# -- m57 c2: --set never drops roadmap rows or decisions silently ------------
+def decisions_file(root, lines):
+    p = root / "dec.md"
+    p.write_bytes("".join(ln + "\n" for ln in lines).encode("utf-8"))
+    return p
+
+
+def set_dec(root, lines, *extra):
+    return run(root, "--set", "DECISIONS", "--file", str(decisions_file(root, lines)), *extra)
+
+
+def refused(name, root, proc, held, *texts):
+    check(name, proc.returncode == 2 and state_bytes(root) == held
+          and all(t in proc.stderr for t in texts), f"rc={proc.returncode} {proc.stdout}{proc.stderr.strip()}")
+
+
+keep = newrepo()
+many = [f"- choice d{n:03d} -> yes (user)" for n in range(1, 110)]
+check("(m57 c2) 109 decisions saved", set_dec(keep, many).returncode == 0)
+held = state_bytes(keep)
+stale = ["- choice from an old session -> no (user)"]
+refused("(m57 c2) a stale file with none of the 109 is refused, state unchanged", keep, set_dec(keep, stale), held,
+        "109", "SHOWING 5/109", "d001", "d005", "stale", "--allow-drop 109")
+check("(m57 c2) the list stops after the first few", "d006" not in set_dec(keep, stale).stderr)
+refused("(m57 c2) a stale file with some of them is refused", keep, set_dec(keep, many[:100]), held,
+        "lose 9 ", "d101", "--allow-drop 9")
+check("(m57 c2) a kept line is not listed as lost", "d100" not in set_dec(keep, many[:100]).stderr)
+for wrong in ("8", "10", "0"):
+    refused(f"(m57 c2) --allow-drop {wrong} when 9 would be lost is refused with the real number", keep,
+            set_dec(keep, many[:100], "--allow-drop", wrong), held, "lose 9 ", "--allow-drop 9")
+edited = ["- choice d001 -> yes, always (user)"] + many[1:]
+refused("(m57 c2) an edited line counts as one dropped", keep, set_dec(keep, edited), held,
+        "lose 1 ", "d001", "edited line counts", "--allow-drop 1")
+refused("(m57 c2) --allow-drop when nothing is lost is refused", keep,
+        set_dec(keep, many, "--allow-drop", "2"), held, "lose 0 ")
+for name, args in (("ARCH", ["--set", "ARCH", "--file", str(keep / "dec.md")]),
+                   ("VERIFY", ["--set", "VERIFY", "--file", str(keep / "dec.md")]),
+                   ("--append-log", ["--append-log", "x"]), ("--mark", ["--mark", "m1=done"]),
+                   ("--supersede", ["--supersede", "1", "--by", "2"]), ("no write", ["--show"])):
+    w = run(keep, *args, "--allow-drop", "1")
+    check(f"(m57 c2) --allow-drop with {name} is an error",
+          w.returncode == 2 and "--allow-drop goes with" in w.stderr and state_bytes(keep) == held, w.stderr.strip())
+w = run(keep, "--supersede", "1", "--by", "2")
+check("(m57 c2) --supersede needs no flag", w.returncode == 0, w.stderr)
+w = set_dec(keep, many + ["- added -> yes (user)"])
+check("(m57 c2) a file from before the --supersede loses that line", w.returncode == 2 and "lose 1 " in w.stderr,
+      w.stderr)
+now = dc_state.State.parse(state_bytes(keep).decode("utf-8")).sections["DECISIONS"].split("\n")
+w = set_dec(keep, now[:100], "--allow-drop", "9")
+check("(m57 c2) the exact number lets it through", w.returncode == 0 and "d101" not in
+      state_bytes(keep).decode("utf-8"), w.stderr)
+w = set_dec(keep, now[:100] + ["- added -> yes (user)"])
+check("(m57 c2) adding lines needs no flag", w.returncode == 0, w.stderr)
+
+twice = newrepo()
+long_line = "- " + "long " * 30 + "tail (user)"
+set_dec(twice, [many[0], many[0], long_line])
+held = state_bytes(twice)
+refused("(m57 c2) a line twice on disk and once in the file is one dropped", twice,
+        set_dec(twice, [many[0], long_line]), held, "lose 1 ", "d001")
+w = set_dec(twice, [many[0], many[0]])
+check("(m57 c2) a long lost line is cut to 80 characters",
+      w.returncode == 2 and long_line[:77] + "..." in w.stderr and "tail" not in w.stderr, w.stderr)
+
+blank = newrepo()
+set_dec(blank, ["no open questions"])
+w = set_dec(blank, many[:2])
+check("(m57 c2) replacing the 'no open questions' line needs no flag", w.returncode == 0, w.stderr)
+
+rows_all = [("m1", "one", "a.py", "done"), ("m2", "two", "b.py", "active"), ("m3", "three", "c.py", "pending")]
+kr = newrepo()
+
+
+def set_rows(rows, *extra):
+    return run(kr, "--set", "ROADMAP", "--file", str(roadmap(kr, rows)), *extra)
+
+
+check("(m57 c2) roadmap saved", set_rows(rows_all).returncode == 0)
+held = state_bytes(kr)
+refused("(m57 c2) a roadmap file with none of the rows is refused", kr,
+        set_rows([("m9", "old", "z.py", "pending")]), held, "lose 3 ", "m1, m2, m3", "stale", "--allow-drop 3")
+refused("(m57 c2) a roadmap file with some of the rows is refused", kr, set_rows(rows_all[:1]), held,
+        "lose 2 ", "m2, m3", "--allow-drop 2")
+refused("(m57 c2) a wrong N for rows is refused with the real number", kr,
+        set_rows(rows_all[:1], "--allow-drop", "3"), held, "lose 2 ", "--allow-drop 2")
+w = set_rows([("m3", "three", "c.py", "pending"), ("m1", "renamed goal", "a.py", "done"), rows_all[1],
+              ("m4", "four", "d.py", "pending")])
+check("(m57 c2) adding, reordering and rewording rows needs no flag", w.returncode == 0, w.stderr)
+check("(m57 c2) --mark and --close need no flag",
+      run(kr, "--mark", "m3=active").returncode == 0 and run(kr, "--close", "m2").returncode == 0)
+w = set_rows(rows_all[:2], "--allow-drop", "2")
+check("(m57 c2) the exact number of rows lets it through",
+      w.returncode == 0 and "| m4 |" not in state_bytes(kr).decode("utf-8"), w.stderr)
 
 print()
 print("FAILURES:", fails if fails else "none")

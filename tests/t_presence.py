@@ -1,4 +1,5 @@
 """Session presence and direct hand-off checks (G11): dc_registry / dc_session / dc_state."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import subprocess

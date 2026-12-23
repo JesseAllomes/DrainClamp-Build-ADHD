@@ -1,4 +1,5 @@
 """Conductor build checks for dc_project.py: chunk flags, fanout, brief, merge-order."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import subprocess
@@ -253,6 +254,39 @@ for folder in ("x/y", "x-y"):
 check("x/y and x-y get different builder branches",
       all(b.startswith("Branch: ") for b in branches.values())
       and len(set(branches.values())) == 2, branches)
+
+# m57/c8: every brief carries the test rules, the largest and the smallest one
+RULES = ("pytest side by side", "run it alone", "keep -n", "changed tests only", "last failures first",
+         "full suite once", "joined code", "One full run at a time", "git-heavy suite",
+         "background task's own notice", "sleep-and-grep", "outlive")
+
+
+def rules_kept(label, out):
+    got = out.splitlines()
+    missing = [r for r in RULES if r not in out]
+    check(f"{label} brief keeps every test rule, the Report line last and 30 lines",
+          not missing and got[-1].startswith("Report: ") and len(got) <= 30, (len(got), missing))
+
+
+big = make_repo("big-brief")
+add(big, "contract: interfaces", "--targets", "api.py", "--size", "small")
+add(big, "wide " * 80, "--targets", ";".join(f"f{i}.py" for i in range(12)), "--size", "medium")
+proj(big, "chunk", "done", "--milestone", "m1", "--id", "c1", "--note", "api " * 80)
+proj(big, "plan", "init", "--milestone", "m1")
+plan_file = big / ".agent" / "plans" / "m1.md"
+plan_text = plan_file.read_text(encoding="utf-8")
+plan_text = "\n".join(("Test: parses every row" if ln.startswith("Test:") else
+                       ln.replace("TODO:", "none")) for ln in plan_text.splitlines()) + "\n"
+plan_file.write_text(plan_text, encoding="utf-8")
+rc, out = proj(big, "plan", "approve", "--milestone", "m1")
+check("the largest brief's plan is approved", rc == 0, out)
+rc, out = proj(big, "brief", "--milestone", "m1", "--chunk", "c2")
+check("it is the largest brief", all(x in out for x in ("(+4 more", "Contract (c1)", "Test to write or pass:")), out)
+rules_kept("the largest", out)
+small = make_repo("small-brief")
+add(small, "one")
+rc, out = proj(small, "brief", "--milestone", "m1", "--chunk", "c1")
+rules_kept("the smallest", out)
 
 print(f"\n{'FAIL' if fails else 'PASS'}: {len(fails)} failure(s)")
 sys.exit(1 if fails else 0)

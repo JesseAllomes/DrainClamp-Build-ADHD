@@ -11,6 +11,10 @@ exactly what a push would publish and refuses when it finds anything:
 - other binary files (PDF, images, archives) cannot be read, so they are
   refused unless a path rule in the allow file covers them.
 
+A local user path (USERPATH: C:/Users/<name>/, /home/<name>/ and the like) is
+a finding only when the destination is public: a remote that `gh` calls private
+may hold it, one that cannot be checked counts as public.
+
 A refusal names the commit, file, line and kind, never the value. Any error,
 timeout or unreadable object refuses the push (fail closed).
 
@@ -42,11 +46,13 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import unicodedata
 import zipfile
 from pathlib import Path
+from urllib.parse import unquote
 
 import _dcio
 import dc_registry
@@ -62,6 +68,7 @@ CONFIG_NAME = "config.json"
 NAMES_FILE = Path(os.environ.get("ProgramData", "C:/ProgramData")) / "pii-redact" / "names.txt"
 ZERO = "0" * 40
 GIT_TIMEOUT = 120
+GH_TIMEOUT = 10
 MAX_BLOB = 20 * 1024 * 1024
 REPORT_CAP = 25
 OFFICE = (".xlsx", ".xlsm", ".docx", ".docm", ".pptx", ".pptm")
@@ -567,6 +574,80 @@ def scan(text: str, terms: list[str] | None = None, allowlist: list[str] | None 
     return kept
 
 
+# -- local user paths ----------------------------------------------------------
+# Ours only, not part of pii-redact, and not part of `scan()`: a path matters in what reaches a
+# public remote, not in a local commit, and it must not hide another finding inside it.
+
+_SEGMENT = r"[^\\/\s\"'`:;,]"
+_USER = rf"({_SEGMENT}+(?: {_SEGMENT}+){{0,3}}(?=[\\/])|{_SEGMENT}+)"
+_SLASH = r"(?:\\{1,4}|/)"  # one backslash, the doubled ones of JSON, or a forward slash
+_USER_PATH = re.compile(
+    rf"(?<![A-Za-z])[A-Za-z]:{_SLASH}(?i:users){_SLASH}{_USER}"
+    # Git Bash, WSL, macOS and Linux. A host or a variable before the slash makes it a URL or
+    # someone else's folder, and `/users/` in lower case is an API path.
+    rf"|(?<![\w.~$%{{}}<>)\]-])(?:(?:/mnt)?/[A-Za-z]/(?i:users)|/Users|/home)/{_USER}")
+_PLACEHOLDER = re.compile(r"[<>{}%$*?\[^(|+\u2026]")
+_ANY_USER = {"user", "username", "name", "you", "me", "x", "public", "default", "runner"}
+
+
+def user_paths(text: str, allowlist: list[str] | None = None) -> list[dict]:
+    """Paths into a named user's folder. The value runs from the root through the name."""
+    out = []
+    for m in _USER_PATH.finditer(text):
+        g = 1 if m.group(1) is not None else 2
+        name = m.group(g)
+        if "<" not in name:
+            name = name.split(">")[0]  # a shell prompt: `...\\name> git status`
+        if _PLACEHOLDER.search(name):
+            name = name.split(" ")[0]  # `...\name or %TEMP%\x`: the words after the name are prose
+        name = name.rstrip(".)]}")
+        end = m.start(g) + len(name)
+        if not name or name.casefold() in _ANY_USER or _PLACEHOLDER.search(name):
+            continue  # a placeholder or a generic name is nobody's
+        value = text[m.start():end]
+        if not _allowed(value, "USERPATH", allowlist or []):
+            out.append({"kind": "USERPATH", "value": value, "start": m.start(), "end": end})
+    return out
+
+
+_GITHUB = re.compile(r"(?:https://(?:[^/@\s]*@)?github\.com/|ssh://git@github\.com/|git@github\.com:)"
+                     r"([A-Za-z0-9-]+)/([A-Za-z0-9._-]+?)(?:\.git)?/?", re.I)
+
+
+def remote_private(root: Path, remote: str | None) -> bool:
+    """True only when every push URL of `remote` is a GitHub repository that gh calls private."""
+    if not remote:
+        return False
+    try:
+        urls = git(root, "remote", "get-url", "--push", "--all", remote).split() \
+            if remote in git(root, "remote").split() else [remote]
+    except DcError:
+        return False
+    gh = shutil.which("gh")
+    if not gh or not urls or _dcio.is_within(Path(gh), root):  # never a gh the repository brought
+        return False
+    for url in urls:
+        m = _GITHUB.fullmatch(url)
+        if not m:
+            return False
+        try:
+            proc = subprocess.run([gh, "api", "--hostname", "github.com", f"repos/{m[1]}/{m[2]}",
+                                   "--jq", ".private"], stdin=subprocess.DEVNULL, capture_output=True,
+                                  timeout=GH_TIMEOUT, env={**os.environ, "GH_PROMPT_DISABLED": "1"})
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if proc.returncode != 0 or proc.stdout.strip() != b"true":
+            return False
+    return True
+
+
+def public_hits(root: Path, hits: list[dict], remote: str | None) -> list[dict]:
+    """`hits` without the user paths when the destination is private. Asks only if there are any."""
+    if any(h["kind"] == "USERPATH" for h in hits) and remote_private(root, remote):
+        return [h for h in hits if h["kind"] != "USERPATH"]
+    return hits
+
+
 # -- configuration and allow rules -------------------------------------------
 
 def value_hash(value: str) -> str:
@@ -643,12 +724,15 @@ _ATTR_VALUE = re.compile(r'=\s*"([^"]*)"|=\s*\'([^\']*)\'')
 
 
 def _tag_attr_values(xml: str) -> list[str]:
-    """Attribute values that can carry contact details: with "@", or mailto: / tel: links."""
+    """Attribute values that can carry contact details ("@", mailto: / tel: links) or a user path."""
     out = []
     for tag in re.findall(r"<[^>]+>", xml):
         for m in _ATTR_VALUE.finditer(tag):
             v = m.group(1) if m.group(1) is not None else m.group(2)
-            if "@" in v or v.startswith(("mailto:", "tel:")):
+            plain = unquote(v)  # a link to a file writes a space as %20
+            if user_paths(plain):
+                out.append(plain)
+            elif "@" in v or v.startswith(("mailto:", "tel:")):
                 out.append(v)
     return out
 
@@ -730,6 +814,8 @@ def scan_text(hits, opts, rules, rev, where, rows):
         return
     text = "\n".join(t for _, t in rows)
     found = scan(text, opts["terms"], opts["allowlist"], opts["name_mode"])
+    if opts.get("paths"):  # on for what a push publishes, off for a local commit
+        found += user_paths(text, opts["allowlist"])
     for line, f in _locate(rows, found):
         _hit(hits, rules, rev, where, line, f)
 
@@ -885,7 +971,7 @@ def cmd_prepush(root: Path, stdin_text: str, home: str | None,
         print(f"DRAINCLAMP: push refused: builder branch {', '.join(builder)} stays local; "
               "the conductor merges it and pushes the merged result.", file=sys.stderr)
         return _dcio.EXIT_CHECK_FAILED
-    opts = options(config(home))
+    opts = {**options(config(home)), "paths": True}
     hits = []
     ref_lines = stdin_text.splitlines()
     commits = push_commits(root, ref_lines, remote)
@@ -927,7 +1013,7 @@ def cmd_prepush(root: Path, stdin_text: str, home: str | None,
     for sha, tip in commits:
         rules = rules_by_tip.setdefault(tip, allow_rules(root, tip))
         scan_commit(root, sha, opts, rules, hits)
-    lines = report(hits, "DRAINCLAMP PII: push refused")
+    lines = report(public_hits(root, hits, remote), "DRAINCLAMP PII: push refused")
     if lines:
         print("\n".join(lines), file=sys.stderr)
         return _dcio.EXIT_CHECK_FAILED
@@ -936,7 +1022,7 @@ def cmd_prepush(root: Path, stdin_text: str, home: str | None,
 
 
 def cmd_scan(root: Path, args, home: str | None) -> int:
-    opts = options(config(home))
+    opts = {**options(config(home)), "paths": True}
     hits = []
     if args.range:
         rules = allow_rules(root, args.range.split("..")[-1] or "HEAD")
@@ -969,6 +1055,9 @@ def cmd_scan(root: Path, args, home: str | None) -> int:
             if sha:
                 scan_text(hits, opts, rules, sha, "(commit message)",
                           list(enumerate(body.split("\n"), 1)))
+    # Without --remote the commits may be on any of them: one public remote is enough.
+    remotes = [args.remote] if args.remote else git(root, "remote").split() or [None]
+    hits = max((public_hits(root, hits, r) for r in remotes), key=len)
     lines = report(hits, f"DRAINCLAMP PII: {root.name}", None if args.full else REPORT_CAP)
     print("\n".join(lines) if lines else f"DRAINCLAMP PII: {root.name} clean.")
     return _dcio.EXIT_CHECK_FAILED if hits else _dcio.EXIT_OK
@@ -987,6 +1076,7 @@ def cmd_allow(root: Path, args, home: str | None) -> int:
         raise DcError(f"{path} has no line {line} at {rev}")
     opts = options(config(home))
     found = [f for f in scan(rows[line - 1], opts["terms"], opts["allowlist"], opts["name_mode"])
+             + user_paths(rows[line - 1], opts["allowlist"])
              if f["kind"] == args.kind.upper()]
     if not found:
         raise DcError(f"no {args.kind.upper()} finding on {path}:{line} at {rev}")

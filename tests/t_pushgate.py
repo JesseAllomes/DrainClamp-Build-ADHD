@@ -3,13 +3,17 @@
 Global git config is redirected to a temp file (GIT_CONFIG_GLOBAL) and DRAINCLAMP_HOME
 to a temp folder, so the machine's own hooksPath is never touched.
 """
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "drainclamp-build-adhd" / "scripts"
 tmp = Path(tempfile.mkdtemp(prefix="dcgate-"))
@@ -23,6 +27,7 @@ os.environ["GIT_CONFIG_GLOBAL"] = str(tmp / "gitconfig")
 os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
 (tmp / "gitconfig").write_text("[user]\n\tname = t\n\temail = t@t\n", encoding="utf-8")
 sys.path.insert(0, str(SCRIPTS))
+import _dcio  # noqa: E402
 import dc_pushgate  # noqa: E402
 
 fails = []
@@ -176,6 +181,46 @@ check("uninstall unsets our hooksPath", rc == 0 and not cfg.strip(), (out, cfg))
 check("uninstall removes only its own files", not (hooks / "pre-push").exists()
       and (hooks / "notes.txt").exists() and not (home / "pii-gate" / "scripts").exists())
 
+# 9b. every commit fires several of these hooks: finding the repository's own one starts no program
+def hook_run(where, name="post-commit"):
+    """(programs the dispatcher started, exit code, what the repository's own hook wrote)."""
+    shims, log, said = tmp / "shims", tmp / "started.txt", tmp / "own-hook.txt"
+    shims.mkdir(exist_ok=True)
+    real = Path(shutil.which("git")).as_posix()
+    for prog, then in (("git", f'exec "{real}" "$@"'), ("basename", 'echo "${1##*/}"')):
+        (shims / prog).write_bytes(f'#!/bin/sh\necho {prog} >> "{log.as_posix()}"\n{then}\n'.encode("utf-8"))
+        (shims / prog).chmod(0o755)
+    disp = tmp / "disp" / name
+    disp.parent.mkdir(exist_ok=True)
+    disp.write_bytes(dc_pushgate.dispatcher(name, "python", tmp / "gate").encode("utf-8"))
+    for f in (log, said):
+        f.unlink(missing_ok=True)
+    sh = shutil.which("sh") or str(Path(shutil.which("git")).parents[1] / "bin" / "sh.exe")
+    path = "/bin:/usr/bin" if os.name != "nt" else os.environ["PATH"]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_DIR")}
+    p = subprocess.run([sh, "-c", f'PATH="$(cd "{shims.as_posix()}" && pwd):$PATH"; export PATH; exec sh "{disp.as_posix()}" one two'],
+                       cwd=str(where), env={**env, "PATH": path}, capture_output=True, text=True, timeout=60)
+    return (log.read_text().split() if log.exists() else [], p.returncode,
+            said.read_text().strip() if said.exists() else p.stderr)
+
+
+plain = tmp / "plainrepo"
+plain.mkdir()
+git(plain, "init", "-q")
+git(plain, "commit", "-q", "--allow-empty", "-m", "base")
+started, code, said = hook_run(plain)
+check("a commit hook in a plain repository starts no program", started == [] and code == 0, (started, code, said))
+own = plain / ".git" / "hooks" / "post-commit"
+own.parent.mkdir(exist_ok=True)
+own.write_bytes(f'#!/bin/sh\necho "$1 $2" > "{(tmp / "own-hook.txt").as_posix()}"\nexit 3\n'.encode("utf-8"))
+own.chmod(0o755)
+started, code, said = hook_run(plain)
+check("the repository's own hook still runs, with its arguments and exit code",
+      started == [] and (code, said) == (3, "one two"), (started, code, said))
+git(plain, "worktree", "add", "-q", "--detach", str(tmp / "plainwt"))
+started, code, said = hook_run(tmp / "plainwt")
+check("in a second worktree, where .git is a file, the shared hook still runs", (code, said) == (3, "one two"), (started, code, said))
+
 # 10. the pre-push dispatcher hands the destination remote ($1) to the scanner
 disp = dc_pushgate.dispatcher("pre-push", "/usr/bin/python3", tmp / "gate")
 check("the pre-push dispatcher passes the remote to the scanner", 'prepush --remote "$1"' in disp, disp)
@@ -185,16 +230,14 @@ rrepo = tmp / "remrepo"
 subprocess.run(["git", "init", "-q", "-b", "main", str(rrepo)], check=True, capture_output=True)
 commit(rrepo, "README.md", "hello\n", "start")
 git(rrepo, "config", "branch.main.remote", "upstream2")
-real_run, real_status = dc_pushgate.subprocess.run, dc_pushgate.status
+real_run, real_status = _dcio.run_tree, dc_pushgate.status
 real_verdict = dc_pushgate.push_verdict
 recorded = []
 
 
 def recorder(argv, *a, **k):
-    if argv and argv[0] == "git":
-        return real_run(argv, *a, **k)  # repository lookups stay real
     recorded.append(list(argv))
-    return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+    return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
 
 
 def prepush_remote():
@@ -205,16 +248,64 @@ def prepush_remote():
 
 
 try:
-    dc_pushgate.subprocess.run = recorder
+    _dcio.run_tree = recorder
     dc_pushgate.status = lambda root, home: (True, [])
     check("check scans against the branch's own remote", prepush_remote() == "upstream2",
           recorded)
     git(rrepo, "checkout", "-q", "--detach")
     check("a detached HEAD is scanned against origin", prepush_remote() == "origin", recorded)
 finally:
-    dc_pushgate.subprocess.run = real_run
+    _dcio.run_tree = real_run
     dc_pushgate.status = real_status
     dc_pushgate.push_verdict = real_verdict
+
+# 12. a scan past its limit holds the push and stops its whole tree; a drift check past its
+# limit only warns
+slow = tmp / "slowscan"
+slow.mkdir()
+(slow / "dc_pii.py").write_text(
+    "import os, subprocess, sys\n"
+    "from pathlib import Path\n"
+    "here = Path(__file__).parent\n"
+    "if (here / 'slow').read_text() in sys.argv:\n"
+    "    kid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+    "    (here / 'kid.pid').write_text(str(kid.pid))\n"
+    "    kid.wait()\n", encoding="utf-8")
+
+
+def slow_check(which):
+    """check() with a stub scanner whose `which` call never ends. (rc, lines, seconds, child)."""
+    (slow / "slow").write_text(which, encoding="utf-8")
+    (slow / "kid.pid").unlink(missing_ok=True)
+    kid = 0
+    try:
+        with patch.object(dc_pushgate, "SCRIPTS", slow), \
+                patch.object(dc_pushgate, "status", lambda root, home: (True, [])), \
+                patch.object(dc_pushgate, "SCAN_TIMEOUT", 4, create=True), \
+                patch.object(dc_pushgate, "DRIFT_TIMEOUT", 4, create=True):
+            started = time.monotonic()
+            rc, lines = dc_pushgate.check(rrepo, None)
+            took = time.monotonic() - started
+        kid = int((slow / "kid.pid").read_text())
+        for _ in range(50):
+            if not _dcio._process_alive(kid):
+                break
+            time.sleep(0.1)
+        return rc, lines, took, _dcio._process_alive(kid)
+    finally:
+        if kid and _dcio._process_alive(kid):
+            os.kill(kid, signal.SIGTERM)
+
+
+rc, lines, took, left = slow_check("prepush")
+check("a scan past its limit holds the push", rc == _dcio.EXIT_CHECK_FAILED and took < 20
+      and lines[-1] == "PUSH: hold (the scanner failed; nothing was checked)"
+      and any("timed out" in ln for ln in lines), (took, lines))
+check("and the scan's own child is gone", not left)
+rc, lines, took, left = slow_check("drift")
+check("a drift check past its limit only warns", rc == 0 and lines[-1] == "PUSH: go" and took < 20
+      and any(ln.startswith("WARN") and "timed out" in ln for ln in lines), (took, lines))
+check("and the drift check's own child is gone", not left)
 
 shutil.rmtree(tmp, ignore_errors=True)
 print("FAILURES: " + (", ".join(fails) if fails else "none"))

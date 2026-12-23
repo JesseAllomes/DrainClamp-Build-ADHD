@@ -3,6 +3,7 @@
 Sample PII is assembled at run time (J(...)) so that no line of this file matches a
 detector and trips the gate on its own repository.
 """
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import hashlib
 import io
 import json
@@ -268,7 +269,7 @@ for rel in listed_files:
         blob = p.read_bytes()
     except OSError:
         continue
-    dc_pii.scan_blob(REPO, hits, {"name_mode": "smart", "terms": [], "allowlist": []}, rules,
+    dc_pii.scan_blob(REPO, hits, {"name_mode": "smart", "terms": [], "allowlist": [], "paths": True}, rules,
                      "WORKTREE", rel, blob)
 check("the repository's own files scan clean", not hits,
       [f"{h['where']}:{h['line']} {h['kind']}" for h in hits[:10]])
@@ -479,6 +480,139 @@ rc, out = prepush()
 check("an unreadable old allow file counts every new rule as added",
       "this push adds 1 allow rule(s)" in out and "Traceback" not in out, out)
 restore_remote()
+
+# local user paths: a finding only for a public destination. Built from pieces; `gh` is never run.
+import argparse  # noqa: E402
+import contextlib  # noqa: E402
+
+BS, WHO = chr(92), J("zed", "q")
+HOME_DIR = J("Us", "ers")
+paths = [J("C:", BS, HOME_DIR, BS, WHO, BS, "a.log"), J("C:/", HOME_DIR, "/", WHO, "/a.log"),
+         J("C:", BS, BS, HOME_DIR, BS, BS, WHO, BS, BS), J("/c/", HOME_DIR, "/", WHO, "/x"),
+         J('"/', HOME_DIR, "/", WHO, '/x"'), J("/ho", "me/", WHO, "/x"), J("file:///ho", "me/", WHO, "/x"),
+         J("C:", BS, HOME_DIR, BS, WHO), J("C:", BS, HOME_DIR, BS, WHO, " Q", BS, "a"),
+         J("C:", BS, HOME_DIR, BS, "z", chr(233), "d", BS),
+         J("C:", BS, HOME_DIR, BS, WHO, ">"), J("PS C:", BS, HOME_DIR, BS, WHO, "> git status"),
+         J("PS C:", BS, HOME_DIR, BS, WHO, "> cd /tmp"),
+         # nothing after the name
+         J('HOME="/ho', "me/", WHO, '"'), J("cd /", HOME_DIR, "/", WHO), J("/c/", HOME_DIR, "/", WHO, " x"),
+         # a placeholder in the words after the name
+         J("C:", BS, HOME_DIR, BS, WHO, " or %APPDATA%", BS, "tool"),
+         J("C:", BS, HOME_DIR, BS, WHO, " (and/or D:", BS, "data)")]
+for text in paths:
+    check(f"user path found, shape {paths.index(text)}",
+          [f["kind"] for f in dc_pii.user_paths(text)] == ["USERPATH"])
+names = ["<name>", "{user}", "%USERNAME%", "$USER", "*", "...", "username", "Public", "Default", "runner", "me"]
+quiet = [J("C:", BS, HOME_DIR, BS, n, BS) for n in names] + [J("/ho", "me/", n, "/") for n in names]
+quiet += [J("https://host/ho", "me/page/x"), J("https://host:80/ho", "me/", WHO, "/"),
+          J("GET /us", "ers/123/posts"), J("src/", HOME_DIR, "/models/a.py"), J("$BASE/ho", "me/", WHO, "/"),
+          J("C:", BS, HOME_DIR, BS), J("the /ho", "me/ folder")]
+got = [t for t in quiet if dc_pii.user_paths(t)]
+check("placeholders, generic names and URLs pass", not got, got)
+ends = [dc_pii.user_paths(J("C:", BS, HOME_DIR, BS, WHO, tail))[0] for tail in ("", ")", ").", "." + BS)]
+check("punctuation after a path is not part of it", {f["value"] for f in ends} == {ends[0]["value"]}
+      and all(f["end"] - f["start"] == len(f["value"]) for f in ends), [f["value"][-3:] for f in ends])
+for part, attr in (("xl/workbook.xml", J('<x15ac:absPath url="C:', BS, HOME_DIR, BS, WHO, BS, 'Docs"/>')),
+                   ("xl/_rels/a.rels", J('<Relationship Target="file:///C:/', HOME_DIR, "/", WHO, '%20q/b.xlsx"/>'))):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr(part, attr)
+    hits = []
+    dc_pii.scan_blob(repo, hits, {**OPTS, "paths": True}, NORULES, "WORKTREE", "x.xlsx", buf.getvalue())
+    check(f"a user path in an attribute of {part} is found", any(h["kind"] == "USERPATH" for h in hits), hits)
+check("local commits and scan() leave paths alone", not dc_pii.scan(paths[1]))
+
+base = git("rev-parse", "HEAD")
+leak = commit({"run.txt": J("log at ", paths[1], "\n")}, "a log path")
+ref = f"refs/heads/main {leak} refs/heads/main {base}\n"
+rc, out = pii("prepush", "--remote", "origin", stdin=ref)
+check("a user path holds a push to a remote that can't be checked",
+      rc != 0 and f"{leak[:8]} run.txt:1  USERPATH" in out, out)
+check("the user name is never printed", WHO not in out, out)
+asked = []
+
+
+def pushed(private, refs):
+    real, dc_pii.remote_private = dc_pii.remote_private, lambda root, remote: asked.append(remote) or private
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(out):
+            rc = dc_pii.cmd_prepush(repo, refs, str(home), "origin")
+    finally:
+        dc_pii.remote_private = real
+    return rc, out.getvalue()
+
+
+rc, out = pushed(True, ref)
+check("a private remote may hold it", rc == 0 and asked == ["origin"], (rc, out, asked))
+rc, out = pushed(False, ref)
+check("a public remote may not", rc != 0 and "USERPATH" in out, out)
+del asked[:]
+rc, out = pushed(True, f"refs/heads/main {base} refs/heads/main {base}\n")
+check("with no user path nobody is asked about the remote", rc == 0 and not asked, (out, asked))
+rc, out = pii("allow", "--at", f"{leak}:run.txt:1", "--kind", "USERPATH", "--reason", "a sample")
+check("allow works for a user path, hashed", rc == 0 and WHO not in out
+      and WHO not in (repo / dc_pii.ALLOW_FILE).read_text(encoding="utf-8"), out)
+commit({}, "allow the sample")
+rc, out = prepush()
+check("the allowed path passes", rc == 0, out)
+git("reset", "-q", "--hard", base)
+
+mixed = commit({"m.txt": J("C:/", HOME_DIR, "/", EMAIL, "/f\n")}, "folder named by address")
+rc, out = pushed(True, f"refs/heads/main {mixed} refs/heads/main {base}\n")
+check("an address inside a path is still refused for a private remote",
+      rc != 0 and "m.txt:1  EMAIL" in out and "USERPATH" not in out, out)
+git("reset", "-q", "--hard", base)
+check("a remote that is not on GitHub can't be checked",
+      not dc_pii.remote_private(repo, "origin") and not dc_pii.remote_private(repo, None))
+
+# the real question to gh, with a stand-in for gh itself
+git("remote", "add", "hub", "https://github.com/o/r.git")
+real_which, real_run, gh = dc_pii.shutil.which, dc_pii.subprocess.run, str(tmp / "bin" / "gh")
+
+
+def gh_says(answer, rc=0):
+    def run(argv, **kw):
+        if argv[0] != gh:
+            return real_run(argv, **kw)
+        asked.append(argv)
+        if isinstance(answer, Exception):
+            raise answer
+        return subprocess.CompletedProcess(argv, rc, answer, b"")
+    del asked[:]
+    dc_pii.shutil.which, dc_pii.subprocess.run = (lambda name: gh), run
+    try:
+        return dc_pii.remote_private(repo, "hub")
+    finally:
+        dc_pii.shutil.which, dc_pii.subprocess.run = real_which, real_run
+
+
+check("a repository gh calls private is private", gh_says(b"true\n") is True
+      and "repos/o/r" in asked[0], asked)
+check("one it calls public is not", gh_says(b"false\n") is False and asked)
+check("a gh that fails, can't start or hangs counts as public",
+      not gh_says(b"true\n", 1) and asked and not gh_says(OSError("no gh")) and asked
+      and not gh_says(subprocess.TimeoutExpired("gh", 1)) and asked)
+
+# a scan of the whole history: one public remote among several is enough
+leak = commit({"h.txt": J("log at ", paths[1], "\n")}, "a path in the history")
+
+
+def history(public):
+    real, dc_pii.remote_private = dc_pii.remote_private, lambda root, remote: remote not in public
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            rc = dc_pii.cmd_scan(repo, argparse.Namespace(range=None, tree=False, remote=None, full=True), str(home))
+    finally:
+        dc_pii.remote_private = real
+    return rc, out.getvalue()
+
+
+rc, out = history({"hub"})
+check("a public second remote keeps user paths in a history scan", rc != 0 and "USERPATH" in out, out)
+rc, out = history(set())
+check("with only private remotes they are left out", "USERPATH" not in out, out)
 
 shutil.rmtree(tmp, ignore_errors=True)
 print("FAILURES: " + (", ".join(fails) if fails else "none"))

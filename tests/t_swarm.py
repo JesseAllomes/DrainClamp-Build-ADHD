@@ -3,6 +3,7 @@
 Nothing here starts a session or opens a tab: find_claude, find_wt and the one
 runner are replaced in-process, and the runner raises on anything unexpected.
 """
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import contextlib
 import io
 import json

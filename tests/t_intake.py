@@ -1,4 +1,5 @@
 """G7 new-project intake: card pre-fill, skip, impact split, triggers, caps, m0, writes."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import re

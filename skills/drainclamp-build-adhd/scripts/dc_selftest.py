@@ -37,6 +37,7 @@ from _dcio import DcError
 FIXTURE_SCHEMA = 1
 MANIFEST_NAME = "MANIFEST.txt"
 MAX_JOBS = 8
+SUITE_TIMEOUT = 20 * 60  # seconds for one suite; the slowest takes minutes on a busy PC
 
 # --------------------------------------------------------------------------
 # Fixture bodies
@@ -438,12 +439,15 @@ def run_suites(tests: Path, root: Path, only: str | None,
                 [sys.executable, "-B", str(script)],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(tests.parent),
                 env={**env, "DC_FIXTURES": str(fixtures), "DRAINCLAMP_HOME": str(home)},
+                **_dcio.own_group(),
             )
             join_job(proc)
             live.add(proc)
-        out, err = proc.communicate()
+        out, err, timed_out = _dcio.finish_tree(proc, SUITE_TIMEOUT)
         with lock:
             live.discard(proc)
+        if timed_out:
+            return script.stem, 1, f"timed out after {SUITE_TIMEOUT}s"
         stdout = out.decode("utf-8", errors="replace")
         stderr = err.decode("utf-8", errors="replace")
         tail = ""
@@ -473,7 +477,7 @@ def run_suites(tests: Path, root: Path, only: str | None,
                 future.cancel()
             close_job()  # Windows: every suite and everything it started
             for proc in running:
-                proc.kill()
+                _dcio._terminate_tree(proc)  # own group: Ctrl-C does not reach what it started
             raise
         finally:
             close_job()

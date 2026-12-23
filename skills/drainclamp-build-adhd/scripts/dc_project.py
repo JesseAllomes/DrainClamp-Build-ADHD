@@ -106,6 +106,17 @@ def load(agent: Path) -> dict:
     return _validate(data)
 
 
+def _drop_record_paths(root: Path, data: dict) -> None:
+    """Gate 6 fixes stored by older releases hold log paths naming the user's folder."""
+    review = data.get("review")
+    rounds = review.get("rounds") if isinstance(review, dict) else None
+    for rnd in rounds if isinstance(rounds, list) else []:
+        fix = rnd.get("fix") if isinstance(rnd, dict) else None
+        if isinstance(fix, dict) and fix.get("records_at"):
+            import dc_verify  # lazy
+            dc_verify.slim_fix(root, fix)
+
+
 def mutate(agent: Path, apply_fn, expect: int | None = None) -> dict:
     """Locked read-modify-write. `expect` refuses the write if `rev` has moved."""
     agent.mkdir(parents=True, exist_ok=True)
@@ -115,6 +126,7 @@ def mutate(agent: Path, apply_fn, expect: int | None = None) -> dict:
             raise DcError(f"sidecar revision is {data['rev']}, not {expect}; "
                           "reload before editing")
         data = apply_fn(data)
+        _drop_record_paths(agent.parent, data)
         data["rev"] += 1
         _dcio.atomic_write(sidecar_path(agent),
                            json.dumps(data, indent=2, sort_keys=True) + "\n")
@@ -696,6 +708,10 @@ def brief(data: dict, root: Path, mid: str, cid: str, budget: int = 40000,
               f"Token budget: {budget}",
               "Over budget: stop at the last green commit and report, never grind.",
               "Commits stay local on the dc/* branch; never push.",
+              "Tests: pytest side by side (-n). Fails only side by side: run it alone, fix what it shares, keep -n.",
+              "While working: changed tests only, last failures first; the full suite once, on the joined code.",
+              "One full run at a time per PC, and one git-heavy suite at a time.",
+              "Wait by the background task's own notice, never a sleep-and-grep loop; nothing may outlive the run.",
               "Report: commit hashes, verify result, anything left."]
     return lines[:30]
 

@@ -676,14 +676,14 @@ def resolve_cwd(cwd: str | Path | None, root: Path) -> Path:
 
 
 def _terminate_tree(proc: subprocess.Popen) -> None:
-    """Kill the process *and its children*.
+    """Kill the process *and its children*. It was started with `own_group`.
 
     Killing only the parent leaves orphaned test runners and compilers holding
     file handles — which on Windows then blocks the next atomic write.
     """
-    if proc.poll() is not None:
-        return
     if os.name == "nt":
+        if proc.poll() is not None:
+            return  # taskkill finds nothing without the parent; `finish_tree` has a job for that
         try:
             subprocess.run(
                 ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
@@ -693,10 +693,10 @@ def _terminate_tree(proc: subprocess.Popen) -> None:
             pass
     else:
         try:
-            os.killpg(os.getpgid(proc.pid), 15)
+            # The group is there as long as one member is, also after the first process exited.
+            os.killpg(proc.pid, 15)
             time.sleep(0.2)
-            if proc.poll() is None:
-                os.killpg(os.getpgid(proc.pid), 9)
+            os.killpg(proc.pid, 9)
         except (OSError, ProcessLookupError):
             pass
     try:
@@ -707,6 +707,76 @@ def _terminate_tree(proc: subprocess.Popen) -> None:
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
         pass
+
+
+def own_group() -> dict:
+    """Popen arguments that let `_terminate_tree` reach everything a child starts."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    return {"start_new_session": True}
+
+
+def _tree_job(proc: subprocess.Popen):
+    """(kill, close) for a Windows job around `proc` and what it starts from now on.
+
+    It reaches a child whose parent has already exited. Closing it stops nothing, so a run
+    that ends in time is left as it is. Elsewhere both do nothing: the group is enough.
+    """
+    if os.name != "nt":
+        return (lambda: None), (lambda: None)
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        return (lambda: None), (lambda: None)
+    kernel.AssignProcessToJobObject(job, int(proc._handle))
+    return (lambda: kernel.TerminateJobObject(job, 1)), (lambda: kernel.CloseHandle(job))
+
+
+def finish_tree(proc: subprocess.Popen, timeout: float,
+                input: bytes | None = None) -> tuple[bytes, bytes, bool]:
+    """(stdout, stderr, timed out) of a child started with `own_group`.
+
+    Past the limit, or on an interrupt, the whole process tree is stopped, also when the
+    first process has exited and something it started still holds the output.
+    """
+    kill_job, close_job = _tree_job(proc)
+    try:
+        out, err = proc.communicate(input, timeout=timeout)
+        return out, err, False
+    except subprocess.TimeoutExpired:
+        _terminate_tree(proc)
+        kill_job()
+        try:
+            out, err = proc.communicate(timeout=10)
+        except (subprocess.TimeoutExpired, ValueError):
+            out, err = b"", b""
+        return out, err, True
+    except BaseException:
+        _terminate_tree(proc)
+        kill_job()
+        raise
+    finally:
+        close_job()
+
+
+def run_tree(argv: list[str], timeout: float, input: bytes | None = None,
+             cwd: str | None = None) -> subprocess.CompletedProcess:
+    """`subprocess.run` with captured bytes whose time limit stops the whole tree.
+
+    A returncode of None means it timed out. An OSError from starting it is left to the caller.
+    """
+    proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
+                            **own_group())
+    out, err, timed_out = finish_tree(proc, timeout, input)
+    return subprocess.CompletedProcess(argv, None if timed_out else proc.returncode, out, err)
 
 
 def run_sandboxed(argv: list[str], root: Path, cwd: str | Path | None = None,
@@ -730,11 +800,8 @@ def run_sandboxed(argv: list[str], root: Path, cwd: str | Path | None = None,
         "stderr": subprocess.PIPE,
         "stdin": subprocess.DEVNULL,
         "shell": False,
+        **own_group(),
     }
-    if os.name == "nt":
-        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    else:
-        popen_kwargs["start_new_session"] = True
 
     started = time.monotonic()
     try:
@@ -744,28 +811,21 @@ def run_sandboxed(argv: list[str], root: Path, cwd: str | Path | None = None,
     except OSError as exc:
         raise DcError(f"cannot run {argv[0]!r}: {exc.strerror or exc}") from exc
 
-    timed_out = False
-    try:
-        raw_out, raw_err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _terminate_tree(proc)
-        try:
-            raw_out, raw_err = proc.communicate(timeout=10)
-        except (subprocess.TimeoutExpired, ValueError):
-            raw_out, raw_err = b"", b""
+    raw_out, raw_err, timed_out = finish_tree(proc, timeout)
     duration = time.monotonic() - started
 
-    truncated = False
-    if len(raw_out) > max_bytes:
-        raw_out, truncated = raw_out[:max_bytes], True
-    if len(raw_err) > max_bytes:
-        raw_err, truncated = raw_err[:max_bytes], True
+    truncated = len(raw_out) > max_bytes or len(raw_err) > max_bytes
 
-    stdout = normalise_output(raw_out.decode("utf-8", errors="replace"))
-    stderr = normalise_output(raw_err.decode("utf-8", errors="replace"))
-    if truncated:
-        stdout += f"\n[TRUNCATED at {max_bytes} bytes]"
+    def capped(raw: bytes) -> str:
+        """Over the cap, keep the start and the end: a runner puts its failures last."""
+        if len(raw) <= max_bytes:
+            return normalise_output(raw.decode("utf-8", errors="replace"))
+        start = max_bytes // 2
+        head, tail = (normalise_output(part.decode("utf-8", errors="replace"))
+                      for part in (raw[:start], raw[start - max_bytes:]))
+        return f"{head}\n[TRUNCATED at {max_bytes} bytes]\n{tail}"
+
+    stdout, stderr = capped(raw_out), capped(raw_err)
 
     return RunResult(
         argv=list(argv),
@@ -942,11 +1002,10 @@ def _clean_tree(top: Path, prefix: str, commit: str, argv: list[str], scratch: P
         if not is_within(cwd, wt.resolve()) or not cwd.is_dir():
             return f"clean-tree cwd {sub} is not a folder in the new commit"
         try:
-            proc = subprocess.run(argv, cwd=str(cwd), capture_output=True,
-                                  timeout=CLEAN_TREE_TIMEOUT, stdin=subprocess.DEVNULL)
+            proc = run_tree(argv, CLEAN_TREE_TIMEOUT, cwd=str(cwd))
         except FileNotFoundError:
             return f"clean-tree command not found: {argv[0]}"
-        except subprocess.TimeoutExpired:
+        if proc.returncode is None:
             return "clean-tree check timed out"
         import dc_verify  # lazy: dc_verify imports this module
         got = dc_verify.classify(argv)

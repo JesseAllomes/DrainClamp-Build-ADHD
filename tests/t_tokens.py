@@ -1,4 +1,5 @@
 """Aggregation and leak checks for the three-host, three-bucket token report."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import subprocess

@@ -17,6 +17,7 @@ that run, so this suite re-proves the deterministic half without a model:
 Refuter verdicts are keyed by file:line rather than id, because ids depend on the merge
 rule; the verdicts themselves are the live run's.
 """
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import subprocess

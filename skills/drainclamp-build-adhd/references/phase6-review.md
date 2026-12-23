@@ -131,7 +131,8 @@ it is `STALE`, and it refuses while findings block or a round is open.
     and each verify record; a record a real `dc_verify.py` run wrote for the current tree passes, so
     scope can be re-run after the tests, and after `resolve` while the fixed files are as the
     re-check saw them. Between ticket and finish, write nothing
-    else to `.agent/`: a decision or state change after the fixer is a `SCOPE-BREACH`.
+    else to `.agent/`: from the fixer until finish or abort, `dc_state.py` refuses state writes (a
+    write would be a `SCOPE-BREACH`). To save then, write `.agent/next-steps.md`.
 12. **Re-check.** Register `recheck`, spawn `dca-refuter` with
     `Re-check mode. Tickets: .agent/review/R1/tickets.md. Ids: r1 r3.` Then feed its JSON lines in
     as they are: `dc_review.py resolve --round R1 --from-transcript <agent id>` (or `--file -`).

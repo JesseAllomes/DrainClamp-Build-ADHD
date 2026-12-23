@@ -27,10 +27,12 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import _dcio
 import dc_registry
@@ -293,6 +295,116 @@ def node_test_configured(root: Path) -> bool:
     return bool(declared & {"jest", "vitest", "mocha"})
 
 
+# --------------------------------------------------------------------------
+# pytest-xdist: side by side, only when the entry's own Python has it
+#
+# Folders and files are looked at, nothing is run: the repository is not an
+# authority. "Not found" is the safe answer, because a wrong -n stops pytest.
+# --------------------------------------------------------------------------
+
+MAX_WORKERS = 4
+ADDOPTS_FILES = ("pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml")
+# Options that make a run a part run, or that pytest refuses next to -n.
+_PART_RUN = re.compile(r"-[qvxs]*[km]|--(lf|last-failed|sw|stepwise|pdb)")
+_HAS_N = re.compile(r"-[qvxs]*n|--numprocesses|(-p)?no:xdist")
+# Their value may be a file: it does not name a test.
+_TAKES_FILE = {"-c", "--junitxml", "--junit-xml", "--ignore", "--deselect", "--confcutdir",
+               "--log-file", "--cov-config", "--result-log"}
+
+
+def has_xdist(exe: Path) -> bool | None:
+    """Whether the Python that `exe` belongs to has xdist; None when no pytest is found there."""
+    prefix = exe.parent.parent if exe.parent.name.lower() in ("scripts", "bin") else exe.parent
+    # A venv, or this switch, leaves the per-user folder out.
+    no_user = bool(os.environ.get("PYTHONNOUSERSITE")) or (prefix / "pyvenv.cfg").is_file()
+    user = os.environ.get("PYTHONUSERBASE") or (
+        Path(os.environ.get("APPDATA") or Path.home()) / "Python" if os.name == "nt"
+        else Path.home() / ".local")
+    named = re.match(r"python(\d\.\d+)", exe.name)
+    versions = [named[1]] if named else sorted(
+        d.name[6:] for lib in ("lib", "lib64") for d in (prefix / lib).glob("python3.*"))
+    groups = []  # site folders, one list per Python that `exe` could be
+    for ver in dict.fromkeys(versions):
+        roots = [prefix, prefix / "local"] if prefix.name == "usr" else [prefix]
+        sites = [r / lib / name / kind for r in roots for lib in ("lib", "lib64")
+                 for name in (f"python{ver}", "python3") for kind in ("site-packages", "dist-packages")]
+        if not no_user:
+            sites.append(Path(user) / "lib" / f"python{ver}" / "site-packages")
+        groups.append(sites)
+    if not groups:  # Windows
+        sites = [prefix / "Lib" / "site-packages", prefix / "site-packages"]
+        tag = re.fullmatch(r"(?i)python(\d+)", prefix.name)
+        if tag and not no_user:
+            sites.append(Path(user) / f"Python{tag[1]}" / "site-packages")
+        groups.append(sites)
+    found = [any((d / "xdist" / "plugin.py").is_file() for d in sites)
+             for sites in groups if any((d / "_pytest").is_dir() for d in sites)]
+    return all(found) if found else None
+
+
+def addopts_has_n(folder: Path) -> bool:
+    """True when the project's own addopts already chooses -n (or switches xdist off)."""
+    for name in ADDOPTS_FILES:
+        text = _dcio.read_text(folder / name) or ""
+        text = re.sub(r"(?m)^[ \t]*[#;].*\n?", "", text)
+        # A list may close at the margin; other values go on in indented lines.
+        for value in re.findall(r"(?m)^[ \t]*addopts[ \t]*[=:][ \t]*"
+                                r"(\[[^\]]*\]|.*(?:\n[ \t]+.*)*)", text):
+            if any(_HAS_N.match(t) for t in re.split(r"[\s\"',\[\]]+", value)):
+                return True
+    return False
+
+
+def full_suite(root: Path, argv: list[str], cwd: str) -> bool:
+    """A pytest run that names no file or test id and filters nothing."""
+    if not _is_pytest(argv):
+        return False
+    args = argv[1:] if exe_name(argv) == "pytest" else argv[3:]
+    return not any(_PART_RUN.match(a) for a in args) and not any(
+        "::" in a or a.endswith(".py") or os.path.isfile(root / cwd / a)
+        for before, a in zip(["", *args], args)
+        if not a.startswith("-") and before not in _TAKES_FILE)
+
+
+def side_by_side(root: Path, argv: list[str], cwd: str) -> tuple[bool, list[str]] | None:
+    """(xdist is there, the argv with -n) for a full pytest run without -n, else None."""
+    workers = min(MAX_WORKERS, os.cpu_count() or 1)
+    if workers < 2 or os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD"):
+        return None
+    try:
+        if not full_suite(root, argv, cwd) or any(_HAS_N.match(a) for a in argv[1:]):
+            return None
+        workdir = _dcio.resolve_cwd(cwd, root)
+        exe = _resolved_executable(argv[0], workdir)  # the one run_entry would start
+        there = None if exe is None else has_xdist(exe)
+        if there is None or addopts_has_n(root) or addopts_has_n(workdir):
+            return None
+    except (DcError, OSError, RuntimeError, UnicodeError):  # RuntimeError: no home folder
+        return None
+    dist = [] if any(a.startswith("--dist") for a in argv) else ["--dist", "loadfile"]
+    return there, [*argv, "-n", str(workers), *dist]
+
+
+def xdist_advice(root: Path, entries: list[dict]) -> str:
+    """One line naming the exact change, or "". Advice only: nothing is installed or rewritten.
+
+    The first full-suite pytest entry decides: stored ones come before discovered ones.
+    """
+    try:
+        entry = next((e for e in entries
+                      if full_suite(root, e["argv"], e.get("cwd", "."))), None)
+        hit = entry and side_by_side(root, entry["argv"], entry.get("cwd", "."))
+    except (OSError, ValueError):
+        return ""  # advice never changes a run
+    if not hit:
+        return ""
+    there, argv = hit
+    if there:
+        return f"ADVICE: {entry['id']} can run side by side: set its argv to {json.dumps(argv)}"
+    return (f"ADVICE: {entry['id']} could run side by side: install pytest-xdist for the Python "
+            f"that runs it, then set its argv to {json.dumps(argv)}")
+
+
 def discover(root: Path, changed: list[str]) -> list[dict]:
     """Configured runners and check-only refiners, as DC:VERIFY-shaped entries."""
     entries: list[dict] = []
@@ -300,8 +412,9 @@ def discover(root: Path, changed: list[str]) -> list[dict]:
     changed_js = [p for p in changed if p.endswith((".js", ".jsx", ".ts", ".tsx"))]
 
     if pytest_configured(root):
-        entries.append({"id": "pytest", "argv": ["pytest"], "cwd": ".",
-                        "tier": "milestone"})
+        hit = side_by_side(root, ["pytest"], ".")
+        entries.append({"id": "pytest", "argv": hit[1] if hit and hit[0] else ["pytest"],
+                        "cwd": ".", "tier": "milestone"})
         scoped = [p for p in changed_py if "test" in Path(p).name.lower()]
         if scoped:
             entries.append({"id": "pytest-changed", "argv": ["pytest", *scoped],
@@ -352,8 +465,71 @@ def load_records(agent: Path) -> dict:
         return {}
 
 
+def stored_log(root: Path, log: str) -> str:
+    """A record's log path as it may be kept: an absolute one names the user's folder.
+
+    Inside the project it is kept relative to it, outside as the file name only. A path that
+    is already relative stays as it is.
+    """
+    win = PureWindowsPath(log)  # reads both kinds of slash on every platform
+    if not (win.anchor or ".." in win.parts):
+        return log
+    if win.drive and not Path(log).drive:  # a Windows path read elsewhere
+        return win.name
+    full, base = (root / log).resolve(), root.resolve()
+    return full.relative_to(base).as_posix() if _dcio.is_within(full, base) else win.name
+
+
+def clean_record(root: Path, rec):
+    """The record with its log path as `stored_log` keeps it."""
+    if isinstance(rec, dict) and isinstance(rec.get("log"), str) and rec["log"]:
+        return {**rec, "log": stored_log(root, rec["log"])}
+    return rec
+
+
+def _pin_hash(rec) -> str:
+    return hashlib.sha256(json.dumps(rec, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def record_pin(root: Path, rec) -> str:
+    """What a Gate 6 fix pins a record with; dropping an old log path does not move it."""
+    return _pin_hash(clean_record(root, rec))
+
+
+def slim_fix(root: Path, fix: dict) -> None:
+    """Cut a fix's `records_at` to what the forgery check reads: tree and status.
+
+    Older sidecars hold whole records, log paths included, and may pin over them: such a
+    pin is moved to the cleaned record.
+    """
+    whole, pins = fix.get("records_at"), fix.get("records")
+    if not isinstance(whole, dict):
+        return
+    slim = {}
+    for rid, rec in whole.items():
+        if isinstance(rec, dict):
+            if isinstance(pins, dict) and pins.get(rid) == _pin_hash(rec):
+                pins[rid] = record_pin(root, rec)
+            rec = {"tree": rec.get("tree"), "status": rec.get("status")}
+        slim[rid] = rec
+    fix["records_at"] = slim
+
+
+def fail_hash(line: str) -> str:
+    """Tells one failure from another without keeping its text, which may name a folder."""
+    return "sha256:" + hashlib.sha256(line.encode("utf-8")).hexdigest()[:12] if line else ""
+
+
+def log_failure(path: Path) -> str:
+    """The first failure line of a log, or "" when it cannot be read."""
+    try:
+        return _dcio.first_failure_line(_dcio.read_text(path) or "")
+    except (OSError, UnicodeError):
+        return ""
+
+
 def save_record(agent: Path, entry_id: str, digest: str, status: str,
-                log: str | None, tree: str | None = None) -> None:
+                log: str | None, tree: str | None = None, fail: str = "") -> None:
     with _dcio.FileLock(agent):
         records = load_records(agent)
         records[entry_id] = {
@@ -362,7 +538,10 @@ def save_record(agent: Path, entry_id: str, digest: str, status: str,
             "status": status,
             "when": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
             "log": log or "",
+            **({"fail": fail} if fail else {}),
         }
+        # Every record, so that paths stored by older releases go too.
+        records = {k: clean_record(agent.parent, r) for k, r in records.items()}
         _dcio.atomic_write(records_path(agent), json.dumps(records, indent=2) + "\n")
 
 
@@ -548,11 +727,10 @@ def run_entry(entry: dict, root: Path, agent: Path) -> dict:
                            detail=f"host-approved record from {record.get('when', '?')}")
                 if record.get("status") != "pass":
                     # The streak key is the failure, not the time it was recorded.
-                    try:
-                        text = _dcio.read_text(Path(record["log"])) if record.get("log") else ""
-                    except (OSError, UnicodeError):
-                        text = ""
-                    row["fail_key"] = _dcio.first_failure_line(text or "") or "host-approved failure"
+                    line = log_failure(root / record["log"]) if record.get("log") else ""
+                    if record.get("fail") and fail_hash(line) != record["fail"]:
+                        line = f"failure {record['fail']}"  # the log was outside, or has changed since
+                    row["fail_key"] = line or "host-approved failure"
                 return row
             row["stale"] = f"record from {record.get('when', '?')} is for a different tree"
         row.update(status=APPROVAL, detail=digest)
@@ -812,7 +990,10 @@ def main() -> int:
                 _dcio.EXIT_UNSAFE_COMMAND,
             )
         tree = tree_fingerprint(root)
-        save_record(agent, args.record_id, expected, args.status, args.log, tree)
+        # A typed relative path is from the current folder; records keep it from the project's.
+        log = str(Path(args.log).resolve()) if args.log and Path(args.log).is_file() else args.log
+        fail = fail_hash(log_failure(Path(log))) if log and args.status == "fail" else ""
+        save_record(agent, args.record_id, expected, args.status, log, tree, fail)
         print(f"RECORDED {args.record_id} {args.status} {expected} tree={tree or 'unknown'}")
         return _dcio.EXIT_OK
 
@@ -821,6 +1002,9 @@ def main() -> int:
 
     if args.discover:
         print(json.dumps(discovered, indent=2))
+        advice = xdist_advice(root, discovered)
+        if advice:
+            print(advice, file=sys.stderr)  # stdout stays the JSON people paste
         return _dcio.EXIT_OK
 
     if not args.tier:
@@ -879,6 +1063,9 @@ def main() -> int:
 
     write_log(agent, args.tier, rows, changed, source, notes)
     emit(args.tier, rows, changed, origin, source, notes)
+    advice = xdist_advice(root, entries)  # outside emit: its line caps would drop it
+    if advice:
+        print(advice)
     if any(row["status"] == APPROVAL for row in rows):
         print_approval(rows)
     for line in update_streaks(agent, rows, tree_fingerprint(root)):
