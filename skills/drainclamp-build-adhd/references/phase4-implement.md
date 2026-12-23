@@ -142,6 +142,18 @@ unscoped rather than an empty set being reported as a pass.
 | `NO-CHECKS-RUN` | nothing ran — never green | 6 |
 | `NO-STATE` | no state, no roadmap row, or no decisions; nothing executed — never green | 6 |
 
+## Test rules
+
+`dc_project.py brief` gives these to every builder.
+
+- pytest runs full suites side by side (`-n`).
+- A test that fails only side by side: run it alone, then fix what it shares. `-n` stays.
+- While working, run the changed tests only, last failures first (`--lf`, `--ff`).
+- Run the full suite once, on the joined code.
+- One full run at a time per PC, and one git-heavy suite at a time.
+- Wait by the background task's own notice. Never a sleep-and-grep loop.
+- Nothing a run starts may outlive it.
+
 ## Reporting a failure
 
 Keep the first failing assertion plus first-party frames. Drop library frames, full logs and
@@ -161,7 +173,7 @@ Independent chunks build in parallel on their own worktrees. You plan, brief, me
    reason is recorded once per milestone. `SEQUENTIAL: <reason>` means build in order.
    Chunks under `then in order after the merge:` wait and are built in order once the batch is merged.
 3. At most 8 builders. Brief each with `dc_project.py brief --milestone <m> --chunk <c>`.
-   Heavy commands (full suites, compiles) take turns, two at a time; one builder, one chunk.
+   Full suites run one at a time on a PC; other heavy commands (compiles), two at a time. One builder, one chunk.
 4. Use host subagents with worktree isolation. A repo outside the host folder: make
    `<repo>/.worktrees/<project>-<chunk>` by hand and remove it after merge.
 5. Builder commits stay local on `dc/*`; the push gate refuses them. Over budget: stop, report.

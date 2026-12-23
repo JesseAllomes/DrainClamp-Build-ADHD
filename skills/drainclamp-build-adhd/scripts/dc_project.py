@@ -708,6 +708,10 @@ def brief(data: dict, root: Path, mid: str, cid: str, budget: int = 40000,
               f"Token budget: {budget}",
               "Over budget: stop at the last green commit and report, never grind.",
               "Commits stay local on the dc/* branch; never push.",
+              "Tests: pytest side by side (-n). Fails only side by side: run it alone, fix what it shares, keep -n.",
+              "While working: changed tests only, last failures first; the full suite once, on the joined code.",
+              "One full run at a time per PC, and one git-heavy suite at a time.",
+              "Wait by the background task's own notice, never a sleep-and-grep loop; nothing may outlive the run.",
               "Report: commit hashes, verify result, anything left."]
     return lines[:30]
 
