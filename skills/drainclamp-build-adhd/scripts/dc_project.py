@@ -106,6 +106,17 @@ def load(agent: Path) -> dict:
     return _validate(data)
 
 
+def _drop_record_paths(root: Path, data: dict) -> None:
+    """Gate 6 fixes stored by older releases hold log paths naming the user's folder."""
+    review = data.get("review")
+    rounds = review.get("rounds") if isinstance(review, dict) else None
+    for rnd in rounds if isinstance(rounds, list) else []:
+        fix = rnd.get("fix") if isinstance(rnd, dict) else None
+        if isinstance(fix, dict) and fix.get("records_at"):
+            import dc_verify  # lazy
+            dc_verify.slim_fix(root, fix)
+
+
 def mutate(agent: Path, apply_fn, expect: int | None = None) -> dict:
     """Locked read-modify-write. `expect` refuses the write if `rev` has moved."""
     agent.mkdir(parents=True, exist_ok=True)
@@ -115,6 +126,7 @@ def mutate(agent: Path, apply_fn, expect: int | None = None) -> dict:
             raise DcError(f"sidecar revision is {data['rev']}, not {expect}; "
                           "reload before editing")
         data = apply_fn(data)
+        _drop_record_paths(agent.parent, data)
         data["rev"] += 1
         _dcio.atomic_write(sidecar_path(agent),
                            json.dumps(data, indent=2, sort_keys=True) + "\n")

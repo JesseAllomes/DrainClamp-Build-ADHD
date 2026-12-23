@@ -30,7 +30,7 @@ import os
 import shutil
 import subprocess
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import _dcio
 import dc_registry
@@ -352,6 +352,56 @@ def load_records(agent: Path) -> dict:
         return {}
 
 
+def stored_log(root: Path, log: str) -> str:
+    """A record's log path as it may be kept: an absolute one names the user's folder.
+
+    Inside the project it is kept relative to it, outside as the file name only. A path that
+    is already relative stays as it is.
+    """
+    win = PureWindowsPath(log)  # reads both kinds of slash on every platform
+    if not (win.anchor or ".." in win.parts):
+        return log
+    if win.drive and not Path(log).drive:  # a Windows path read elsewhere
+        return win.name
+    full, base = (root / log).resolve(), root.resolve()
+    return full.relative_to(base).as_posix() if _dcio.is_within(full, base) else win.name
+
+
+def clean_record(root: Path, rec):
+    """The record with its log path as `stored_log` keeps it."""
+    if isinstance(rec, dict) and isinstance(rec.get("log"), str) and rec["log"]:
+        return {**rec, "log": stored_log(root, rec["log"])}
+    return rec
+
+
+def _pin_hash(rec) -> str:
+    return hashlib.sha256(json.dumps(rec, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def record_pin(root: Path, rec) -> str:
+    """What a Gate 6 fix pins a record with; dropping an old log path does not move it."""
+    return _pin_hash(clean_record(root, rec))
+
+
+def slim_fix(root: Path, fix: dict) -> None:
+    """Cut a fix's `records_at` to what the forgery check reads: tree and status.
+
+    Older sidecars hold whole records, log paths included, and may pin over them: such a
+    pin is moved to the cleaned record.
+    """
+    whole, pins = fix.get("records_at"), fix.get("records")
+    if not isinstance(whole, dict):
+        return
+    slim = {}
+    for rid, rec in whole.items():
+        if isinstance(rec, dict):
+            if isinstance(pins, dict) and pins.get(rid) == _pin_hash(rec):
+                pins[rid] = record_pin(root, rec)
+            rec = {"tree": rec.get("tree"), "status": rec.get("status")}
+        slim[rid] = rec
+    fix["records_at"] = slim
+
+
 def save_record(agent: Path, entry_id: str, digest: str, status: str,
                 log: str | None, tree: str | None = None) -> None:
     with _dcio.FileLock(agent):
@@ -363,6 +413,8 @@ def save_record(agent: Path, entry_id: str, digest: str, status: str,
             "when": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
             "log": log or "",
         }
+        # Every record, so that paths stored by older releases go too.
+        records = {k: clean_record(agent.parent, r) for k, r in records.items()}
         _dcio.atomic_write(records_path(agent), json.dumps(records, indent=2) + "\n")
 
 
@@ -549,7 +601,7 @@ def run_entry(entry: dict, root: Path, agent: Path) -> dict:
                 if record.get("status") != "pass":
                     # The streak key is the failure, not the time it was recorded.
                     try:
-                        text = _dcio.read_text(Path(record["log"])) if record.get("log") else ""
+                        text = _dcio.read_text(root / record["log"]) if record.get("log") else ""
                     except (OSError, UnicodeError):
                         text = ""
                     row["fail_key"] = _dcio.first_failure_line(text or "") or "host-approved failure"
@@ -812,7 +864,9 @@ def main() -> int:
                 _dcio.EXIT_UNSAFE_COMMAND,
             )
         tree = tree_fingerprint(root)
-        save_record(agent, args.record_id, expected, args.status, args.log, tree)
+        # A typed relative path is from the current folder; records keep it from the project's.
+        log = str(Path(args.log).resolve()) if args.log and Path(args.log).is_file() else args.log
+        save_record(agent, args.record_id, expected, args.status, log, tree)
         print(f"RECORDED {args.record_id} {args.status} {expected} tree={tree or 'unknown'}")
         return _dcio.EXIT_OK
 

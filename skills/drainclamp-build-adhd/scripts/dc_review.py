@@ -1243,7 +1243,7 @@ def unjudged(root: Path, rnd: dict, fid: str) -> str:
 def record_pins(root: Path) -> dict:
     """Each verify record -> a hash of its entry, pinned at the first ticket."""
     records = dc_verify.load_records(root / _dcio.AGENT_DIR_NAME)
-    return {str(k): hashlib.sha256(json.dumps(v, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    return {str(k): dc_verify.record_pin(root, v)
             for k, v in (records.items() if isinstance(records, dict) else [])}
 
 
@@ -2338,6 +2338,7 @@ def main() -> int:
                 fix["guard"] = guard_digest(root, rv, records=False)
                 fix["records"] = record_pins(root)
                 fix["records_at"] = dc_verify.load_records(agent)
+                dc_verify.slim_fix(root, fix)
             run = {"role": args.role, "model": _clip(args.model, 40), "at": _now(), "found": None}
             if args.role == "recheck":  # its verdict stands only for the content it is given now
                 run["saw"] = {fid: {p: _hash(root, p) for p in paths}
@@ -2535,6 +2536,7 @@ def main() -> int:
                 fix["guard"] = guard_digest(root, rv, records=False)
                 fix["records"] = record_pins(root)
                 fix["records_at"] = dc_verify.load_records(agent)
+                dc_verify.slim_fix(root, fix)
                 fix["runs_at"] = len(rnd["runs"])
             out.append(f"REVIEW ticket {args.id} stored | fixer may change: {', '.join(allow)} | "
                        f"snapshot {len(fix['files'])} file(s)")
@@ -2555,6 +2557,7 @@ def main() -> int:
                 now = {p: _hash(root, p) for p in modified}
                 breach = breach + [f"{p} (changed after the re-check)"
                                    for p in sorted(judged) if judged[p] != now.get(p) and p not in breach]
+            dc_verify.slim_fix(root, fix)  # an older sidecar's pins, before they are compared
             pinned = isinstance(fix.get("records"), dict)
             if fix.get("guard") and guard_digest(root, rv, records=not pinned) != fix["guard"]:
                 breach = breach + [".agent/ (review findings or config, state, charter or verify records)"]
