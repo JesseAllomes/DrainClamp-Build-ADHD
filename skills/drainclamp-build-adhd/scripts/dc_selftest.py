@@ -489,6 +489,10 @@ def run_suites(tests: Path, root: Path, only: str | None, jobs: int, *,
         home = root / script.stem / "registry-home"
         fixtures = root / script.stem / "fixtures"
         materialise(fixtures)
+        # A queue folder of its own: no suite writes to the user's. With no memory floor a
+        # run inside a suite starts at once, as it did under this run's DC_SLOT.
+        queue = root / script.stem / "queue-home"
+        write(queue / "run.json", '{"floor_gb": 0}\n')
         # Every state write registers its repository, and the suites write state
         # in dozens of throwaway fixtures. Without an override those land in the
         # real `~/.drainclamp/projects.json` and the next session menu opens 60
@@ -502,7 +506,8 @@ def run_suites(tests: Path, root: Path, only: str | None, jobs: int, *,
             proc = subprocess.Popen(
                 [sys.executable, "-B", str(script)],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(tests.parent),
-                env={**env, "DC_FIXTURES": str(fixtures), "DRAINCLAMP_HOME": str(home)},
+                env={**env, "DC_FIXTURES": str(fixtures), "DRAINCLAMP_HOME": str(home),
+                     dc_run.QUEUE_ENV: str(queue)},
                 **_dcio.own_group(),
             )
             live.add(proc)  # first, so a failed join still ends it

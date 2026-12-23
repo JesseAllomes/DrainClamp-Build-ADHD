@@ -548,6 +548,7 @@ codes = [selftest(repo, env)[0] for _ in range(2)]
 check("a changed plugin.json turns reuse off", codes == [0, 0] and runs(out) == before + 2,
       f"{codes} runs={runs(out) - before}")
 plugin.write_bytes(b'{"version": "1.0.0"}\n')  # the committed bytes, with no CRLF
+selftest(repo, env)  # the rewritten file has a new time, so this one runs
 before = runs(out)
 code, text = selftest(repo, env)
 check("a restored plugin.json turns reuse on again",
@@ -634,6 +635,18 @@ finally:
 left = still_beating(out)
 check("an interrupted queued run leaves no child process", started and not left,
       ", ".join(left) or (out / "log").read_text(errors="replace")[-200:])
+
+
+# Suites get a queue folder of their own, so none of them writes to the caller's.
+repo, out, queue, env = checkout(t_a='(out / "queue-seen").write_text(os.environ.get("DC_QUEUE_DIR", ""))\n')
+for mode, config in (("queued", '{"floor_gb": 0}'), ("classic", '{"classic": true}')):
+    (queue / "run.json").write_text(config, encoding="utf-8")
+    code, text = selftest(repo, env)
+    seen = (out / "queue-seen").read_text() if (out / "queue-seen").exists() else ""
+    check(f"a {mode} run gives a suite a throw-away queue folder",
+          code == 0 and bool(seen) and Path(seen).resolve() != queue.resolve() and not Path(seen).exists(),
+          f"rc={code} seen={Path(seen).name if seen else '(none)'}")
+    (out / "queue-seen").unlink(missing_ok=True)
 
 
 # One fixture repository is built per process and copied, byte for byte.
