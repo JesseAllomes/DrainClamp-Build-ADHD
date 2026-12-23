@@ -1511,6 +1511,17 @@ git(mixed, "add", "a.py", "loose.py")
 git(mixed, "commit", "-qm", "committed unchanged")
 verdict_is("a file untracked at review and committed unchanged still passes", mixed, True)
 
+clean = eol_repo("eol-filter", files={".gitattributes": b"a.py filter=strip\n", "b.py": b"B = 1\n"},
+                 add=(".gitattributes", "a.py", "b.py"))
+git(clean, "config", "filter.strip.clean", "sed -e /local/d")
+stamp = dc_review._stamps(clean, ["a.py", "b.py"])
+check("a file with a clean filter of its own keeps a raw stamp, others don't",
+      stamp["a.py"] == dc_review._hash(clean, "a.py") and stamp["b.py"].startswith("git:"), stamp)
+(clean / "a.py").write_bytes((clean / "a.py").read_bytes() + b"run()  # local\n")
+check("an edit the filter would hide counts as moved", dc_review._moved(clean, stamp) == ["a.py"])
+with patch.object(dc_review.subprocess, "run", side_effect=OSError("no git")):
+    check("git can't say: every path counts as filtered", dc_review._filtered(clean, ["b.py"]) == {"b.py"})
+
 old = eol_repo("eol-old-stamp", add=("a.py",))
 reviewed(old)
 raw = dc_review._hash(old, "a.py")

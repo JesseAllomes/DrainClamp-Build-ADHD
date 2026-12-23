@@ -339,14 +339,15 @@ root, note = fresh()
 fake = Fake()
 install(fake)
 now = int(time.time() * 1000)
-fake.rows = [row("0000aaaa", cwd=root)]  # there before the launch: not ours
+fake.rows = [row("0000aaaa", cwd=root, pid=None)]  # there before the launch: not ours
 fake.launches.append((ran(kind="timeout", rc=1), [
     lambda: row(OTHER, cwd=root, started=now + 1000), lambda: row(SID, cwd=root, started=now + 5000),
     lambda: row("0000bbbb", cwd=root, kind="interactive"), lambda: row("0000cccc", cwd=root, name="beta"),
     lambda: row("0000dddd", cwd=tmp), lambda: row("0000eeee", cwd=root, started=now - 60000)]))
 code, out = start(root, note)
-check("timeout, two matches: newest recorded, the other named, strangers ignored",
-      code == 0 and lead(root)["id"] == SID and OTHER in out and "coordinator" in out
+check("timeout, two matches: neither recorded as ours, both named, strangers ignored",
+      code != 0 and lead(root)["id"] is None and lead(root)["status"] == "unknown"
+      and SID in out and OTHER in out and not fake.tabs()
       and not any(x in out for x in ("0000aaaa", "0000bbbb", "0000cccc", "0000dddd", "0000eeee")), out)
 
 root, note = fresh()
@@ -896,8 +897,8 @@ check("a timed-out start: unknown, kept, one launch",
 # one next or end at a time
 root, hand, fake = setup()
 with dc_swarm.lead_lock("ALPHA"):
-    refused("a claimed lead: next", fake, lambda: nxt(hand), "another next, end or forget")
-    refused("a claimed lead: end", fake, lambda: end(hand), "another next, end or forget")
+    refused("a claimed lead: next", fake, lambda: nxt(hand), "another start, next, end or forget")
+    refused("a claimed lead: end", fake, lambda: end(hand), "another start, next, end or forget")
     refused("a claimed lead: forget", fake, lambda: swarm("forget", "--name", "alpha"), "another")
 code, out = end(hand)
 check("the claim is gone afterwards", code == 0, out)
@@ -1138,6 +1139,30 @@ code, out = swarm("forget", "--name", "alpha")
 check("an entry with no id is kept while that name runs in another worktree",
       code != 0 and lead(work) and "is running" in out, out)
 
+clean()
+broken = work / "tools" / "y"
+(broken / ".git").mkdir(parents=True)
+try:
+    said = dc_swarm._seen(broken)
+except _dcio.DcError as exc:
+    said = str(exc)
+check("a nested repository that can't be read is an error, not an answer",
+      said == "can't read the nested repository y", said)
+
+def stash(text="before"):
+    (work / "a.txt").write_text(text)
+    git(work, "stash", "push", "-q")
+
+
+hand, fake = at_start(stash)
+stash("half done")
+refused("work stashed since the start", fake, lambda: end(hand), "stashed since the start: 1")
+check("a stash belongs to the folder it touches",
+      len(dc_swarm._stashes(work, "")) == 2 and dc_swarm._stashes(work, "other/") == [])
+git(work, "stash", "drop", "-q")
+code, out = end(hand)
+check("a stash from before the start is allowed", code == 0, out)
+
 root, hand, fake = setup()
 dc_swarm.git_baseline = lambda r: {"git": True, "errors": ["git status failed: x"], "has_remote": False}
 refused("a git read error is a failed check", fake, lambda: end(hand), "git status failed", "no remote")
@@ -1154,6 +1179,50 @@ for started in (None, "nonsense"):
 
 root, hand, fake = setup()
 refused("--accept-unpushed with no git", fake, lambda: end(hand, "--accept-unpushed", "main"), "main: no git here")
+
+def no_disk(*_):
+    raise OSError("disk full")
+
+
+real_save = dc_swarm.save_lead
+root, hand, fake = setup()
+fake.launches.append((ran(OK_NEW), [lambda: row(NEW, cwd=root)]))
+dc_swarm.save_lead = no_disk
+code, out = nxt(hand)
+check("next: a new lead that can't be recorded is said, and its place is kept",
+      code != 0 and fake.stops() and f"lead {NEW} is running but could not be recorded" in out
+      and "kept on record as starting" in out and lead(root)["status"] == "starting", out)
+dc_swarm.save_lead = real_save
+
+root, note = fresh()
+fake = Fake()
+install(fake)
+good(fake, root)
+dc_swarm.save_lead = no_disk
+code, out = start(root, note)
+dc_swarm.save_lead = real_save
+check("start: a lead that can't be recorded is said, and its place is kept",
+      code != 0 and f"lead {SID} is running but could not be recorded" in out
+      and lead(root)["status"] == "starting", out)
+
+root, note = fresh()
+fake = Fake()
+install(fake)
+said = []
+fake.launches.append((ran(OK), [lambda: said.extend(swarm("forget", "--name", "alpha")) or row(cwd=root)]))
+code, out = start(root, note)
+check("forget leaves a start that is under way alone",
+      code == 0 and said[0] != 0 and "is working on alpha" in said[1] and lead(root)["id"] == SID, (said, out))
+
+root, note = fresh()
+dc_registry.claim_presence(root, "claude", "alpha")
+fake = Fake()
+install(fake)
+fake.rows = [row(OTHER, name="Alpha", cwd=root, kind="interactive")]
+code, out = start(root, note)
+check("a running session of that name in the project, not started here, blocks the start",
+      code != 0 and "already running" in out and not fake.launched() and not leads()
+      and presence(root)["session"] == "alpha", out)
 
 check("no call anywhere ever removes a session",
       not any(a[0] == CLAUDE and a[1] == "rm" for f in every for a, _ in f.calls))

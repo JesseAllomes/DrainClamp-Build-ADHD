@@ -48,7 +48,7 @@ LISTING_WAIT = 5.0   # a new session showing up in the listing
 LISTING_POLL = 0.5
 STOP_WAIT = 15.0     # a stopped session leaving the listing
 SETTLE_WAIT = 4.0    # a second look at a session that says idle but is labelled working
-CLAIM_WAIT = 1.5     # another next, end or forget on the same lead
+CLAIM_WAIT = 1.5     # another start, next, end or forget on the same lead
 ENDED_KEPT = 50
 SAVED_FILES = (_dcio.STATE_NAME, "drainclamp-project.json", "drainclamp-compact.json")
 NO_HOST = "SWARM: this host can't start leads as sessions; leads run as before."
@@ -260,6 +260,19 @@ def _seen(path: Path) -> str:
     return "repo:" + hashlib.sha256(json.dumps([head, inside], sort_keys=True).encode()).hexdigest()
 
 
+def _stashes(top: Path, prefix: str) -> list[str]:
+    """Stashed changes that touch the project's folder; one that can't be read counts."""
+    rc, text, err = _dcio._git(top, "stash", "list", "--format=%H")
+    if rc != 0:
+        raise DcError(f"git stash list: {_dcio.collapse(err, 200)}")
+    found = []
+    for sha in text.split():
+        rc, names, _ = _dcio._git(top, "stash", "show", "--include-untracked", "--name-only", sha)
+        if rc != 0 or any(n.startswith(prefix) for n in names.splitlines()):
+            found.append(sha)
+    return found
+
+
 def git_baseline(root: Path | str) -> dict:
     """Uncommitted files (with hashes) in every worktree, and commits on no remote.
 
@@ -269,7 +282,7 @@ def git_baseline(root: Path | str) -> dict:
     """
     root = Path(root).resolve()
     out: dict = {"git": False, "has_remote": False, "worktrees": {}, "missing": [],
-                 "unpushed": [], "errors": [], "records": {}}
+                 "unpushed": [], "errors": [], "records": {}, "stashed": []}
     top = _dcio.repo_root(root)
     if _dcio._git(top, "rev-parse", "--show-toplevel")[0] != 0:
         return out
@@ -298,6 +311,10 @@ def git_baseline(root: Path | str) -> dict:
             out["errors"].append(str(exc))
             continue
         out["worktrees"][tree.as_posix()] = found
+    try:
+        out["stashed"] = _stashes(top, prefix)
+    except DcError as exc:
+        out["errors"].append(str(exc))
     heads = [t.head for t in trees if t.head]  # a detached HEAD is on no branch
     rc, text, err = _dcio._git(top, "log", "--branches", *heads, "--not", "--remotes",
                                "--format=%H", *_scope(prefix))
@@ -438,6 +455,15 @@ def check_free(root: Path, name: str) -> None:
         raise DcError(dc_registry.in_use_line(held), _dcio.EXIT_CHECK_FAILED)
 
 
+def check_not_running(claude: str, root: Path, name: str) -> None:
+    """A session of this name that `start` did not start may hold the project under the same name."""
+    for row in listing(claude):
+        if (row.get("pid") and str(row.get("name", "")).casefold() == name.casefold()
+                and _inside(row.get("cwd"), root)):
+            raise DcError(f"a session named {name} is already running in this project "
+                          f"({row.get('id')}); not started", _dcio.EXIT_CHECK_FAILED)
+
+
 def check_memory(low_ok: bool) -> int | None:
     free = free_memory()
     if free is None:
@@ -509,12 +535,11 @@ def launch(claude: str, root: Path, name: str, model: str, prompt: str, with_mcp
         except DcError:
             return Launch("unknown")
         if ours:
-            say = ["no id in the output; found the session in the listing"]
-            if len(ours) > 1:
-                others = ", ".join(r["id"] for r in ours[1:])
-                say.append(f"more than one new session named {name}; also: {others}. "
-                           "Tell the coordinator to look.")
-            return Launch("started", ours[0]["id"], ours[0], tuple(say))
+            if len(ours) > 1:  # one of them may be the user's own: never guess which to record
+                ids = ", ".join(r["id"] for r in ours)
+                return Launch("unknown", say=(f"more than one new session named {name}: {ids}",))
+            return Launch("started", ours[0]["id"], ours[0],
+                          ("no id in the output; found the session in the listing",))
         if ran.kind == "timeout":
             return Launch("unknown")  # it may still start: never a retry
         if not updating:
@@ -569,6 +594,8 @@ def start_lead(claude: str, root: Path, *, name: str, coordinator: str, model: s
              "note": str(note), "note_sha": note_sha, "baseline": baseline}
     if result.outcome == "unknown":
         save_lead(root, {**entry, "status": "unknown"})
+        for line in result.say:
+            print(line)
         print(f"state unknown: {name} may or may not be running "
               "(the start timed out, or the session list can't be read).")
         print(f"Look with: claude agents. Then `forget --name \"{name}\"` if it isn't there.")
@@ -598,10 +625,17 @@ def cmd_start(args) -> int:
     if not claude:
         print(NO_HOST)
         return _dcio.EXIT_OK
+    with lead_lock(name):  # a forget meanwhile would drop the reservation
+        return start_reserved(args, claude, root, name, coordinator, model, note, note_sha)
+
+
+def start_reserved(args, claude: str, root: Path, name: str, coordinator: str, model: str,
+                   note: Path, note_sha: str) -> int:
     token = reserve(root, name, coordinator)
     keep = False  # set while something may be running unrecorded
     try:
         check_free(root, name)
+        check_not_running(claude, root, name)
         free = check_memory(args.low_memory_ok)
         baseline = git_baseline(root)
         keep = True
@@ -722,7 +756,7 @@ def forget_lead(name: str) -> int:
 
 @contextlib.contextmanager
 def lead_lock(name: str):
-    """One next, end or forget per lead. A dead owner's lock is broken once stale."""
+    """One start, next, end or forget per lead. A dead owner's lock is broken once stale."""
     home = dc_registry.home_dir()
     home.mkdir(parents=True, exist_ok=True)
     tag = hashlib.sha256(name.casefold().encode("utf-8")).hexdigest()[:16]
@@ -730,7 +764,7 @@ def lead_lock(name: str):
     try:
         lock.acquire()
     except DcError:
-        raise DcError(f"another next, end or forget is working on {name}; nothing was stopped. "
+        raise DcError(f"another start, next, end or forget is working on {name}; nothing was stopped. "
                       f"After a crash it clears by itself in 5 minutes; if not, delete {lock.path}",
                       _dcio.EXIT_CHECK_FAILED) from None
     try:
@@ -829,6 +863,10 @@ def dirt_problems(base: dict, now: dict) -> list[str]:
     if new:
         more = f" and {len(new) - 5} more" if len(new) > 5 else ""
         found.append(f"uncommitted since the start: {', '.join(new[:5])}{more}")
+    put_away = set(now.get("stashed", [])) - set(base.get("stashed", []))
+    if put_away:
+        found.append(f"stashed since the start: {len(put_away)}. Look with git stash list; "
+                     "commit it, or drop it if it isn't needed")
     return found
 
 

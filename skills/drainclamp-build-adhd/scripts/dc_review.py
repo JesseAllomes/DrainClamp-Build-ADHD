@@ -166,6 +166,23 @@ def _object_ids(root: Path, rels: list[str]) -> list[str] | None:
     return ids if done.returncode == 0 and len(ids) == len(rels) else None
 
 
+def _filtered(root: Path, rels: list[str]) -> set:
+    """Paths git cleans by more than line endings, where an edit could leave the object id alone.
+
+    All of them when git can't say.
+    """
+    try:
+        done = subprocess.run(["git", "check-attr", "-z", "--stdin", "filter", "ident",
+                               "working-tree-encoding"], cwd=str(root), capture_output=True,
+                              input="".join(f"{p}\0" for p in rels).encode("utf-8"), timeout=60)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return set(rels)
+    said = done.stdout.decode("utf-8", errors="replace").split("\0")
+    if done.returncode != 0 or len(said) // 3 != 3 * len(rels):
+        return set(rels)
+    return {rel for rel, value in zip(said[::3], said[2::3]) if value not in ("unspecified", "unset")}
+
+
 def _git_stamps(root: Path, paths: list[str]) -> dict:
     """`git:<object id>` for each path whose index version is LF text; others are left out."""
     listing = _git(root, "ls-files", "--eol", "-z") or ""
@@ -177,6 +194,9 @@ def _git_stamps(root: Path, paths: list[str]) -> dict:
     # One missing file aborts the whole batch, and a newline or leading quote changes how it is read.
     eligible = [p for p in paths if eols.get(p) == {"i/lf"} and "\n" not in p and not p.startswith('"')
                 and (root / p).is_file() and not (root / p).is_symlink()]
+    if eligible:
+        filtered = _filtered(root, eligible)
+        eligible = [p for p in eligible if p not in filtered]
     ids = _object_ids(root, eligible) if eligible else None
     return {p: f"git:{i}" for p, i in zip(eligible, ids or [])}
 
