@@ -181,6 +181,46 @@ check("uninstall unsets our hooksPath", rc == 0 and not cfg.strip(), (out, cfg))
 check("uninstall removes only its own files", not (hooks / "pre-push").exists()
       and (hooks / "notes.txt").exists() and not (home / "pii-gate" / "scripts").exists())
 
+# 9b. every commit fires several of these hooks: finding the repository's own one starts no program
+def hook_run(where, name="post-commit"):
+    """(programs the dispatcher started, exit code, what the repository's own hook wrote)."""
+    shims, log, said = tmp / "shims", tmp / "started.txt", tmp / "own-hook.txt"
+    shims.mkdir(exist_ok=True)
+    real = Path(shutil.which("git")).as_posix()
+    for prog, then in (("git", f'exec "{real}" "$@"'), ("basename", 'echo "${1##*/}"')):
+        (shims / prog).write_bytes(f'#!/bin/sh\necho {prog} >> "{log.as_posix()}"\n{then}\n'.encode("utf-8"))
+        (shims / prog).chmod(0o755)
+    disp = tmp / "disp" / name
+    disp.parent.mkdir(exist_ok=True)
+    disp.write_bytes(dc_pushgate.dispatcher(name, "python", tmp / "gate").encode("utf-8"))
+    for f in (log, said):
+        f.unlink(missing_ok=True)
+    sh = shutil.which("sh") or str(Path(shutil.which("git")).parents[1] / "bin" / "sh.exe")
+    path = "/bin:/usr/bin" if os.name != "nt" else os.environ["PATH"]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_DIR")}
+    p = subprocess.run([sh, "-c", f'PATH="$(cd "{shims.as_posix()}" && pwd):$PATH"; export PATH; exec sh "{disp.as_posix()}" one two'],
+                       cwd=str(where), env={**env, "PATH": path}, capture_output=True, text=True, timeout=60)
+    return (log.read_text().split() if log.exists() else [], p.returncode,
+            said.read_text().strip() if said.exists() else p.stderr)
+
+
+plain = tmp / "plainrepo"
+plain.mkdir()
+git(plain, "init", "-q")
+git(plain, "commit", "-q", "--allow-empty", "-m", "base")
+started, code, said = hook_run(plain)
+check("a commit hook in a plain repository starts no program", started == [] and code == 0, (started, code, said))
+own = plain / ".git" / "hooks" / "post-commit"
+own.parent.mkdir(exist_ok=True)
+own.write_bytes(f'#!/bin/sh\necho "$1 $2" > "{(tmp / "own-hook.txt").as_posix()}"\nexit 3\n'.encode("utf-8"))
+own.chmod(0o755)
+started, code, said = hook_run(plain)
+check("the repository's own hook still runs, with its arguments and exit code",
+      started == [] and (code, said) == (3, "one two"), (started, code, said))
+git(plain, "worktree", "add", "-q", "--detach", str(tmp / "plainwt"))
+started, code, said = hook_run(tmp / "plainwt")
+check("in a second worktree, where .git is a file, the shared hook still runs", (code, said) == (3, "one two"), (started, code, said))
+
 # 10. the pre-push dispatcher hands the destination remote ($1) to the scanner
 disp = dc_pushgate.dispatcher("pre-push", "/usr/bin/python3", tmp / "gate")
 check("the pre-push dispatcher passes the remote to the scanner", 'prepush --remote "$1"' in disp, disp)

@@ -89,7 +89,11 @@ def dispatcher(name: str, python: str, gate: Path) -> str:
     """The shell script git runs for hook `name`."""
     chain = ('hook="$(git rev-parse --git-common-dir)/hooks/$(basename "$0")"\n')
     if name != "pre-push":
-        return (f"#!/bin/sh\n{MARK}: runs the repository's own hook of this name.\n{chain}"
+        # A commit fires several of these: in a plain repository, look without starting git.
+        return (f"#!/bin/sh\n{MARK}: runs the repository's own hook of this name.\n"
+                'if [ -d .git ] && [ "${GIT_DIR:-.git}" = .git ] && [ -z "$GIT_COMMON_DIR" ]; then\n'
+                '  hook=".git/hooks/${0##*/}"\nelse\n'
+                f'  {chain}fi\n'
                 'if [ -x "$hook" ]; then exec "$hook" "$@"; fi\nexit 0\n')
     return (f"#!/bin/sh\n{MARK}: PII scan, then the repository's own pre-push.\n"
             "input=$(cat)\n"
