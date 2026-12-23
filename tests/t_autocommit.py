@@ -3,6 +3,7 @@ clean-tree check, opt-out. Temp git repos only; reserved example data."""
 import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "drainclamp-build-
 os.environ.setdefault("DRAINCLAMP_HOME", tempfile.mkdtemp(prefix="dcreg-"))  # never the real registry
 sys.path.insert(0, str(SCRIPTS))
 import dc_state  # noqa: E402
+import dc_testrepo  # noqa: E402
 
 fails = []
 
@@ -45,27 +47,61 @@ def write(root, rel, text, mode="w"):
             handle.write(text)
 
 
-def make_repo(name, codeowners=False, extra=None):
-    root = tmp / name
-    (root / ".agent").mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
+BASE = {"a.py": "x = 1\n", "b.py": "y = 1\n", "user.txt": "u\n", "pre.txt": "p\n", ".gitignore": ".agent/\n"}
+seeds = []
+
+
+def identify(root):
     git(root, "config", "user.name", "Builder")
     git(root, "config", "user.email", "builder@example.com")
     git(root, "config", "core.autocrlf", "false")
+
+
+def seed():
+    """One repository holding BASE in one commit, made once; make_repo copies it without starting git."""
+    if not seeds:
+        root = dc_testrepo.copy(tmp / "seed-repo")
+        config = root / ".git" / "config"
+        config.write_text(config.read_text(encoding="utf-8").replace(
+            dc_testrepo.CONFIG,
+            "[user]\n\tname = Builder\n\temail = builder@example.com\n[core]\n\tautocrlf = false\n"),
+            encoding="utf-8", newline="\n")
+        (root / ".git" / "hooks").mkdir()
+        (root / ".git" / "info").mkdir()
+        for rel, body in BASE.items():
+            write(root, rel, body)
+        git(root, "add", ".")
+        git(root, "commit", "-q", "--amend", "--reset-author", "-m", "initial")
+        seeds.append(root)
+    return seeds[0]
+
+
+def make_repo(name, codeowners=False, extra=None, own=False):
+    """`own`: built by git itself, for a test that puts a hook in it."""
+    root = tmp / name
+    (root / ".agent").mkdir(parents=True, exist_ok=True)
+    if own:
+        subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
+        identify(root)
+    else:
+        shutil.copytree(seed(), root, dirs_exist_ok=True)
     text = dc_state.template_text().replace(
         "<!-- DC:ROADMAP -->\n| id | goal | files | status |\n|---|---|---|---|\n",
         "<!-- DC:ROADMAP -->\n| id | goal | files | status |\n|---|---|---|---|\n"
         "| m1 | build | a.py | active |\n")
     (root / ".agent" / "drainclamp-state.md").write_text(text, encoding="utf-8")
-    base = {"a.py": "x = 1\n", "b.py": "y = 1\n", "user.txt": "u\n", "pre.txt": "p\n",
-            ".gitignore": ".agent/\n"}
+    base = dict(BASE) if own else {}
     base.update(extra or {})
     if codeowners:
         base["CODEOWNERS"] = "* @example-owner\n"
     for rel, body in base.items():
         write(root, rel, body)
-    git(root, "add", ".")
-    git(root, "commit", "-q", "-m", "initial")
+    if own:
+        git(root, "add", ".")
+        git(root, "commit", "-q", "-m", "initial")
+    elif base:
+        git(root, "add", ".")
+        git(root, "commit", "-q", "--amend", "-m", "initial")
     return root
 
 
@@ -293,7 +329,7 @@ def refuse_hook(root):
 
 
 # -- r93: a refused commit on a review-required repo returns to the start branch
-r93 = make_repo("ac-r93", codeowners=True)
+r93 = make_repo("ac-r93", codeowners=True, own=True)
 add_chunk(r93)
 start(r93)
 write(r93, "a.py", "x = 2\n")
@@ -471,7 +507,7 @@ check("(r97) held index.lock -> no commit",
       out.startswith("NOT COMMITTED: the git index is locked") and head(r97) == h97, out)
 
 # -- r98: a hook refusal is reported and leaves nothing of ours staged
-r98 = make_repo("ac-r98")
+r98 = make_repo("ac-r98", own=True)
 add_chunk(r98)
 start(r98)
 write(r98, "a.py", "x = 2\n")
