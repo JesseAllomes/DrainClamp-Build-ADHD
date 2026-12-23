@@ -3,6 +3,7 @@
 Global git config is redirected to a temp file (GIT_CONFIG_GLOBAL) and DRAINCLAMP_HOME
 to a temp folder, so the machine's own hooksPath is never touched.
 """
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import shutil

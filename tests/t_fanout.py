@@ -1,4 +1,5 @@
 """Conductor build checks for dc_project.py: chunk flags, fanout, brief, merge-order."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import subprocess

@@ -3,6 +3,7 @@
 A fixture that quietly fails to materialise turns a real assertion into a
 vacuous one, so the manifest has to say what was skipped and why.
 """
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import os
 import subprocess
 import sys

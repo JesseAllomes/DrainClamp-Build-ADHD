@@ -1,4 +1,5 @@
 """Subprocess sandbox and output normalisation checks for _dcio.py."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import os
 import subprocess
 import sys

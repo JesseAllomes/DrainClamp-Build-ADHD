@@ -1,4 +1,5 @@
 """Schema v1 conformance + purge calculus for dc_state.py (skeleton step 3)."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import subprocess

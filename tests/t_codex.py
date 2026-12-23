@@ -1,4 +1,5 @@
 """Codex as a named external agent (dc_codex.py): argv, prompt, run outcomes with a fake codex."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import os
 import shutil
 import sys
