@@ -251,7 +251,10 @@ def vendor():
 for part in (first_and_later, clean, hook, independent, extra_files, bare, removable, remover, no_git, half_built, vendor):
     section(part.__name__, part)
 
-dc_testrepo.remove(tmp)  # commits made in the copies are read-only again
+try:
+    dc_testrepo.remove(tmp)  # commits made in the copies are read-only again
+except dc_testrepo.RepoError:  # a file still held open must not hide the result
+    pass
 print()
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)
