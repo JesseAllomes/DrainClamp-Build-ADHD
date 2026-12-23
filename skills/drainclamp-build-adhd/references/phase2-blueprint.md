@@ -123,6 +123,8 @@ When `dc_project.py charter` shows a charter, draft from it instead of from a bl
   tests in Gate 4 and register the runner that runs them here (`pytest tests/`, not one entry per
   line). An acceptance line no command can check is a manual check: record it in `DC:DECISIONS`
   as `acceptance (manual): <line>`, never as a fake VERIFY entry.
+  Take the pytest argv from `dc_verify.py --discover`: with pytest-xdist there, the full suite runs
+  side by side (`-n <N> --dist loadfile`; `phase3-select-checks.md`).
 - **DECISIONS**: the charter answers Gate 1 recorded. `Out of scope` and `never` lines are
   constraints for every later milestone.
 

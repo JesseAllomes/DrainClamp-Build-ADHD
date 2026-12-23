@@ -11,6 +11,19 @@ dc_state.py --set VERIFY --file <json>      # register it
 `--discover` prints a `DC:VERIFY`-shaped array. Read it, drop what does not belong, add anything the
 repository needs that discovery cannot see, then register the result.
 
+## Test runs: side by side
+
+- When pytest-xdist is there for the Python that will run the entry, `--discover` suggests the full
+  suite as `pytest -n <N> --dist loadfile`. N is the smaller of 4 and the cores; one core gets no `-n`.
+- `pytest-changed` never gets `-n`.
+- A full suite that could run side by side gets one `ADVICE:` line with the exact argv. With
+  `--discover` it goes to stderr, so the array stays valid JSON.
+- No advice when the entry has `-n` (`-n 0` too), when the project's `addopts` has it, or for a part run.
+- The advice installs nothing, rewrites no stored entry and changes no verdict or exit code.
+- xdist is looked for in site-packages folders. No interpreter is run. A `.venv` counts only when
+  the entry's program really is in it.
+- A test that fails only side by side: run it alone, then fix what it shares. `-n` stays.
+
 ## Entry schema v1
 
 ```json
