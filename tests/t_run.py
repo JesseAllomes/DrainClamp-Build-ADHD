@@ -287,8 +287,37 @@ def way_back():
               code == want, (code, out))
 
 
+def wait_cli(*words, limit=30):
+    started_at = time.monotonic()
+    done = subprocess.run([sys.executable, "-B", str(RUN), "wait", *words], capture_output=True,
+                          text=True, timeout=limit, cwd=str(tmp))
+    return done.returncode, done.stdout + done.stderr, time.monotonic() - started_at
+
+
+def waiting():
+    c = Case("wait")
+    a, b = c.dir / "a.out", c.dir / "b out.txt"
+    a.write_text("x\nDCRUN: exit 2, waited 0s\n", encoding="utf-8")
+    b.write_text("still going\n", encoding="utf-8")
+    code, out, _ = wait_cli(str(a))
+    check("wait: the line already there, exit 0 and shown", code == 0 and "DCRUN: exit 2" in out, (code, out))
+    code, out, took = wait_cli("-t", "0.5", str(a), str(b))
+    check("wait: time up is 5 and names what is missing", code == 5 and "b out.txt" in out and took < 10,
+          (code, out, took))
+    code, out, took = wait_cli("-t", "0.3", str(c.dir / "not-there.txt"))
+    check("wait: a file that does not exist yet is waited for, up to the limit, not the look interval",
+          code == 5 and took < 10, (code, out, took))
+    code, out, _ = wait_cli("-t", "5", f"{b}=still go")
+    check("wait: FILE=TEXT looks for that text", code == 0, (code, out))
+    later = subprocess.Popen([sys.executable, "-B", "-c", "import sys, time\ntime.sleep(0.8)\n"
+                              "open(sys.argv[1], 'a').write('DCRUN: exit 0\\n')", str(b)])
+    started.append(later)
+    code, out, _ = wait_cli("-t", "20", "--every", "0.1", str(a), str(b))
+    check("wait: all files, one of them late", code == 0 and str(b) in out, (code, out))
+
+
 try:
-    for part in (basics, settings, turns, two_places, killed_holder, never_a_turn, memory, way_back):
+    for part in (basics, settings, turns, two_places, killed_holder, never_a_turn, memory, way_back, waiting):
         part()
 finally:
     for path in releases:

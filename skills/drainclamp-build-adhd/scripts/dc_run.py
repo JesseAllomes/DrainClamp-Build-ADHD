@@ -5,6 +5,9 @@
       Exit 0 pass, 2 failed (the command's code is printed), 4 refused argument,
       5 time limit, 6 NOT RUN. The last line is
       `DCRUN: exit N, waited Xs, ran Ys, processes P`.
+  wait [-t S] FILE[=TEXT]...
+      One process that looks every 15 s until every file holds its text
+      (default `DCRUN: exit`). Exit 0 all found, 5 time up.
 
 Settings live in `run.json` in DC_QUEUE_DIR, else the DrainClamp home folder:
 {"places": 1, "floor_gb": 2.5, "classic": false}.
@@ -37,6 +40,9 @@ DEFAULT_MAX_WAIT = 1800.0
 POLL_SECONDS = 0.2
 REPORT_SECONDS = 60.0
 GATE_SECONDS = 30.0
+LOOK_SECONDS = 15.0
+DEFAULT_WAIT = 1700.0
+LAST_LINE = "DCRUN: exit"
 SLOT_ENV = "DC_SLOT"
 LOCK_AT = 1 << 30  # the locked byte is past the text, so the text stays readable
 TICKET = re.compile(r"\d+-\d+")
@@ -370,6 +376,31 @@ def cmd_run(args, argv: list[str]) -> int:
     return code
 
 
+def cmd_wait(args) -> int:
+    wanted = {}
+    for item in args.files:
+        name, mark, text = (item, "", "") if os.path.isfile(item) else item.partition("=")
+        wanted[name] = text if mark and text else LAST_LINE
+    end = time.monotonic() + args.time
+    while True:
+        for name, text in list(wanted.items()):
+            try:
+                lines = Path(name).read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            hit = next((line for line in reversed(lines) if text in line), None)
+            if hit is not None:
+                del wanted[name]
+                print(f"{name}: {_dcio.collapse(hit, 200)}", flush=True)
+        if not wanted:
+            return _dcio.EXIT_OK
+        left = end - time.monotonic()
+        if left <= 0:
+            _say("wait: time up, still missing in " + ", ".join(wanted))
+            return _dcio.EXIT_TIMEOUT
+        time.sleep(min(args.every, left))
+
+
 def main() -> int:
     words = sys.argv[1:]
     command: list[str] = []
@@ -383,7 +414,13 @@ def main() -> int:
                      help="time limit in seconds, the queue wait outside it")
     run.add_argument("--max-wait", type=_seconds, default=DEFAULT_MAX_WAIT,
                      help="longest wait for a turn, then NOT RUN")
+    wait = sub.add_parser("wait", help="wait for the last line of runs in the background")
+    wait.add_argument("-t", "--time", type=_seconds, default=DEFAULT_WAIT, help="time limit in seconds")
+    wait.add_argument("--every", type=_seconds, default=LOOK_SECONDS, help="seconds between looks")
+    wait.add_argument("files", nargs="+", metavar="FILE[=TEXT]")
     args = parser.parse_args(words)
+    if args.action == "wait":
+        return cmd_wait(args)
     if not command:
         parser.error("put the command after --")
     return cmd_run(args, command)
