@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
@@ -58,15 +59,24 @@ class Ran(NamedTuple):
 
 
 def _run(argv: list[str], cwd: str | None = None, timeout: float = CLAUDE_TIMEOUT) -> Ran:
-    """The one place a program is started. Never raises for the program's sake."""
-    try:
-        proc = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
-                              encoding="utf-8", errors="replace", timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return Ran(1, "", f"timed out after {timeout:g} s", "timeout")
-    except OSError as exc:
-        return Ran(1, "", str(exc), "oserror")
-    return Ran(proc.returncode, proc.stdout or "", proc.stderr or "", "ok")
+    """The one place a program is started. Never raises for the program's sake.
+
+    Output goes to files, not pipes: a session left running in the background
+    may hold a pipe open, and reading it would outlast the timeout.
+    """
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        def read(handle) -> str:
+            handle.seek(0)
+            return handle.read().decode("utf-8", "replace")
+
+        try:
+            proc = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                  timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return Ran(1, read(out), f"{read(err)}\ntimed out after {timeout:g} s", "timeout")
+        except OSError as exc:
+            return Ran(1, "", str(exc), "oserror")
+        return Ran(proc.returncode, read(out), read(err), "ok")
 
 
 _sleep = time.sleep
@@ -384,12 +394,19 @@ class Launch(NamedTuple):
     say: tuple = ()         # lines for the coordinator
 
 
+class NothingStarted(DcError):
+    """A failure from before the first launch."""
+
+
 def launch(claude: str, root: Path, name: str, model: str, prompt: str, with_mcp: bool) -> Launch:
     """Start one background session and say what really happened.
 
-    Raises before anything is started when the listing can't be read.
+    Raises NothingStarted when the listing can't be read beforehand.
     """
-    before = {r.get("id") for r in listing(claude)}
+    try:
+        before = {r.get("id") for r in listing(claude)}
+    except DcError as exc:
+        raise NothingStarted(str(exc), _dcio.EXIT_CHECK_FAILED) from None
     argv = [claude, "--bg", "-n", name, "--model", model]
     argv += [] if with_mcp else ["--strict-mcp-config"]
     since = time.time() * 1000
@@ -432,6 +449,53 @@ def open_tab(claude: str, name: str, sid: str) -> bool:
     return ran.kind == "ok" and ran.rc == 0
 
 
+def start_lead(claude: str, root: Path, *, name: str, coordinator: str, model: str, note: Path,
+               note_sha: str, baseline: dict, with_mcp: bool, no_tab: bool, free: int | None) -> int:
+    """Launch a lead whose checks passed, record it, then presence, tab and summary.
+
+    Returns once the lead is recorded or nothing was started. Raises
+    NothingStarted, or any other error when a session may be running.
+    """
+    result = launch(claude, root, name, model, lead_prompt(name, note, coordinator), with_mcp)
+    if result.outcome == "untrusted":
+        tab = (f"wt.exe -w 0 new-tab -d \"{root}\" claude" if WINDOWS
+               else f"cd \"{root}\" then claude")
+        print(f"not started: Claude Code doesn't trust this folder yet: {root}")
+        print(f"Open a tab there and accept it yourself: {tab}")
+        return _dcio.EXIT_CHECK_FAILED
+    if result.outcome == "failed":
+        print(f"not started: {result.say[0]}")
+        return _dcio.EXIT_CHECK_FAILED
+    entry = {"root": str(root), "name": name, "id": result.sid,
+             "sessionId": (result.row or {}).get("sessionId"),
+             "cwd": (result.row or {}).get("cwd") or str(root),
+             "coordinator": coordinator, "model": model,
+             "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             "note": str(note), "note_sha": note_sha, "baseline": baseline}
+    if result.outcome == "unknown":
+        save_lead(root, {**entry, "status": "unknown"})
+        print(f"state unknown: {name} may or may not be running; the session list can't be read.")
+        print(f"Look with: claude agents. Then `forget --name \"{name}\"` if it isn't there.")
+        return _dcio.EXIT_CHECK_FAILED
+    try:
+        save_lead(root, entry)  # before the tab: a lead is never running unrecorded
+    except (DcError, OSError) as exc:
+        raise DcError(f"lead {result.sid} is running but could not be recorded: {exc}") from exc
+    for line in result.say:
+        print(line)
+    try:
+        busy = dc_registry.claim_presence(root, "claude", name)
+        if busy:
+            print(busy)
+    except (DcError, OSError) as exc:
+        print(f"presence not recorded: {_dcio.collapse(str(exc), 200)}")
+    tabbed = not no_tab and open_tab(claude, name, result.sid)
+    how = "tab opened" if tabbed else f"Open it with: claude attach {result.sid}"
+    print(f"SWARM: started lead {name} | id {result.sid} | free memory before: {memory_text(free)}")
+    print(how)
+    return _dcio.EXIT_OK
+
+
 # -- commands -----------------------------------------------------------------
 
 def cmd_start(args) -> int:
@@ -445,61 +509,24 @@ def cmd_start(args) -> int:
         print(NO_HOST)
         return _dcio.EXIT_OK
     token = reserve(root, name, coordinator)
-    keep = False  # set once something may be running
+    keep = False  # set while something may be running unrecorded
     try:
         check_free(root, name)
         free = check_memory(args.low_memory_ok)
         baseline = git_baseline(root)
-        prompt = lead_prompt(name, note, coordinator)
         keep = True
         try:
-            result = launch(claude, root, name, model, prompt, args.with_mcp)
-        except DcError:
-            keep = False  # launch raises only before it starts anything
+            code = start_lead(claude, root, name=name, coordinator=coordinator, model=model,
+                              note=note, note_sha=note_sha, baseline=baseline,
+                              with_mcp=args.with_mcp, no_tab=args.no_tab, free=free)
+        except NothingStarted:
+            keep = False
             raise
-        entry = {"root": str(root), "name": name, "id": result.sid,
-                 "sessionId": (result.row or {}).get("sessionId"),
-                 "cwd": (result.row or {}).get("cwd") or str(root),
-                 "coordinator": coordinator, "model": model,
-                 "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                 "note": str(note), "note_sha": note_sha, "baseline": baseline}
-        if result.outcome == "untrusted":
-            keep = False
-            tab = (f"wt.exe -w 0 new-tab -d \"{root}\" claude" if WINDOWS
-                   else f"cd \"{root}\" then claude")
-            print(f"not started: Claude Code doesn't trust this folder yet: {root}")
-            print(f"Open a tab there and accept it yourself: {tab}")
-            return _dcio.EXIT_CHECK_FAILED
-        if result.outcome == "failed":
-            keep = False
-            print(f"not started: {result.say[0]}")
-            return _dcio.EXIT_CHECK_FAILED
-        if result.outcome == "unknown":
-            save_lead(root, {**entry, "status": "unknown"})
-            print(f"state unknown: {name} may or may not be running; the session list can't be read.")
-            print(f"Look with: claude agents. Then `forget --name \"{name}\"` if it isn't there.")
-            return _dcio.EXIT_CHECK_FAILED
-        try:
-            save_lead(root, entry)  # before the tab: a lead is never running unrecorded
-        except (DcError, OSError) as exc:
-            raise DcError(f"lead {result.sid} is running but could not be recorded: {exc}") from exc
+        keep = False  # a saved lead has no token, so dropping leaves it alone
+        return code
     finally:
         if not keep:
             drop_reservation(root, token)
-
-    for line in result.say:
-        print(line)
-    try:
-        busy = dc_registry.claim_presence(root, "claude", name)
-        if busy:
-            print(busy)
-    except (DcError, OSError) as exc:
-        print(f"presence not recorded: {_dcio.collapse(str(exc), 200)}")
-    tabbed = not args.no_tab and open_tab(claude, name, result.sid)
-    how = "tab opened" if tabbed else f"Open it with: claude attach {result.sid}"
-    print(f"SWARM: started lead {name} | id {result.sid} | free memory before: {memory_text(free)}")
-    print(how)
-    return _dcio.EXIT_OK
 
 
 def cmd_list(args) -> int:
@@ -611,7 +638,13 @@ def main(argv: list[str] | None = None) -> int:
     forget.add_argument("--name", required=True)
     forget.set_defaults(run=cmd_forget)
     args = parser.parse_args(argv)
-    return args.run(args)
+    try:
+        return args.run(args)
+    except DcError as exc:
+        if exc.code != _dcio.EXIT_CHECK_FAILED:
+            raise
+        print(exc)  # a refusal is a plain line of output, not a fault
+        return exc.code
 
 
 if __name__ == "__main__":

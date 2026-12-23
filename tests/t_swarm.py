@@ -561,5 +561,41 @@ check("baseline: unpushed commit and no remote",
       len(base["unpushed"]) == 1 and base["has_remote"] is False and base["errors"] == [], base)
 check("baseline outside git", dc_swarm.git_baseline(plain)["git"] is False)
 
+# -- 11. a claude path wt would split, the other shell, the real entry point ----
+root, note = fresh()
+fake = Fake()
+odd = str(tmp / "a;b" / "claude.exe")
+CLAUDE, plain_claude = odd, CLAUDE
+install(fake, claude=odd)
+good(fake, root)
+code, out = start(root, note)
+check("a claude path with `;` gets no tab, only the attach line",
+      code == 0 and not fake.tabs() and f"Open it with: claude attach {SID}" in out, out)
+CLAUDE = plain_claude
+root, note = fresh()
+fake = Fake()
+install(fake, windows=False)
+fake.launches.append((ran(err="not trusted", rc=1), []))
+code, out = start(root, note)
+check("untrusted elsewhere: the cd form", f'cd "{root}" then claude' in out and "wt.exe" not in out, out)
+
+dc_swarm.record_path().unlink(missing_ok=True)
+
+
+def cli(*args):
+    # only paths that return before claude is looked up
+    proc = subprocess.run([sys.executable, "-B", str(SCRIPTS / "dc_swarm.py"), *args],
+                          capture_output=True, text=True, encoding="utf-8", timeout=30)
+    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+
+got = cli("list")
+check("the script runs: list", got == (0, "SWARM: no leads on record.", ""), got)
+got = cli("start", "--root", str(root), "--name=-x", "--note", str(note), "--coordinator", "boss")
+check("a refusal is a plain line on stdout", got[0] == _dcio.EXIT_CHECK_FAILED
+      and got[1].startswith("--name must be") and not got[2], got)
+got = cli("note", str(tmp / "nope.md"))
+check("note on a missing file exits non-zero", got[0] != 0 and "not done" in got[1] and not got[2], got)
+
 print("FAILURES: " + (", ".join(fails) if fails else "none"))
 sys.exit(1 if fails else 0)
