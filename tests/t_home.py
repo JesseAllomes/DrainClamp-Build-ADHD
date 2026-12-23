@@ -66,6 +66,12 @@ for name, body, bad in (
         ("live-swarm-lock", "(real / '.drainclamp/swarm.lock').write_bytes(b'{\"pid\": 1}')", False),
         ("live-claim-lock", "(real / '.drainclamp/swarm-ab12.lock').write_bytes(b'{\"pid\": 1}')", False),
         ("live-swarm-half", "(real / '.drainclamp/.swarm.json.123.tmp').write_bytes(b'{')", False),
+        ("live-settings", "(real / '.drainclamp/run.json').write_bytes(b'{\"places\": 2}')", False),
+        ("live-passes", "(real / '.drainclamp/passes.json').write_bytes(b'{}')", False),
+        ("live-ticket", "(real / '.drainclamp/queue').mkdir()\n(real / '.drainclamp/queue/1-2').write_bytes(b'{\"folder\": \"D:/work\"}')\n"
+                        "(real / '.drainclamp/queue/.gate').write_bytes(b'')", False),
+        ("queue-temp", "(real / '.drainclamp/queue').mkdir()\n(real / '.drainclamp/queue/1-2').write_text(str(real), encoding='utf-8')", True),
+        ("passes-temp", "(real / '.drainclamp/passes.json').write_text(str(real), encoding='utf-8')", True),
         ("swarm-temp", "(real / '.drainclamp/swarm.json').write_text(str(real), encoding='utf-8')", True),
         ("other-tmp", "(real / '.drainclamp/.config.json.123.tmp').write_bytes(b'{')", True)):
     rc, out, real = suite(name, body)
