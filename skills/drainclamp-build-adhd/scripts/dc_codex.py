@@ -20,8 +20,9 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import subprocess
 from pathlib import Path
+
+import _dcio
 
 CRITIC_TIMEOUT = 900
 BUILDER_TIMEOUT = 3600
@@ -91,14 +92,14 @@ def run(argv: list[str], prompt: str, result: Path, timeout: int) -> tuple[bool,
     result.parent.mkdir(parents=True, exist_ok=True)
     result.unlink(missing_ok=True)
     try:
-        proc = subprocess.run(argv, input=prompt, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return False, f"timed out after {timeout}s"
+        proc = _dcio.run_tree(argv, timeout, input=prompt.encode("utf-8"))
     except OSError as exc:
         return False, f"could not start ({exc})"
+    if proc.returncode is None:
+        return False, f"timed out after {timeout}s"
     if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or [""]
+        said = (proc.stderr or proc.stdout).decode("utf-8", errors="replace")
+        tail = said.strip().splitlines()[-1:] or [""]
         return False, f"exited {proc.returncode}: {tail[0][:160]}"
     if not result.is_file() or not result.read_text(encoding="utf-8", errors="replace").strip():
         return False, "wrote no result"

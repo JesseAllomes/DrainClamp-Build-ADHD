@@ -49,6 +49,8 @@ HOOK_NAMES = ("applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit
               "p4-post-changelist", "p4-pre-submit")
 MARK = "# drainclamp push gate dispatcher"
 GIT_TIMEOUT = 30
+SCAN_TIMEOUT = 600  # seconds; a first push scans the whole history
+DRIFT_TIMEOUT = 120
 
 
 def gate_dir(home: str | None) -> Path:
@@ -202,15 +204,21 @@ def check(root: Path, home: str | None) -> tuple[int, list[str]]:
     branch = _git("symbolic-ref", "--short", "-q", "HEAD", cwd=root, check=False)
     remote = (_git("config", "--get", f"branch.{branch}.remote", cwd=root, check=False)
               if branch else "") or "origin"
-    scan = subprocess.run(cmd + ["prepush", "--remote", remote], input=line, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace")
-    drift = subprocess.run(cmd + ["drift"], capture_output=True, text=True, encoding="utf-8",
-                           errors="replace")
+    scan = _dcio.run_tree(cmd + ["prepush", "--remote", remote], SCAN_TIMEOUT, input=line.encode("utf-8"))
+    drift = _dcio.run_tree(cmd + ["drift"], DRIFT_TIMEOUT)
     _, gate_lines = status(root, home)
-    out = [ln for ln in (scan.stdout + scan.stderr).splitlines() if ln.strip()]
+    said = (scan.stdout + scan.stderr).decode("utf-8", errors="replace")
+    out = [ln for ln in said.splitlines() if ln.strip()]
+    scan_rc = scan.returncode
+    if scan_rc is None:
+        scan_rc = _dcio.EXIT_TIMEOUT
+        out.append(f"the scan timed out after {SCAN_TIMEOUT}s")
     out += gate_lines
-    out += [ln for ln in drift.stdout.splitlines() if ln.startswith("WARN")]
-    verdict = push_verdict(scan.returncode, gate_lines)
+    out += [ln for ln in drift.stdout.decode("utf-8", errors="replace").splitlines()
+            if ln.startswith("WARN")]
+    if drift.returncode is None:
+        out.append(f"WARN: the drift check timed out after {DRIFT_TIMEOUT}s")
+    verdict = push_verdict(scan_rc, gate_lines)
     out.append(verdict)
     return (_dcio.EXIT_OK if verdict.startswith("PUSH: go") else _dcio.EXIT_CHECK_FAILED), out
 

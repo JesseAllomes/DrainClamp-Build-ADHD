@@ -2,13 +2,16 @@
 import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import os
 import shutil
+import signal
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "drainclamp-build-adhd" / "scripts"
 os.environ.setdefault("DRAINCLAMP_HOME", tempfile.mkdtemp(prefix="dcreg-"))
 sys.path.insert(0, str(SCRIPTS))
+import _dcio  # noqa: E402
 import dc_codex  # noqa: E402
 
 fails = []
@@ -50,7 +53,7 @@ del os.environ[dc_codex.OFF_ENV]
 # 4. run outcomes with a fake codex (a Python script behind a .cmd/.sh shim)
 fake = tmp / "fake_codex.py"
 fake.write_text(
-    "import sys, time\n"
+    "import subprocess, sys, time\n"
     "args = sys.argv[1:]\n"
     "mode = open(sys.argv[0] + '.mode').read().strip()\n"
     "prompt = sys.stdin.read()\n"
@@ -58,7 +61,11 @@ fake.write_text(
     "if mode == 'ok': open(out, 'w').write('NO FINDINGS\\n')\n"
     "if mode == 'fail': sys.stderr.write('auth expired\\n'); sys.exit(3)\n"
     "if mode == 'slow': time.sleep(5)\n"
-    "if mode == 'empty': open(out, 'w').write('')\n", encoding="utf-8")
+    "if mode == 'empty': open(out, 'w').write('')\n"
+    "if mode == 'tree':\n"
+    "    kid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+    "    open(sys.argv[0] + '.pid', 'w').write(str(kid.pid))\n"
+    "    kid.wait()\n", encoding="utf-8")
 bindir = tmp / "bin"
 bindir.mkdir()
 if os.name == "nt":
@@ -87,6 +94,25 @@ check("an empty result counts as no result", not ok and "no result" in why, why)
 ok, why = attempt("slow", timeout=1)
 check("a slow codex times out instead of blocking", not ok and "timed out" in why, why)
 check("a failed run leaves no stale result behind", not result.exists() or not result.read_text().strip())
+
+# 4a. the limit stops the whole tree: a grandchild holding the output pipes neither hangs the
+# call nor stays running
+pid_file, kid = tmp / "fake_codex.py.pid", 0
+try:
+    started = time.monotonic()
+    ok, why = attempt("tree", timeout=4)
+    took = time.monotonic() - started
+    kid = int(pid_file.read_text())
+    check("a codex with a child of its own returns at the limit", not ok and "timed out" in why
+          and took < 20, f"{took:.1f}s {why}")
+    for _ in range(50):
+        if not _dcio._process_alive(kid):
+            break
+        time.sleep(0.1)
+    check("and the grandchild is gone", not _dcio._process_alive(kid), kid)
+finally:
+    if kid and _dcio._process_alive(kid):
+        os.kill(kid, signal.SIGTERM)
 
 # 5. a codex inside the current directory (the reviewed repo) is never run
 import subprocess  # noqa: E402
