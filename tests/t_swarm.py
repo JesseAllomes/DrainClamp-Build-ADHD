@@ -1,4 +1,4 @@
-"""Swarm mode (dc_swarm.py): start, list, note, forget with a fake claude and a fake wt.
+"""Swarm mode (dc_swarm.py): start, next, end, list, note, forget with a fake claude and a fake wt.
 
 Nothing here starts a session or opens a tab: find_claude, find_wt and the one
 runner are replaced in-process, and the runner raises on anything unexpected.
@@ -62,6 +62,10 @@ class Fake:
         self.listing_bad = None   # a Ran to hand back for the listing
         self.listing_bad_after = None  # ... only once a launch has happened
         self.wt = ran()
+        self.stop_works = True
+        self.listing_bad_after_stop = None
+        self.on_listing = {}  # nth listing -> something that happens just before it
+        self.listings = 0
 
     def run(self, argv, cwd=None, timeout=60):
         self.calls.append((list(argv), cwd))
@@ -71,7 +75,18 @@ class Fake:
             raise AssertionError(f"unexpected program: {argv}")
         if argv[1:] == ["--help"]:
             return ran(self.help)
+        if argv[1] == "stop":
+            for r in self.rows:
+                if r.get("id") == argv[2] and self.stop_works:
+                    r.pop("pid", None)
+                    r.pop("status", None)
+                    r["state"] = "done"
+            return ran()  # exit 0 whatever happened
         if argv[1:] == ["agents", "--json", "--all"]:
+            self.listings += 1
+            self.on_listing.get(self.listings, lambda: None)()
+            if self.listing_bad_after_stop is not None and self.stops():
+                return self.listing_bad_after_stop
             if self.listing_bad is not None:
                 return self.listing_bad
             if self.listing_bad_after is not None and self.launched():
@@ -87,11 +102,18 @@ class Fake:
     def launched(self):
         return [a for a, _ in self.calls if a[0] == CLAUDE and a[1] == "--bg"]
 
+    def stops(self):
+        return [a for a, _ in self.calls if a[0] == CLAUDE and a[1] == "stop"]
+
     def tabs(self):
         return [a for a, _ in self.calls if a[0] == WT]
 
 
+every = []  # every fake installed, for the last check
+
+
 def install(fake, memory=8 * 1024 ** 3, windows=True, wt=WT, claude=CLAUDE):
+    every.append(fake)
     dc_swarm._run = fake.run
     dc_swarm.find_claude = lambda: claude
     dc_swarm.find_wt = lambda: wt
@@ -530,7 +552,8 @@ check("free memory is a positive number or unknown", free is None or free > 0, f
 
 # -- 10. baseline ------------------------------------------------------------
 def git(where, *args):
-    subprocess.run(["git", "-C", str(where), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+    subprocess.run(["git", "-C", str(where), "-c", f"core.hooksPath={tmp / 'no-hooks'}",
+                    "-c", "user.name=t", "-c", "user.email=t@example.invalid",
                     "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", *args],
                    check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
 
@@ -596,6 +619,429 @@ check("a refusal is a plain line on stdout", got[0] == _dcio.EXIT_CHECK_FAILED
       and got[1].startswith("--name must be") and not got[2], got)
 got = cli("note", str(tmp / "nope.md"))
 check("note on a missing file exits non-zero", got[0] != 0 and "not done" in got[1] and not got[2], got)
+
+# -- 12. next and end --------------------------------------------------------
+from datetime import datetime, timedelta, timezone  # noqa: E402
+import shutil  # noqa: E402
+
+import functools  # noqa: E402
+
+# Where a folder's repository is doesn't change from here on; asking git each time
+# is most of this section's run time.
+real_where = _dcio.repo_root, _dcio.git_prefix
+_dcio.repo_root, _dcio.git_prefix = map(functools.lru_cache(maxsize=None), real_where)
+real_compact = dc_state.compact_check
+dc_state.compact_check = lambda root: (True, "")
+dc_swarm.CLAIM_WAIT = 0.1
+NEW = "c0ffee00"
+OK_NEW = f"backgrounded \u00b7 {NEW} \u00b7 alpha\n"
+
+
+def idle(root, **more):
+    return row(**{"cwd": root, "state": "done", **more})
+
+
+def seeded(root, note, **over):
+    """A lead on record that started a minute ago, and a hand-over note written since."""
+    entry = {"root": str(root), "name": "alpha", "id": SID, "sessionId": SID + "-full",
+             "cwd": str(root), "coordinator": "boss", "model": "opus",
+             "started": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(timespec="seconds"),
+             "note": str(note), "note_sha": dc_swarm.check_note(str(note))[1],
+             "baseline": {"git": False, "has_remote": False}}
+    entry.update(over)
+    dc_swarm.mutate(lambda d: d["leads"].__setitem__(dc_registry._key(root), entry))
+    hand = root / ".agent" / "hand.md"
+    hand.write_text(f"# Hand-over\n{_dcio.LOAD_LINE}\n\nNext stage.\n", encoding="utf-8")
+    return hand
+
+
+def setup(real_git=False, **over):
+    """A project with a seeded lead that is idle: (root, hand-over note, fake)."""
+    root, note = fresh()
+    hand = seeded(root, note, **over)
+    fake = Fake()
+    install(fake)
+    fake.rows = [idle(root)]
+    dc_registry.claim_presence(root, "claude", "alpha")
+    return root, hand, fake
+
+
+def end(hand, *extra, name="alpha"):
+    return swarm("end", "--name", name, "--note", str(hand), *extra)
+
+
+def nxt(hand, *extra):
+    return swarm("next", "--name", "alpha", "--note", str(hand), *extra)
+
+
+def refused(label, fake, call, *needles):
+    before = dc_swarm.record_path().read_text(encoding="utf-8")
+    code, out = call()
+    check(label, code == _dcio.EXIT_CHECK_FAILED and not fake.stops() and not fake.launched()
+          and dc_swarm.record_path().read_text(encoding="utf-8") == before
+          and all(n in out for n in needles), (code, out))
+    return out
+
+
+# a clean end and a clean next
+root, hand, fake = setup()
+code, out = end(hand)
+done = dc_swarm.load_record()["ended"]
+check("end: exact stop call", fake.stops() == [[CLAUDE, "stop", SID]] and not fake.launched(), fake.calls)
+check("end: no lead left, presence released, entry in ended",
+      code == 0 and not leads() and presence(root) is None and len(done) == 1 and done[0]["id"] == SID
+      and done[0]["ended"] and done[0]["handover"] == str(hand) and done[0]["accepted_unpushed"] == [], (code, out, done))
+
+root, hand, fake = setup()
+seen = {}
+fake.launches.append((ran(OK_NEW), [
+    lambda: seen.update(lead(root)) or row(NEW, cwd=root, sessionId="new-full")]))
+code, out = nxt(hand)
+entry = lead(root) or {}
+check("next: stopped, then a new id under the same name",
+      code == 0 and fake.stops() == [[CLAUDE, "stop", SID]] and entry.get("id") == NEW
+      and entry.get("name") == "alpha" and entry.get("coordinator") == "boss" and entry.get("model") == "opus"
+      and entry.get("note") == str(hand) and "status" not in entry, (code, out, entry))
+check("next: the place is reserved while starting", seen.get("status") == "starting", seen)
+check("next: old entry in ended, presence with the new lead",
+      dc_swarm.load_record()["ended"][-1]["id"] == SID and presence(root)["session"] == "alpha", out)
+
+root, hand, fake = setup()
+fake.launches.append((ran(OK_NEW), [lambda: row(NEW, cwd=root)]))
+code, out = nxt(hand, "--model", "sonnet", "--coordinator", "chief", "--no-tab")
+check("next: changed model and coordinator are said and used",
+      code == 0 and "model changed: opus -> sonnet" in out and "coordinator changed: boss -> chief" in out
+      and lead(root)["model"] == "sonnet" and lead(root)["coordinator"] == "chief", out)
+
+root, hand, fake = setup()
+dc_swarm.mutate(lambda d: d["ended"].extend({"n": i} for i in range(60)))
+end(hand)
+check("only the newest 50 ended are kept",
+      len(dc_swarm.load_record()["ended"]) == 50 and dc_swarm.load_record()["ended"][-1]["id"] == SID)
+
+# 1: the lead on record
+root, hand, fake = setup()
+refused("no such lead", fake, lambda: end(hand, name="beta"), "no lead named beta")
+for label, over in (("starting", {"status": "starting", "id": None}), ("unknown", {"status": "unknown"}),
+                    ("without an id", {"id": None})):
+    root, hand, fake = setup(**over)
+    refused(f"a lead {label} is refused", fake, lambda: end(hand), "forget", "list", "nothing was stopped")
+
+# 2: identity
+root, hand, fake = setup()
+fake.rows = [idle(root, sessionId="someone-elses")]
+refused("another sessionId under that id", fake, lambda: end(hand), "not the recorded lead")
+root, hand, fake = setup()
+fake.rows = [idle(root, id=OTHER, sessionId=SID + "-full")]
+refused("the session running under another id", fake, lambda: end(hand), "another id")
+root, hand, fake = setup()
+fake.rows = [idle(tmp)]
+code, out = end(hand)
+check("with a sessionId the listed folder doesn't matter", code == 0 and fake.stops(), out)
+for label, more in (("another name", {"name": "beta"}), ("not background", {"kind": "interactive"}),
+                    ("another folder", {"cwd": str(tmp)})):
+    root, hand, fake = setup(sessionId=None)
+    fake.rows = [idle(root, **more)]
+    refused(f"no sessionId recorded, {label}", fake, lambda: end(hand), "not the recorded lead")
+root, hand, fake = setup(sessionId=None)
+code, out = end(hand)
+check("no sessionId recorded: name, kind and folder decide", code == 0 and fake.stops(), out)
+for label, rows in (("not listed", []), ("listed without a process", None)):
+    root, hand, fake = setup()
+    fake.rows = [idle(root, pid=None)] if rows is None else rows
+    code, out = end(hand)
+    check(f"already ended ({label}): no stop sent", code == 0 and not fake.stops() and not leads(), out)
+
+# 3: not working
+for label, more, needle in (
+        ("busy", {"status": "busy"}, "still working"), ("working", {"state": "working"}, "still working"),
+        ("blocked", {"state": "blocked"}, "waiting for: an answer"),
+        ("blocked without a process", {"pid": None, "state": "blocked"}, "waiting for: an answer"),
+        ("waiting", {"status": "waiting", "waitingFor": "permission\nprompt"},
+         "waiting for: permission prompt"),
+        ("new status", {"status": "dreaming"}, "unknown session state"),
+        ("new state", {"state": "paused"}, "unknown session state")):
+    root, hand, fake = setup()
+    fake.rows = [idle(root, **more)]
+    refused(f"{label} is refused", fake, lambda: end(hand), needle)
+    fake.calls.clear()
+    refused(f"{label} is refused by next", fake, lambda: nxt(hand), needle)
+root, hand, fake = setup()
+fake.rows = [idle(root, state="failed")]
+code, out = end(hand)
+check("a failed session is left to the save checks", code == 0 and fake.stops(), out)
+root, hand, fake = setup()
+fake.on_listing[2] = lambda: fake.rows[0].update(status="busy")
+refused("busy between the first and the second listing", fake, lambda: end(hand), "still working")
+root, hand, fake = setup()
+fake.listing_bad = ran("junk")
+refused("an unreadable listing", fake, lambda: end(hand), "session list")
+
+# 4: saved
+root, hand, fake = setup()
+dc_state.compact_check = lambda r: (False, "question to the user pending")
+refused("not safe to compact", fake, lambda: end(hand), "not saved: question to the user pending")
+
+
+def broken(r):
+    raise ValueError("boom")
+
+
+dc_state.compact_check = broken
+refused("a save check that raises is a failed check", fake, lambda: end(hand), "boom")
+dc_state.compact_check = lambda root: (True, "")
+
+# 7: the hand-over note
+root, hand, fake = setup()
+refused("the unchanged start note", fake, lambda: end(root / ".agent" / "note.md"), "unchanged")
+(root / ".agent" / "note.md").write_text(f"# Note\n{_dcio.LOAD_LINE}\n\nDone; next.\n", encoding="utf-8")
+code, out = end(root / ".agent" / "note.md")
+check("the start note, rewritten, passes", code == 0, out)
+root, hand, fake = setup()
+hand.write_text("# Hand-over\nno line\n", encoding="utf-8")
+refused("a note without the load line", fake, lambda: end(hand), "no load line")
+root, hand, fake = setup()
+os.utime(hand, (time.time() - 3600,) * 2)
+refused("another note written before the start", fake, lambda: end(hand), "before this lead started")
+
+# all failures together
+root, hand, fake = setup()
+fake.rows = [idle(root, status="busy")]
+dc_state.compact_check = lambda r: (False, "state file not saved")
+refused("every failure is printed", fake, lambda: end(root / ".agent" / "note.md"),
+        "still working", "state file not saved", "unchanged", "nothing was stopped")
+dc_state.compact_check = lambda root: (True, "")
+
+# 8: what next needs
+root, hand, fake = setup()
+dc_registry.release_presence(root, "alpha")
+dc_registry.claim_presence(root, "claude", "someone-else")
+refused("another live session blocks next", fake, lambda: nxt(hand), "IN USE: someone-else")
+root, hand, fake = setup()
+refused("a bad model", fake, lambda: nxt(hand, "--model=-x"), "--model")
+refused("a bad coordinator", fake, lambda: nxt(hand, "--coordinator=a;b"), "--coordinator")
+fake.help = "Options:\n  --print\n"
+refused("no --bg stops nothing", fake, lambda: nxt(hand), dc_swarm.NO_HOST, "nothing was stopped")
+code, out = end(hand)
+check("end works without --bg", code == 0 and fake.stops(), out)
+root, hand, fake = setup()
+install(fake, memory=1024 ** 3)
+refused("low memory stops nothing", fake, lambda: nxt(hand), "LOW MEMORY")
+root, hand, fake = setup()
+dc_swarm.find_claude = lambda: None
+refused("end without claude", fake, lambda: end(hand), "claude not found")
+
+# the stop itself
+for label, attr, value, needle in (
+        ("a stop that doesn't take effect", "stop_works", False, "still listed as running"),
+        ("a listing unreadable after the stop", "listing_bad_after_stop", ran("junk"), "session list")):
+    root, hand, fake = setup()
+    setattr(fake, attr, value)
+    before = dc_swarm.record_path().read_text(encoding="utf-8")
+    code, out = nxt(hand)
+    check(f"{label}: said, record and presence kept, nothing started",
+          code == _dcio.EXIT_CHECK_FAILED and len(fake.stops()) == 1 and not fake.launched() and needle in out
+          and dc_swarm.record_path().read_text(encoding="utf-8") == before
+          and presence(root)["session"] == "alpha", out)
+    check(f"{label}: waits 15 s", sum(fake.slept) == dc_swarm.STOP_WAIT, fake.slept)
+
+# the start fails after the stop
+for label, result, needle in (("plain failure", ran(err="boom", rc=1), "boom"),
+                              ("untrusted", ran(err="not trusted", rc=1), "trust")):
+    root, hand, fake = setup()
+    fake.launches.append((result, []))
+    code, out = nxt(hand, "--with-mcp")
+    check(f"start fails after the stop ({label}): said, command given, no reservation",
+          code != 0 and not leads() and needle in out
+          and "the old lead is ended and no new one was started" in out
+          and f'dc_swarm.py start --root "{root}" --name "alpha" --note "{hand}" --coordinator "boss" '
+              f'--model "opus" --with-mcp' in out, out)
+root, hand, fake = setup()
+fake.on_listing[4] = lambda: setattr(fake, "listing_bad", ran("junk"))  # the one before the launch
+code, out = nxt(hand)
+check("listing unreadable before the launch: nothing started, no reservation",
+      code != 0 and not fake.launched() and not leads() and "no new one was started" in out, out)
+root, hand, fake = setup()
+fake.launches.append((ran(kind="timeout", rc=1), []))
+code, out = nxt(hand)
+entry = lead(root) or {}
+check("a timed-out start: unknown, kept, one launch",
+      code != 0 and entry.get("status") == "unknown" and len(fake.launched()) == 1
+      and "no new one was started" not in out and "the old lead is ended" in out, out)
+
+# one next or end at a time
+root, hand, fake = setup()
+with dc_swarm.lead_lock("ALPHA"):
+    refused("a claimed lead: next", fake, lambda: nxt(hand), "another next, end or forget")
+    refused("a claimed lead: end", fake, lambda: end(hand), "another next, end or forget")
+    refused("a claimed lead: forget", fake, lambda: swarm("forget", "--name", "alpha"), "another")
+code, out = end(hand)
+check("the claim is gone afterwards", code == 0, out)
+
+# list: waiting first
+root, hand, fake = setup()
+base = dict(lead(root))
+for i, (who, sid) in enumerate((("busy-one", "11111111"), ("idle-one", "22222222"),
+                                ("wait-one", "33333333"), ("blocked-one", "44444444"))):
+    dc_swarm.mutate(lambda d: d["leads"].__setitem__(f"k{i}", {**base, "name": who, "id": sid}))
+dc_swarm.mutate(lambda d: d["leads"].pop(dc_registry._key(root)))
+fake.rows = [row("11111111", cwd=root, status="busy"), row("22222222", cwd=root, state="done"),
+             row("33333333", cwd=root, status="waiting", waitingFor="permission\n" + "x" * 200),
+             row("44444444", cwd=root, state="blocked")]
+code, out = swarm("list")
+lines = out.split("\n")
+check("list: waiting leads come first",
+      [ln.split(" |")[0] for ln in lines[:4]] == ["WAITING: wait-one", "WAITING: blocked-one",
+                                                  "busy-one", "idle-one"], out)
+check("list: what it waits for, one short line, and how to get there",
+      "waiting for: permission x" in lines[0] and len(lines[0].split(" | ")[3]) <= 95
+      and lines[1] == "WAITING: blocked-one | proj | 44444444 | waiting for: an answer | "
+                      "open its tab, or: claude attach 44444444", out)
+
+# -- 13. next and end with real git ------------------------------------------
+dc_swarm.git_baseline = REAL["git_baseline"]
+origin, work = tmp / "origin.git", tmp / "work" / "proj"
+work.mkdir(parents=True)
+subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True, capture_output=True, timeout=60)
+git(work, "init", "-q", "-b", "main")
+(work / "a.txt").write_text("one\n")
+git(work, "add", "a.txt")
+git(work, "commit", "-q", "-m", "one")
+git(work, "remote", "add", "origin", str(origin))
+git(work, "push", "-q", "origin", "main")
+(work / ".agent").mkdir()
+(work / ".agent" / "drainclamp-state.md").write_text(dc_state.template_text(), encoding="utf-8")
+trees = tmp / "trees"
+
+
+pristine = tmp / "pristine"
+shutil.copytree(work, pristine)
+
+
+def writable(function, path, _):
+    os.chmod(path, 0o700)  # git's objects are read-only
+    function(path)
+
+
+def clean():
+    """The repo as it was built, by copying: far quicker than resetting it with git."""
+    if trees.exists():
+        shutil.rmtree(trees, onerror=writable)
+    shutil.rmtree(work, onerror=writable)
+    shutil.copytree(pristine, work)
+
+
+def at_start(prepare=lambda: None, **over):
+    """A lead on the real repo, its baseline taken after `prepare`."""
+    clean()
+    prepare()
+    note = work / ".agent" / "note.md"
+    note.write_text(f"# Note\n{_dcio.LOAD_LINE}\n\nDo it.\n", encoding="utf-8")
+    dc_swarm.record_path().unlink(missing_ok=True)
+    hand = seeded(work, note, baseline=dc_swarm.git_baseline(work), **over)
+    fake = Fake()
+    install(fake)
+    dc_swarm.git_baseline = REAL["git_baseline"]
+    fake.rows = [idle(work)]
+    return hand, fake
+
+
+def commit(where, name):
+    (where / name).write_text(name)
+    git(where, "add", name)
+    git(where, "commit", "-q", "-m", name)
+
+
+def tree(name, *args):
+    git(work, "worktree", "add", "-q", *args, str(trees / name))
+    return trees / name
+
+
+hand, fake = at_start()
+(work / "new.txt").write_text("x")
+refused("a dirty file", fake, lambda: end(hand), "uncommitted since the start: proj/new.txt")
+refused("a dirty file, even with --accept-unpushed", fake,
+        lambda: end(hand, "--accept-unpushed", "main"), "proj/new.txt", "main: nothing unpushed")
+(work / "new.txt").unlink()
+code, out = end(hand)
+check("a clean, pushed repo ends", code == 0 and "not checked" not in out, out)
+
+
+def before_start():
+    commit(work, "old.txt")  # unpushed
+    (work / "a.txt").write_text("mine\n")  # uncommitted
+
+
+hand, fake = at_start(before_start)
+(work / "a.txt").write_text("changed\n")
+refused("dirt from before the start, changed", fake, lambda: end(hand), "proj/a.txt")
+(work / "a.txt").write_text("mine\n")
+code, out = end(hand)
+check("dirt and unpushed commits from before the start are allowed", code == 0, out)
+
+hand, fake = at_start()
+commit(work, "b.txt")
+side = tree("side", "-b", "feature")
+git(work, "reset", "-q", "--hard", "origin/main")
+commit(side, "c.txt")
+refused("unpushed commits", fake, lambda: end(hand), "unpushed since the start", "feature (2)")
+refused("an unknown branch name", fake, lambda: end(hand, "--accept-unpushed", "nope"), "nope: no local branch")
+refused("a name starting with a dash", fake, lambda: end(hand, "--accept-unpushed=-x"), "no local branch")
+commit(work, "d.txt")
+refused("accepting one branch leaves the other refused", fake,
+        lambda: end(hand, "--accept-unpushed", "feature"), "main (1)")
+fake.launches.append((ran(OK_NEW), [lambda: row(NEW, cwd=work)]))
+code, out = nxt(hand, "--accept-unpushed", "feature", "--accept-unpushed", "main")
+kept = dc_swarm.load_record()["ended"][-1]["accepted_unpushed"] if code == 0 else []
+check("accepted by name: said, kept on the ended entry",
+      code == 0 and "accepted unpushed: feature (2 commits)" in out and "accepted unpushed: main (1 commits)" in out
+      and [k["branch"] for k in kept] == ["feature", "main"] and len(kept[0]["head"]) == 40, (out, kept))
+check("the next lead's baseline holds them", len((lead(work) or {}).get("baseline", {}).get("unpushed", [])) == 3)
+
+hand, fake = at_start()
+loose = tree("loose", "--detach")
+commit(loose, "e.txt")
+refused("a commit on a detached HEAD", fake, lambda: end(hand), "detached HEAD in loose (1)")
+refused("a detached HEAD isn't covered by another branch", fake,
+        lambda: end(hand, "--accept-unpushed", "main"), "detached HEAD in loose")
+git(loose, "branch", "keep")
+code, out = end(hand, "--accept-unpushed", "keep")
+check("... but is by a branch that holds it", code == 0, out)
+
+hand, fake = at_start(lambda: tree("side", "-b", "feature"))
+shutil.rmtree(trees / "side", onerror=writable)
+check("a missing worktree folder is recorded",
+      [Path(p).name for p in dc_swarm.git_baseline(work)["missing"]] == ["side"])
+refused("a worktree folder deleted since the start", fake, lambda: end(hand), "worktree side")
+git(work, "worktree", "prune")
+code, out = end(hand)
+check("a worktree removed since the start is fine", code == 0, out)
+
+hand, fake = at_start(sessionId=None)
+git(work, "worktree", "add", "-q", "-b", "inner", str(work / ".worktrees" / "x"))
+fake.rows = [idle(work / ".worktrees" / "x")]
+(work / ".worktrees" / "stray.txt").write_text("x")
+refused("other files beside a nested worktree are uncommitted", fake, lambda: end(hand),
+        "proj/.worktrees/stray.txt")
+(work / ".worktrees" / "stray.txt").unlink()
+code, out = end(hand)
+check("a worktree made inside the repo is no uncommitted file; a listed folder in it is accepted",
+      code == 0 and fake.stops(), out)
+
+root, hand, fake = setup()
+dc_swarm.git_baseline = lambda r: {"git": True, "errors": ["git status failed: x"], "has_remote": False}
+refused("a git read error is a failed check", fake, lambda: end(hand), "git status failed", "no remote")
+root, hand, fake = setup(baseline={"git": True})
+refused("git gone since the start", fake, lambda: end(hand), "git can't read")
+
+root, hand, fake = setup()
+code, out = end(hand)
+check("no git: said, and goes on", code == 0 and "no git: the push was not checked" in out, out)
+
+check("no call anywhere ever removes a session",
+      not any(a[0] == CLAUDE and a[1] == "rm" for f in every for a, _ in f.calls))
+dc_state.compact_check = real_compact
+_dcio.repo_root, _dcio.git_prefix = real_where
 
 print("FAILURES: " + (", ".join(fails) if fails else "none"))
 sys.exit(1 if fails else 0)
