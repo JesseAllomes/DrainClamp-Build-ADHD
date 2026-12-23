@@ -57,6 +57,10 @@ A markdown table. Row shape v1:
   consumes**, so it is required, not decorative.
 - `status` — `pending` | `active` | `done`.
 
+`dc_state.py --set ROADMAP` (and `--set DECISIONS`) replaces the whole section, so build the file
+from the current one. A write that would drop a milestone id or a decision line (an edited line
+counts) is refused; only when that is meant, add `--allow-drop N`, N the exact number dropped.
+
 Explicitly named repo-relative files count as members even when they do not exist yet; milestones
 routinely create files. Only unresolvable directories or globs force `overlap unknown`.
 

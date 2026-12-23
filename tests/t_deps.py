@@ -86,7 +86,8 @@ check("deps resolve the ambiguity into a decision",
 
 # An empty fifth cell is not a dependency on nothing -- it is no dependency.
 r = roadmap(repo, "| m1 | one | a/a.py | done | |\n"
-                  "| m2 | two | b/b.py | pending | |\n")
+                  "| m2 | two | b/b.py | pending | |\n"
+                  "| m3 | three | c/c.py | done | |\n")
 check("an empty deps cell is treated as no dependency", r.returncode == 0, r.stderr[:60])
 
 # --------------------------------------------------------------------------
