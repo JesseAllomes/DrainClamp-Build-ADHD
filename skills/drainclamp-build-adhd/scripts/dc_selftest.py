@@ -358,6 +358,50 @@ def suite_dir() -> Path | None:
     return candidate if candidate.is_dir() else None
 
 
+def child_job():
+    """(add, close) for a Windows job that kills its processes when it closes.
+
+    Windows closes it for us if this run is killed outright (a time limit), when
+    no clean-up of ours runs. It also reaches a grandchild whose parent is gone.
+    Elsewhere both do nothing.
+    """
+    if os.name != "nt":
+        return (lambda proc: None), (lambda: None)
+    import ctypes
+    from ctypes import wintypes
+
+    class Basic(ctypes.Structure):  # JOBOBJECT_BASIC_LIMIT_INFORMATION
+        _fields_ = [("times", ctypes.c_int64 * 2), ("flags", wintypes.DWORD),
+                    ("working_set", ctypes.c_size_t * 2), ("processes", wintypes.DWORD),
+                    ("affinity", ctypes.c_size_t), ("classes", wintypes.DWORD * 2)]
+
+    class Extended(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        _fields_ = [("basic", Basic), ("io", ctypes.c_uint64 * 6),
+                    ("memory", ctypes.c_size_t * 4)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                               ctypes.c_void_p, wintypes.DWORD]
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    job = kernel.CreateJobObjectW(None, None)
+    limits = Extended()
+    limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not job or not kernel.SetInformationJobObject(
+            job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+        raise DcError(f"cannot create a job object: error {ctypes.get_last_error()}")
+    handles = [job]
+
+    def close() -> None:
+        if handles:
+            kernel.CloseHandle(handles.pop())
+
+    # The suites join, not this process: closing must never kill the runner.
+    return (lambda proc: kernel.AssignProcessToJobObject(job, int(proc._handle))), close
+
+
 def run_suites(tests: Path, root: Path, only: str | None,
                jobs: int) -> tuple[list[tuple[str, int, str]], int]:
     """Run each `t_*.py`, `jobs` at a time. Returns ([(name, rc, tail)], failed count).
@@ -376,6 +420,7 @@ def run_suites(tests: Path, root: Path, only: str | None,
     lock = threading.Lock()
     live: set[subprocess.Popen] = set()
     stopped = False
+    join_job, close_job = child_job()
 
     def run_one(script: Path) -> tuple[str, int, str]:
         home = root / script.stem / "registry-home"
@@ -394,6 +439,7 @@ def run_suites(tests: Path, root: Path, only: str | None,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(tests.parent),
                 env={**env, "DC_FIXTURES": str(fixtures), "DRAINCLAMP_HOME": str(home)},
             )
+            join_job(proc)
             live.add(proc)
         out, err = proc.communicate()
         with lock:
@@ -425,14 +471,12 @@ def run_suites(tests: Path, root: Path, only: str | None,
                 running = list(live)
             for future in futures.values():
                 future.cancel()
+            close_job()  # Windows: every suite and everything it started
             for proc in running:
-                # The tree kill is for Windows. On POSIX a suite shares our
-                # process group, so killing its group would kill this run.
-                if os.name == "nt":
-                    _dcio._terminate_tree(proc)
-                else:
-                    proc.kill()
+                proc.kill()
             raise
+        finally:
+            close_job()
     results = [futures[script].result() for script in scripts]
     return results, sum(1 for _name, code, _tail in results if code != 0)
 
