@@ -402,6 +402,7 @@ def _watchdog(group: int) -> tuple[int, int]:
     if pid == 0:
         try:
             os.setsid()  # a signal to the runner's group must not take the watchdog too
+            os.close(write)  # or the pipe never closes
             # Holding any other handle would keep a ticket locked or an output open.
             os.closerange(0, read)
             os.closerange(read + 1, min(os.sysconf("SC_OPEN_MAX"), 65536))

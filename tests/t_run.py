@@ -670,9 +670,6 @@ finally:
         except subprocess.TimeoutExpired:
             proc.kill()
     left = [pid for pid in marked if not gone([pid], 3)]
-    for pid in left:  # noted by this suite's own trees
-        with contextlib.suppress(OSError):
-            os.kill(pid, signal.SIGTERM)
     check("no process of this suite is left", not left, left)
     time.sleep(0.3)
     shutil.rmtree(tmp, ignore_errors=True)
