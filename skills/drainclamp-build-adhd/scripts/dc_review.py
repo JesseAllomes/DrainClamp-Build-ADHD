@@ -1281,18 +1281,23 @@ def record_breach(root: Path, pins: dict, old: dict) -> list[str]:
     moves a record legitimately. A record is accepted when it vouches for the current
     tree, which only a real run can compute, and either the tree moved or the status
     held. A flipped status on an unchanged tree is a breach. A `not-run` record with
-    no tree is accepted: it vouches for nothing and holds until a real run.
+    no tree is accepted: it vouches for nothing and holds until a real run. A real one is
+    written after the pin, so its `when` is not older than the newest pinned `when`;
+    a pin that holds no `when` cannot tell, and takes it.
     """
     tree = dc_verify.tree_fingerprint(root)
     records = dc_verify.load_records(root / _dcio.AGENT_DIR_NAME)
     records = records if isinstance(records, dict) else {}
     now = record_pins(root)
+    latest = max((r["when"] for r in old.values()
+                  if isinstance(r, dict) and isinstance(r.get("when"), str)), default=None)
     out = []
     for rid in sorted(set(pins) | set(now)):
         if pins.get(rid) == now.get(rid):
             continue
         new, was = records.get(rid), old.get(rid)
-        if isinstance(new, dict) and new.get("status") == "not-run" and "tree" in new and new["tree"] is None:
+        if (isinstance(new, dict) and new.get("status") == "not-run" and "tree" in new and new["tree"] is None
+                and (latest is None or (isinstance(new.get("when"), str) and new["when"] >= latest))):
             continue
         fresh = isinstance(new, dict) and tree is not None and new.get("tree") == tree
         held = isinstance(was, dict) and isinstance(new, dict) and (

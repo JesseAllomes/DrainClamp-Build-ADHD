@@ -2,6 +2,7 @@
 import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -427,6 +428,18 @@ check("no argument follows the current folder", _dcio.repo_root() == repo)
 os.chdir(here)
 subprocess.run(["git", "init", "-q", str(fresh)], capture_output=True, timeout=60)
 check("a repository made inside a cached folder is seen", where(fresh) == (fresh, ""), str(where(fresh)))
+os.rename(fresh / ".git", fresh / "git-off")
+check("a repository taken away is not remembered", where(fresh) == (repo, "a b/c/"), str(where(fresh)))
+lone = (tmp / "lone").resolve()
+(lone / "d").mkdir(parents=True)
+subprocess.run(["git", "init", "-q", str(lone)], capture_output=True, timeout=60)
+first = where(lone / "d")
+os.rename(lone / ".git", lone / "git-off")
+check("a lone repository taken away leaves the folder itself",
+      first == (lone, "d/") and where(lone / "d") == (lone / "d", ""), f"{first} {where(lone / 'd')}")
+where(fresh)
+shutil.rmtree(fresh)
+check("a cached folder that is deleted has no answer", _dcio.git_where(fresh) is None, str(_dcio.git_where(fresh)))
 
 # 12. the status and index readers behind pass reuse
 (repo / ".gitignore").write_text("*.log\ncache/\n", encoding="utf-8")
@@ -460,6 +473,28 @@ check("and shows a file marked assume-unchanged",
 check("no repository: no status and no index",
       _dcio.tree_status(tmp / "nowhere") is None and _dcio.index_files(tmp / "nowhere") is None)
 subprocess.Popen = real_popen
+
+# 13. a program in the current folder never stands in for one on PATH
+if os.name == "nt":
+    trap = tmp / "trap"
+    trap.mkdir()
+    shutil.copy(Path(os.environ["SystemRoot"]) / "System32" / "hostname.exe", trap / "git.exe")
+    name = "NoDefaultCurrentDirectoryInExePath"  # Claude Code sets it, and that hides the fault
+    bare = {k: v for k, v in os.environ.items() if k.upper() != name.upper()}
+    code = ("import subprocess, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import _dcio\n"
+            "print(subprocess.run(['git', '--version'], capture_output=True, text=True).stdout.strip(), flush=True)\n"
+            "print(_dcio.which('git'))\n"
+            "print(sys.argv[2].upper() in {key.upper() for key in _dcio.child_env()})\n")
+    ran = subprocess.run([sys.executable, "-B", "-c", code, str(Path(_dcio.__file__).parent), name],
+                         cwd=str(trap), env=bare, capture_output=True, text=True, timeout=60)
+    lines = ran.stdout.splitlines() + ["", "", ""]
+    check("a git.exe in the current folder is not the one a bare name starts",
+          lines[0].startswith("git version"), f"{ran.stdout!r} {ran.stderr[-300:]}")
+    check("nor the one found by looking", bool(lines[1]) and lines[1] != "None"
+          and Path(lines[1]).parent.resolve() != trap.resolve(), lines[1])
+    check("and a project's own command gets no setting of ours", lines[2] == "False", lines[2])
 
 print()
 print("FAILURES:", fails if fails else "none")

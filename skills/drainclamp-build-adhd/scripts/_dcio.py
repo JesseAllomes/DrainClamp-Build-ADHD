@@ -44,6 +44,45 @@ def _utf8_console() -> None:
 
 _utf8_console()
 
+# Windows looks for a bare name in the current folder before PATH, so a git.exe in a repository
+# would start in place of git. This variable stops that for every bare start a script makes;
+# `child_env` takes it out again for a project's own commands.
+_NO_CWD = "NoDefaultCurrentDirectoryInExePath"
+if os.name == "nt":
+    os.environ.setdefault(_NO_CWD, "drainclamp")
+
+
+def child_env(env: dict | None = None) -> dict:
+    """A copy of `env` (default: this process's) for a project's command, without what we set above."""
+    out = dict(os.environ if env is None else env)
+    for key in list(out):
+        if key.upper() == _NO_CWD.upper() and out[key] == "drainclamp":
+            del out[key]
+    return out
+
+
+def which(name: str, path: str | None = None) -> str | None:
+    """`name` in an absolute folder of `path` (default: PATH), never in the current folder.
+
+    `shutil.which` before Python 3.12 looks there first on Windows, whatever the variable says.
+    """
+    names = [name]
+    if os.name == "nt":
+        suffixes = [s for s in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if s]
+        names = [name + s for s in suffixes]
+        if any(name.lower().endswith(s.lower()) for s in suffixes):
+            names.insert(0, name)
+    for folder in (os.environ.get("PATH", os.defpath) if path is None else path).split(os.pathsep):
+        folder = folder.strip('"')
+        if not os.path.isabs(folder):
+            continue
+        for each in names:
+            found = os.path.join(folder, each)
+            if os.path.exists(found) and os.access(found, os.X_OK) and not os.path.isdir(found):
+                return found
+    return None
+
+
 SCHEMA_VERSION = 1
 
 # Exit codes. Shared across every dc_* script so a caller can branch on them.
@@ -812,7 +851,9 @@ def run_sandboxed(argv: list[str], root: Path, cwd: str | Path | None = None,
     check_argv(argv)
     workdir = resolve_cwd(cwd, root)
 
-    if shutil.which(argv[0], path=os.environ.get("PATH")) is None and not Path(argv[0]).exists():
+    # a name with a folder in it is that file; a bare one is looked up on PATH only
+    found = shutil.which(argv[0]) if os.path.dirname(argv[0]) else which(argv[0])
+    if found is None and not Path(argv[0]).exists():
         return RunResult(argv, str(workdir), None, "", "", 0.0, missing=True)
 
     popen_kwargs: dict = {
@@ -821,6 +862,7 @@ def run_sandboxed(argv: list[str], root: Path, cwd: str | Path | None = None,
         "stderr": subprocess.PIPE,
         "stdin": subprocess.DEVNULL,
         "shell": False,
+        "env": child_env(),
         **own_group(),
     }
 

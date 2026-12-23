@@ -28,7 +28,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -579,7 +578,7 @@ def record_pin(root: Path, rec) -> str:
 
 
 def slim_fix(root: Path, fix: dict) -> None:
-    """Cut a fix's `records_at` to what the forgery check reads: tree and status.
+    """Cut a fix's `records_at` to what the forgery check reads: tree, status and when.
 
     Older sidecars hold whole records, log paths included, and may pin over them: such a
     pin is moved to the cleaned record.
@@ -592,7 +591,9 @@ def slim_fix(root: Path, fix: dict) -> None:
         if isinstance(rec, dict):
             if isinstance(pins, dict) and pins.get(rid) == _pin_hash(rec):
                 pins[rid] = record_pin(root, rec)
-            rec = {"tree": rec.get("tree"), "status": rec.get("status")}
+            when = rec.get("when")  # a pin cut before `when` was kept stays as it is
+            rec = {"tree": rec.get("tree"), "status": rec.get("status"),
+                   **({"when": when} if isinstance(when, str) else {})}
         slim[rid] = rec
     fix["records_at"] = slim
 
@@ -761,11 +762,9 @@ def _resolved_executable(executable: str, workdir: Path) -> Path | None:
         if not candidate.is_absolute():
             candidate = workdir / candidate
         return candidate.resolve() if candidate.is_file() else None
-    search = [str((workdir / p).resolve()) if not Path(p).is_absolute() else p
-              for p in os.environ.get("PATH", "").split(os.pathsep)]
-    if os.name == "nt":
-        search.insert(0, str(workdir))
-    found = shutil.which(executable, path=os.pathsep.join(search))
+    search = [str((workdir / p.strip('"')).resolve())  # an absolute entry stays itself
+              for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    found = _dcio.which(executable, os.pathsep.join(search))
     return Path(found).resolve() if found else None
 
 

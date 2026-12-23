@@ -14,7 +14,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import stat
 import time
 import urllib.parse
@@ -74,10 +73,8 @@ def _resolve(executable: str, cwd: Path, env: dict) -> Path:
         if os.name == "nt" and not found.is_file():
             found = found.with_name(found.name + ".exe")
     else:
-        search = [str(cwd / p) for p in _getenv(env, "PATH").split(os.pathsep) if p]
-        if os.name == "nt":
-            search.insert(0, str(cwd))
-        hit = shutil.which(executable, path=os.pathsep.join(search))
+        search = [str(cwd / p.strip('"')) for p in _getenv(env, "PATH").split(os.pathsep) if p]
+        hit = _dcio.which(executable, os.pathsep.join(search))
         if not hit:
             raise _Doubt("the runner was not found")
         found = Path(hit)

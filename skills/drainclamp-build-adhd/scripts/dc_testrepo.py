@@ -88,7 +88,7 @@ def remove(folder: str | os.PathLike) -> None:
 
 def _build() -> Path:
     git = shutil.which("git")
-    if not git:
+    if not git or not os.path.isabs(git):  # never one from the current folder
         raise RepoError("git was not found on PATH; a test repository needs it")
     root = Path(tempfile.mkdtemp(prefix="dc-testrepo-"))
     atexit.register(_remove, root, os.getpid())

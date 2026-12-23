@@ -69,6 +69,9 @@ Refiners registered here are **check-only**. A command that would rewrite the tr
 
 ## Anything else needs the host, not a trust field
 
+A bare program name is only ever looked up on `PATH`, never in the folder the check runs from; a
+project's own wrapper is named with a path (`./gradlew`).
+
 The repository is not an authority. `shell=False` prevents shell *parsing*; it does not make a
 command safe, because `python -c` needs no metacharacter to do anything at all. So a non-allowlisted
 entry is never executed by `dc_verify.py`. It prints one bounded record instead:

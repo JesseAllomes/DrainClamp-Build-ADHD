@@ -19,9 +19,11 @@ Settings live in `run.json` in DC_QUEUE_DIR, else the DrainClamp home folder:
 A new run with the same Claude session, folder and command stops the older one,
 which reports NOT RUN.
 
-A run ends everything it started: when the command ends, past the time limit, when
-it is replaced, and when the runner, the process that started it or the Claude
-session (CLAUDE_PID) is gone. Processes are counted on Windows only.
+A run ends everything it started (on Linux and macOS, not a child that starts a
+session of its own): when the command ends, past the time limit, when it is replaced,
+and when the runner, the process that started it or the Claude session (CLAUDE_PID)
+is gone. What the command left behind may print for 2 s more.
+Processes are counted on Windows only.
 """
 
 from __future__ import annotations
@@ -55,6 +57,7 @@ REPORT_SECONDS = 60.0
 GATE_SECONDS = 30.0
 LOOK_SECONDS = 15.0
 DEFAULT_WAIT = 1700.0
+LINGER_SECONDS = 2.0  # how long what a command left behind may still print
 LAST_LINE = "DCRUN: exit"
 REPLACED = "NOT RUN: replaced by a newer run of the same command"
 ORPHANED = "NOT RUN: stopped because the process that started it, or its session, is gone"
@@ -137,8 +140,9 @@ def _resolve(argv: list[str], cwd: str, env: dict) -> list[str] | None:
     name = argv[0]
     if os.path.dirname(name):
         found = shutil.which(os.path.normpath(os.path.join(cwd, name)))
-    else:
-        found = shutil.which(name, path=env.get("PATH", os.defpath))
+    else:  # a relative PATH entry counts from the command's folder, as in dc_reuse
+        found = _dcio.which(name, os.pathsep.join(os.path.join(cwd, p.strip('"'))
+                                                  for p in env.get("PATH", os.defpath).split(os.pathsep) if p))
     if not found:
         return None
     found = os.path.abspath(found)
@@ -628,7 +632,7 @@ class _Tree:
 class _Host:
     """The processes a run is for: CLAUDE_PID and the ancestors up to it, else the parent.
 
-    Looked up once, at the start. They are only ever waited on.
+    Looked up once a process for each CLAUDE_PID (`_host`). They are only ever waited on.
     """
 
     def __init__(self, env: dict):
@@ -739,10 +743,15 @@ class _Host:
             return True
         return not all(self._alive(p) for p in self.pids)
 
-    def close(self) -> None:
-        for handle in self.handles:
-            self.kernel.CloseHandle(handle)
-        self.handles = []
+
+_hosts: dict = {}  # CLAUDE_PID -> its _Host, kept for the life of this process
+
+
+def _host(env: dict) -> _Host:
+    """One _Host a session, so one seen alive once also stops the next check, and its open
+    handle keeps Windows from giving its id to another process."""
+    key = str(env.get("CLAUDE_PID", "")).strip()
+    return _hosts.get(key) or _hosts.setdefault(key, _Host(env))
 
 
 def _watch(tree: _Tree, host: _Host, stop: Path | None, done: threading.Event,
@@ -756,6 +765,16 @@ def _watch(tree: _Tree, host: _Host, stop: Path | None, done: threading.Event,
             return
 
 
+def _read(pipe, parts: list) -> None:
+    """Take what a run prints into `parts` until its pipe ends."""
+    with contextlib.suppress(OSError, ValueError):
+        while True:
+            chunk = pipe.read(65536)
+            if not chunk:
+                return
+            parts.append(chunk)
+
+
 def _run_child(argv: list[str], cwd: str, env: dict, timeout: float,
                waited: float, host: _Host, stop: Path | None = None) -> Result:
     if host.gone():
@@ -766,7 +785,8 @@ def _run_child(argv: list[str], cwd: str, env: dict, timeout: float,
         group["creationflags"] |= SUSPENDED
     try:
         proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **group)
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                bufsize=0, **group)  # a raw pipe: a reader left behind can't break the exit
         try:
             tree = _Tree(proc)
         except BaseException:
@@ -776,18 +796,30 @@ def _run_child(argv: list[str], cwd: str, env: dict, timeout: float,
     except OSError as exc:
         return Result(FAIL, None, waited, 0.0, NONE_STARTED,
                       f"cannot run {argv[0]}: {exc.strerror or exc}")
-    done, stopped = threading.Event(), []
+    done, stopped, parts, timed_out = threading.Event(), [], [], False
     watcher = threading.Thread(target=_watch, args=(tree, host, stop, done, stopped), daemon=True)
+    reader = threading.Thread(target=_read, args=(proc.stdout, parts), daemon=True)
     try:
+        reader.start()
         watcher.start()
         try:
-            out, _, timed_out = _dcio.finish_tree(proc, timeout)
+            proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
         finally:
             done.set()
             watcher.join()
-        if timed_out:
-            tree.end()
+        if not timed_out:
+            reader.join(LINGER_SECONDS)
         processes = tree.processes()
+        tree.end()  # whatever the command left behind
+        reader.join(10)
+        out = b"".join(parts)
+        if not reader.is_alive():
+            proc.stdout.close()
+    except BaseException:
+        tree.end()
+        raise
     finally:
         tree.close()
     ran = time.monotonic() - started
@@ -805,15 +837,12 @@ def execute(argv: list[str], cwd: str | Path | None = None, env: dict | None = N
             quick: bool = False) -> Result:
     """Run `argv` (never a shell string) and report it. A refused argv raises DcError."""
     cwd = os.path.abspath(cwd or os.getcwd())
-    env = dict(os.environ if env is None else env)
+    env = _dcio.child_env(env)
     resolved = _resolve(argv, cwd, env)
     if resolved is None:
         return Result(FAIL, None, 0.0, 0.0, NONE_STARTED, f"command not found: {argv[0]}")
-    host = _Host(env)  # before the queue, so a session that ends during the wait starts nothing
-    try:
-        result = _take_turn(argv, resolved, cwd, env, timeout, max_wait, quick, host)
-    finally:
-        host.close()
+    host = _host(env)  # before the queue, so a session that ends during the wait starts nothing
+    result = _take_turn(argv, resolved, cwd, env, timeout, max_wait, quick, host)
     _note_time(argv, cwd, result)
     return result
 
@@ -888,6 +917,8 @@ class _Record:
 
     def save(self, result: Result) -> None:
         status = {PASS: "pass", FAIL: "fail", TIMEOUT: "fail"}.get(result.status, "not-run")
+        if result.status == FAIL and result.code is None:
+            status = "not-run"  # it never started, so nothing was checked
         tree = self.verify.tree_fingerprint(self.root)
         if tree != self.before:
             _say("the tree changed while it ran (or while it waited), so no pass is saved")
@@ -939,9 +970,12 @@ def cmd_wait(args) -> int:
     while True:
         for name, text in list(wanted.items()):
             try:
-                lines = Path(name).read_text(encoding="utf-8", errors="replace").splitlines()
+                raw = Path(name).read_bytes()
             except OSError:
                 continue
+            # Windows PowerShell writes a redirected log as UTF-16
+            encoding = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8"
+            lines = raw.decode(encoding, errors="replace").splitlines()
             hit = next((line for line in reversed(lines) if text in line), None)
             if hit is not None:
                 del wanted[name]

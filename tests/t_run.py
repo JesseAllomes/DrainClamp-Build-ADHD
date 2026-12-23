@@ -11,11 +11,14 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "drainclamp-build-adhd" / "scripts"
 RUN = SCRIPTS / "dc_run.py"
 sys.path.insert(0, str(SCRIPTS))
+import _dcio  # noqa: E402
+import dc_reuse  # noqa: E402
 import dc_run  # noqa: E402
 import dc_testrepo  # noqa: E402
 import dc_verify  # noqa: E402
@@ -24,7 +27,8 @@ fails = []
 tmp = Path(tempfile.mkdtemp(prefix="dcruntest-")).resolve()
 started = []  # every dc_run this suite starts
 releases = []  # touched at the end, so no job waits on
-for name in ("DC_SLOT", "DC_QUEUE_DIR", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID"):
+for name in ("DC_SLOT", "DC_QUEUE_DIR", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID",
+             "NoDefaultCurrentDirectoryInExePath"):  # Claude Code sets it, and that hides a bare-name bug
     os.environ.pop(name, None)
 
 # A job that notes its start and end, and waits for its release file or a time limit.
@@ -150,6 +154,25 @@ def basics():
         code, out = c.run(["dcshim", "a&echo_injected"], PATH=path)
         check("a .cmd shim never gets an argument cmd.exe would read as a command",
               code == 4 and "shim ran" not in out and last(out).startswith("DCRUN: exit 4,"), (code, out))
+    if os.name == "nt":
+        (c.folder / "dcshim.cmd").write_bytes(b"@echo local ran\r\n")
+    else:
+        (c.folder / "dcshim").write_bytes(b"#!/bin/sh\necho local ran\n")
+        (c.folder / "dcshim").chmod(0o755)
+    code, out = c.run(["dcshim", "x"], PATH=path)
+    check("a program in the current folder never stands in for a bare name",
+          code == 2 and "shim ran" in out and "local ran" not in out, (code, out))
+    code, out = c.run(["./dcshim.cmd" if os.name == "nt" else "./dcshim"], PATH=path)
+    check("named with a path, the one in the folder runs", code == 0 and "local ran" in out, (code, out))
+    real = os.environ["PATH"]
+    os.environ["PATH"] = path
+    try:
+        got = [dc_verify._resolved_executable("dcshim", c.folder),
+               dc_reuse._resolve("dcshim", c.folder, dict(os.environ))]
+    finally:
+        os.environ["PATH"] = real
+    check("dc_verify and pass reuse find the file the run command starts",
+          all(found and found.parent.samefile(bin_dir) for found in got), got)
     code, out = c.run(["dc-no-such-program"])
     check("a missing program fails", code == 2 and "not found" in out, (code, out))
     code, out = c.run(c.job("slow"), "--timeout", "0.8")
@@ -324,6 +347,11 @@ def waiting():
     code, out, took = wait_cli("-t", "0.3", str(c.dir / "not-there.txt"))
     check("wait: a file that does not exist yet is waited for, up to the limit, not the look interval",
           code == 5 and took < 10, (code, out, took))
+    wide = c.dir / "wide.out"
+    wide.write_text("DCRUN: exit 0\n", encoding="utf-16")
+    code, out, _ = wait_cli("-t", "0.5", str(wide))
+    check("wait: a UTF-16 log, as Windows PowerShell writes one, is read",
+          code == 0 and "DCRUN: exit 0" in out, (code, out))
     code, out, _ = wait_cli("-t", "5", f"{b}=still go")
     check("wait: FILE=TEXT looks for that text", code == 0, (code, out))
     later = subprocess.Popen([sys.executable, "-B", "-c", "import sys, time\ntime.sleep(0.8)\n"
@@ -606,17 +634,25 @@ def cleanup():
     found = [noted(c.log, "t.leaf")]
     check("a run that ends normally leaves nothing behind", code == 0 and gone(found), (code, found, out))
 
+    c = Case("held-output")
+    began = time.time()
+    code, out = c.run(tree(c, role="orphan"), "--timeout", "25")
+    took = time.time() - began
+    found = [noted(c.log, "t.leaf")]
+    check("a command whose child holds the output ends soon after it, and takes the child along",
+          code == 0 and took < 15 and gone(found), (code, took, found, out))
+
     c = Case("replaced-tree")
-    argv = tree(c, role="orphan")
+    argv = tree(c)
     old = c.start("old", argv, CLAUDE_CODE_SESSION_ID="s")
     found = pids(c)
-    exited = until(lambda: not alive(found[0]))  # only the grandchild is left, holding the output
-    (c.log / "t.leaf").unlink()
+    for role in ("child", "leaf"):
+        (c.log / f"t.{role}").unlink()
     new = c.start("new", argv, CLAUDE_CODE_SESSION_ID="s")
-    ended = gone(found[1:])
+    ended = gone(found)
     code, out = c.finish(old, limit=8)
-    check("a replaced run ends the tree its command left behind", exited and ended and code == 6, (code, out))
-    noted(c.log, "t.leaf")
+    check("a replaced run ends its whole tree", ended and code == 6, (code, out))
+    pids(c)
     c.go("t")
     check("its successor passes", c.finish(new)[0] == 0, c.text(new))
 
@@ -700,7 +736,9 @@ def records():
     root = c.folder = dc_testrepo.copy(c.dir / "repo", files={"check.py": CHECK, "sub/a.txt": "a"})
     argv = [sys.executable, "-B", "check.py"]
     entries = c.dir / "verify.json"
-    entries.write_text(json.dumps([{"id": "custom", "argv": argv, "cwd": ".", "tier": "milestone"}]),
+    absent = ["dc-no-such-program"]
+    entries.write_text(json.dumps([{"id": "custom", "argv": argv, "cwd": ".", "tier": "milestone"},
+                                   {"id": "absent", "argv": absent, "cwd": ".", "tier": "final"}]),
                        encoding="utf-8")
     subprocess.run([sys.executable, "-B", str(SCRIPTS / "dc_state.py"), "--root", str(root),
                     "--set", "VERIFY", "--file", str(entries)], check=True, capture_output=True, env=c.env())
@@ -775,6 +813,13 @@ def records():
     check("a tree that changed while it ran saves no pass, and says so",
           code == 0 and got.get("status") != "pass" and "changed while it ran" in out, (code, out, got))
 
+    code, out = run("pass", command=absent,
+                    options=("--record", "absent", "--digest", dc_verify.digest_for(absent, ".")))
+    got = dc_verify.load_records(agent).get("absent", {})
+    check("a check that never started is recorded as not run",
+          code == 2 and got.get("status") == "not-run" and got.get("tree") is None
+          and "recorded absent: not-run" in out, (code, out, got))
+
 
 def quick():
     c = Case("isquick")
@@ -796,6 +841,7 @@ def quick():
           ["pytest", "--rootdir", "d", "t_a.py"], ["pytest", "-n", "4", "t_a.py"], ["pytest", "t_a.py", "-k"],
           ["ruff", "check", "--fix"], ["ruff", "format", "."], ["black", "."], ["tsc"],
           ["tsc", "--noEmit", "--watch"], ["eslint", "--fix"], ["gofmt", "-l", "-w", "."],
+          ["pytest", "-p", "xdist", "t_a.py"], ["pytest", "t_a.py", "-p"],
           [sys.executable, "t_a.py"], [sys.executable, "-c", "pass"], ["npm", "test"],
           self_, self_ + ["--only", "t"], self_ + ["--only", "nothing"], self_ + ["--only", "one", "--keep", "-x"]]
     wrong = [a for a in yes if not dc_run.is_quick(a, str(f))]
@@ -876,9 +922,108 @@ def quick_while_held():
     c.finish(holder)
 
 
+@contextlib.contextmanager
+def own_queue(case, **env):
+    """For a run inside this process: the case's queue, and `env` on top of ours."""
+    os.environ["DC_QUEUE_DIR"] = str(case.queue)
+    try:
+        yield {**os.environ, **env}
+    finally:
+        os.environ.pop("DC_QUEUE_DIR", None)
+
+
+def session_between():
+    c = Case("session-between")
+    session = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    started.append(session)
+    mark_file = c.dir / "ran"
+    argv = [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()", str(mark_file)]
+    with own_queue(c, CLAUDE_PID=str(session.pid)) as env:
+        first = dc_run.execute(argv, cwd=c.folder, env=env, quick=True)
+        mark_file.unlink(missing_ok=True)
+        session.kill()
+        session.wait(10)
+        if os.name == "nt":
+            session._handle.Close()  # ours would keep the dead process there to be looked up
+        second = dc_run.execute(argv, cwd=c.folder, env=env, quick=True)
+    check("a session seen alive and gone since stops the next run",
+          first.status == "PASS" and second.status == "NOT-RUN" and second.code is None
+          and "its session, is gone" in second.output and not mark_file.exists(), (first, second))
+
+
+def no_folder():
+    c = Case("no-folder")
+    with own_queue(c) as env:
+        got = dc_run.execute([sys.executable, "-c", "pass"], cwd=c.dir / "nowhere", env=env, quick=True)
+    check("a folder that is not there is a fail with no code",
+          got.status == "FAIL" and got.code is None and "cannot run" in got.output, got)
+
+
+def locked_queue():
+    c = Case("locked")
+    folder = c.queue / "queue"
+    folder.mkdir()
+    real, dc_run.GATE_SECONDS = dc_run.GATE_SECONDS, 0.2
+    try:
+        with own_queue(c) as env, dc_run._gate(folder):
+            got = dc_run.execute([sys.executable, "-c", "pass"], cwd=c.folder, env=env)
+    finally:
+        dc_run.GATE_SECONDS = real
+    check("a queue that stays locked is NOT RUN",
+          got.status == "NOT-RUN" and "stayed locked" in got.output, got)
+
+
+def no_command():
+    c = Case("no-command")
+    code, out = c.run([])
+    check("no command after -- is exit 2 and says where to put it",
+          code == 2 and "put the command after --" in out, (code, out))
+
+
+def not_resumed():
+    if os.name != "nt":
+        return
+    import ctypes
+    c = Case("not-resumed")
+    real, calls = ctypes.WinDLL, []
+
+    def resume(handle):
+        calls.append(handle)
+        return -1
+
+    def fake(name, *args, **kwargs):
+        return types.SimpleNamespace(NtResumeProcess=resume) if name == "ntdll" else real(name, *args, **kwargs)
+
+    mark_file = c.dir / "ran"
+    ctypes.WinDLL = fake
+    try:
+        with own_queue(c) as env:
+            got = dc_run.execute([sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()",
+                                  str(mark_file)], cwd=c.folder, env=env, quick=True)
+    finally:
+        ctypes.WinDLL = real
+    check("a command that can't be resumed never runs",
+          bool(calls) and got.status == "FAIL" and got.code is None and "cannot run" in got.output
+          and not mark_file.exists(), got)
+
+
+def capped_output():
+    real, _dcio.MAX_CAPTURE_BYTES = _dcio.MAX_CAPTURE_BYTES, 20
+    try:
+        cut = dc_run._capped(b"a" * 10 + b"lost" + b"z" * 10)
+        whole = dc_run._capped(b"b" * 20)
+    finally:
+        _dcio.MAX_CAPTURE_BYTES = real
+    check("over the cap both ends are kept, with the marker between",
+          cut.startswith("a" * 10) and "TRUNCATED at 20 bytes" in cut and cut.rstrip().endswith("z" * 10)
+          and "lost" not in cut, cut)
+    check("at the cap the output stays whole", whole.strip() == "b" * 20, whole)
+
+
 try:
     for part in (records, quick, quick_while_held, basics, settings, turns, two_places, killed_holder, never_a_turn, memory, way_back, waiting,
-                 replaced, reused_id, cleanup, counting, two_in_one):
+                 replaced, reused_id, cleanup, counting, two_in_one,
+                 session_between, no_folder, locked_queue, no_command, not_resumed, capped_output):
         part()
 finally:
     for path in releases:

@@ -863,7 +863,7 @@ def create_project(charter: dict, home: str | None, location: str | None = None,
     target = parent / slug
     if target.exists():
         raise DcError(f"{target} already exists; pick another name")
-    git = shutil.which("git")
+    git = _dcio.which("git")
     if git is None:
         raise DcError("git is not on PATH; a project needs its own repository")
     stamp = _iso(now or _now())
