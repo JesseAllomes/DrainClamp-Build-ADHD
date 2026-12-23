@@ -785,16 +785,18 @@ def run_sandboxed(argv: list[str], root: Path, cwd: str | Path | None = None,
     raw_out, raw_err, timed_out = finish_tree(proc, timeout)
     duration = time.monotonic() - started
 
-    truncated = False
-    if len(raw_out) > max_bytes:
-        raw_out, truncated = raw_out[:max_bytes], True
-    if len(raw_err) > max_bytes:
-        raw_err, truncated = raw_err[:max_bytes], True
+    truncated = len(raw_out) > max_bytes or len(raw_err) > max_bytes
 
-    stdout = normalise_output(raw_out.decode("utf-8", errors="replace"))
-    stderr = normalise_output(raw_err.decode("utf-8", errors="replace"))
-    if truncated:
-        stdout += f"\n[TRUNCATED at {max_bytes} bytes]"
+    def capped(raw: bytes) -> str:
+        """Over the cap, keep the start and the end: a runner puts its failures last."""
+        if len(raw) <= max_bytes:
+            return normalise_output(raw.decode("utf-8", errors="replace"))
+        start = max_bytes // 2
+        head, tail = (normalise_output(part.decode("utf-8", errors="replace"))
+                      for part in (raw[:start], raw[start - max_bytes:]))
+        return f"{head}\n[TRUNCATED at {max_bytes} bytes]\n{tail}"
+
+    stdout, stderr = capped(raw_out), capped(raw_err)
 
     return RunResult(
         argv=list(argv),

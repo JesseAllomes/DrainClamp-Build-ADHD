@@ -309,6 +309,21 @@ finally:
         os.kill(kid, signal.SIGTERM)
     _dcio._rmtree(scratch)
 
+# 10. output over the cap keeps its start and its end, where the failure summary is
+LOUD = ("import sys\n"
+        "out = getattr(sys, sys.argv[1])\n"
+        "out.write('first line\\n' + 'a passing line\\n' * 20000 + 'FAILED: the last check\\n')\n")
+for stream in ("stdout", "stderr"):
+    r = _dcio.run_sandboxed([sys.executable, "-c", LOUD, stream], tmp)
+    got = getattr(r, stream)
+    check(f"long {stream} keeps a failure at its end",
+          _dcio.first_failure_line(r.output) == "FAILED: the last check",
+          _dcio.first_failure_line(r.output))
+    check(f"long {stream} keeps its start, with the marker in between",
+          r.truncated and got.startswith("first line")
+          and f"\n[TRUNCATED at {_dcio.MAX_CAPTURE_BYTES} bytes]\n" in got
+          and len(got) < _dcio.MAX_CAPTURE_BYTES + 100, f"{len(got)} chars")
+
 print()
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)
