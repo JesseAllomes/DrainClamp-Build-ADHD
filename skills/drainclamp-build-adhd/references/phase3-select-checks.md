@@ -87,6 +87,16 @@ it, then record the outcome:
 dc_verify.py --record <id> --digest <digest> --status pass|fail --log <path>
 ```
 
+At the `final` tier (not in classic) the printed line is this one instead. It runs the command
+through the queue and records its result:
+
+```
+dc_run.py run --final --record <id> --digest <digest> -- <argv>
+```
+
+The final tier counts only a record made this way, and counts it once. Never add a blanket allow
+rule for `dc_run.py run`: it runs whatever follows `--`, so each one is approved as it is shown.
+
 The record is accepted only when the digest matches the entry it was issued for, so an approved
 command cannot be swapped for another — editing the entry invalidates its record. It also stores a
 fingerprint of the tree (HEAD plus changed files outside `.agent/`), so a code change afterwards turns

@@ -61,5 +61,11 @@ kind) and stop. They decide:
   unreleased code in front of every repository's push): run the installed plugin's
   `dc_pushgate.py --root <repo> check` instead.
 - `PUSH: hold (the scanner failed ...)` — report the error; nothing was checked.
+- `PUSH: hold (NOT RUN: the final check never ran; run dc_verify.py --tier final again)`: a check
+  never got its turn. Run the tier the line names until it gets a result, then check again.
+- `PUSH: hold (DAMAGED RECORDS: .agent/verify-records.json <what>; move that file away, then run
+  the tier again)`: move the file, don't delete it, run the tier, then check again.
+- `PUSH: hold (the check records could not be read: <error type>)`: report the error type. Nothing
+  says the checks passed; fix what stops the read, then check again.
 - A `WARN: pii-redact ... changed since the port` line never holds a push; tell the user the
   detectors need porting again (`dc_pii.py drift`).

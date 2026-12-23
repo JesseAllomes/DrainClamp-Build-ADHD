@@ -126,7 +126,11 @@ re-sends the whole context. `dc_chunk.py` refuses an ambiguous symbol rather tha
 dc_verify.py --tier fast        # during the loop: diff-scoped tests + check-only refiners
 dc_verify.py --tier milestone   # at milestone close: the DC:VERIFY list
 dc_verify.py --tier final       # full suite and full lint
+dc_verify.py --tier fast --fix  # repair loop
 ```
+
+`--fix` gives pytest `--ff -x`, stops at the first failing check, and saves no tier record or
+pass. `dc_selftest.py --fix` does the same for the suite matrix.
 
 The changed-file set is staged + unstaged + renamed + untracked, respecting ignore rules;
 `--base REF` makes it branch-relative. When no usable change set exists, configured checks run
@@ -140,6 +144,7 @@ unscoped rather than an empty set being reported as a pass.
 | `UNSAFE-COMMAND` / `APPROVAL-REQUIRED` | nothing was executed | 4 |
 | `TIMEOUT` | killed with its process tree | 5 |
 | `NO-CHECKS-RUN` | nothing ran — never green | 6 |
+| `NOT RUN` | never got its turn in the queue; never a pass | 6 |
 | `NO-STATE` | no state, no roadmap row, or no decisions; nothing executed — never green | 6 |
 
 ## Test rules
@@ -150,9 +155,25 @@ unscoped rather than an empty set being reported as a pass.
 - A test that fails only side by side: run it alone, then fix what it shares. `-n` stays.
 - While working, run the changed tests only, last failures first (`--lf`, `--ff`).
 - Run the full suite once, on the joined code.
-- One full run at a time per PC, and one git-heavy suite at a time.
-- Wait by the background task's own notice. Never a sleep-and-grep loop.
+- One full run at a time per PC, and one git-heavy suite at a time: the one queue holds this.
+- Run every check as `python "<scripts>/dc_run.py" run -- <command>`.
+- Wait by the background task's own notice, else `dc_run.py wait <log>`. No sleep loops, never a
+  sleep-and-grep loop.
 - Nothing a run starts may outlive it.
+
+## The run command
+
+`dc_run.py run -- <command>` gives a full check its turn in one queue per PC, a time limit
+(`--timeout`, default 1200 s, the wait outside it), clean-up of everything it started, and a last
+line `DCRUN: exit N, waited Xs, ran Ys, processes P`. No turn within `--max-wait` (default 1800 s)
+is NOT RUN (exit 6). Lint, type checks and a run of one or two test files or suites skip the queue;
+no flag does.
+
+`dc_run.py wait <log>...` is one process that waits for that last line in each log.
+
+`~/.drainclamp/run.json` is `{"places": 1, "floor_gb": 2.5, "classic": false}`: how many full runs
+at once, the free memory needed to start one, and the way back. With `"classic": true`,
+`dc_verify.py` and `dc_selftest.py` run with no queue, no reuse of passes and no added `-n`.
 
 ## Reporting a failure
 
@@ -173,7 +194,8 @@ Independent chunks build in parallel on their own worktrees. You plan, brief, me
    reason is recorded once per milestone. `SEQUENTIAL: <reason>` means build in order.
    Chunks under `then in order after the merge:` wait and are built in order once the batch is merged.
 3. At most 8 builders. Brief each with `dc_project.py brief --milestone <m> --chunk <c>`.
-   Full suites run one at a time on a PC; other heavy commands (compiles), two at a time. One builder, one chunk.
+   Full suites and other heavy commands (compiles) share the one queue of `dc_run.py run`
+   (places in `run.json`, default 1). One builder, one chunk.
 4. Use host subagents with worktree isolation. A repo outside the host folder: make
    `<repo>/.worktrees/<project>-<chunk>` by hand and remove it after merge.
 5. Builder commits stay local on `dc/*`; the push gate refuses them. Over budget: stop, report.
