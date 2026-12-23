@@ -1262,7 +1262,8 @@ def record_breach(root: Path, pins: dict, old: dict) -> list[str]:
     the fixer and a later scope check (the documented order is scope, then tests)
     moves a record legitimately. A record is accepted when it vouches for the current
     tree, which only a real run can compute, and either the tree moved or the status
-    held. A flipped status on an unchanged tree is a breach.
+    held. A flipped status on an unchanged tree is a breach. A `not-run` record with
+    no tree is accepted: it vouches for nothing and holds until a real run.
     """
     tree = dc_verify.tree_fingerprint(root)
     records = dc_verify.load_records(root / _dcio.AGENT_DIR_NAME)
@@ -1273,6 +1274,8 @@ def record_breach(root: Path, pins: dict, old: dict) -> list[str]:
         if pins.get(rid) == now.get(rid):
             continue
         new, was = records.get(rid), old.get(rid)
+        if isinstance(new, dict) and new.get("status") == "not-run" and "tree" in new and new["tree"] is None:
+            continue
         fresh = isinstance(new, dict) and tree is not None and new.get("tree") == tree
         held = isinstance(was, dict) and isinstance(new, dict) and (
             was.get("tree") != new.get("tree") or was.get("status") == new.get("status"))

@@ -214,6 +214,42 @@ data["old"]["status"] = "pass"
 rc, out = script("dc_review.py", "scope", "--round", "R1")
 check("a flipped status is still a breach", rc == 4 and "old" in out, out)
 
+# 3. a check that never got its turn during a fix is not a forged record; a null tree is no pass
+ms = dc_verify.TIER_RECORD_PREFIX + "milestone"
+records_file = agent / "verify-records.json"
+
+
+def breach_after(was, **now):
+    """The breach list when the milestone record goes from `was` (None: absent) to `now`."""
+    base = {"digest": "d", "when": "2026-01-01T00:00:00+00:00", "log": ""}
+    records_file.write_text(json.dumps({ms: {**base, **was}} if was else {}), encoding="utf-8")
+    pins, old = dc_review.record_pins(root), dc_verify.load_records(agent)
+    records_file.write_text(json.dumps({ms: {**base, "when": "2026-01-01T00:00:02+00:00", **now}}),
+                            encoding="utf-8")
+    return dc_review.record_breach(root, pins, old)
+
+
+passed = {"status": "pass", "tree": dc_verify.tree_fingerprint(root)}
+for label, was in (("new", None), ("replaced", passed)):
+    got = breach_after(was, status="not-run", tree=None)
+    check(f"a {label} not-run record with no tree is no breach", got == [], got)
+    got = breach_after(was, status="pass", tree=None)
+    check(f"a {label} pass with no tree is a breach", got == [ms], got)
+for label, now in (("a fail with no tree", {"status": "fail", "tree": None}),
+                   ("a not-run record naming another tree", {"status": "not-run", "tree": "0" * 40}),
+                   ("a record with no tree key", {"status": "not-run"}),
+                   ("an odd spelling of not-run", {"status": "NOT-RUN", "tree": None})):
+    got = breach_after(passed, **now)
+    check(f"{label} is a breach", got == [ms], got)
+
+records_file.unlink()
+old_files()
+dc_verify.save_record(agent, ms, dc_verify.verify_digest(root), "not-run", "verify.log", None)
+rc, out = script("dc_review.py", "scope", "--round", "R1")
+check("scope passes after a run that never got its turn", rc == 0, out)
+check("and that record holds", dc_verify.record_hold(root).startswith("NOT RUN: the milestone check"),
+      dc_verify.record_hold(root))
+
 print()
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)
