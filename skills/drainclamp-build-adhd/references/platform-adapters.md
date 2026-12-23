@@ -16,6 +16,10 @@ Read this **only when host capability is in question**.
 recommends it and prints the resume instruction; it never claims a purge occurred. Only a genuinely
 fresh session may say `Context reset confirmed`.
 
+That is about a session acting on itself. `/clear` sent to it as a message arrives as plain text and
+clears nothing. A coordinator can end a lead session it started and start a fresh one, which gives a
+clean context (see "Swarm leads").
+
 Print the literal `/clear` instruction only for Claude Code, which documents it (and a
 `SessionStart` hook matcher `clear` that the opt-in resume hook uses). For any host where you lack that evidence, recommend starting a fresh session instead. Naming
 a command the host does not have is worse than the generic instruction.
@@ -29,6 +33,9 @@ a hardcoded "Claude only" rule ages badly.
 > builders (Gate 4 conductor build). Otherwise work inline and say so in one line. **Never** fake a
 > subagent with a nested copy of the host's own CLI — that spends more than it saves and adds a
 > failure mode nobody is watching.
+
+A swarm lead is not that. It stands in for no subagent: it is a whole session that the user can see,
+open and stop.
 
 **Codex as a named external agent.** When `codex` is on PATH, every Gate 6 round adds a read-only
 Codex critic (`dc_review.py codex`, which runs `codex exec -C <root> -s read-only -o <file>` through
@@ -70,6 +77,45 @@ a subagent. Their frontmatter sets `model` and `effort`; the orchestrator may ov
 call from `dc_review.py config`. Subagents cannot ask the user anything, so every decision stays
 with the main session. A host without subagents runs Gate 6 inline and the round is labelled
 `COVERAGE: partial (inline, not independent)`. Inline review is weaker, so the label stays visible.
+
+## Swarm leads (Claude Code)
+
+Use this only with one coordinator and two or more project leads. Everything else runs as before.
+Each lead is its own Claude Code session in a named Windows Terminal tab. Only the coordinator runs
+`dc_swarm.py`:
+
+| Command | What the coordinator does |
+|---|---|
+| `start --root R --name N --note F --coordinator C [--model opus] [--no-tab] [--with-mcp] [--low-memory-ok]` | starts lead `N` on project `R` from the note |
+| `next --name N --note F` | checks the save, ends the lead, starts a fresh one with the same name |
+| `end --name N --note F` | checks the save and ends the lead, after the last stage |
+| `list` | shows the recorded leads |
+| `note F...` | puts the load line under a note's title |
+| `forget --name N` | drops the record of a lead whose session is not running |
+
+- **Load line.** `start` and `next` refuse a note that does not load the skill, and name the `note`
+  command. The start prompt opens with the line.
+- **Record.** `~/.drainclamp/swarm.json`. Names are letters, digits, spaces, dots, dashes and
+  underscores. They hold no personal data.
+- **Checks before an end.** The session is not busy and not waiting on a question. `--compact-check`
+  says Safe. Nothing is uncommitted or unpushed in any worktree of the project beyond what was there
+  at the start. The hand-over note changed since the lead started. With no remote, it says the push
+  was not checked. The session must match the record by id and folder, never by name alone.
+- **Refused.** A failed check stops nothing. So does a second lead for a project, or another live
+  session in it.
+- **Held-back branch.** For a branch rightly not pushed, `next` and `end` take
+  `--accept-unpushed BRANCH` (repeatable). It is printed and kept on the record. Uncommitted files
+  are always refused.
+- **Low memory.** Under 1.5 GB free it prints the figure and does not start. `--low-memory-ok`
+  overrides.
+- **Untrusted folder.** It names the folder and prints the command that opens a tab there. The user
+  accepts trust. The script never sets it.
+- **No Windows Terminal.** It prints the attach command instead.
+- **Ending.** `claude stop` closes the attached tab and keeps the conversation. `claude rm` is never
+  used, because it can delete a worktree.
+- **A host without `--bg`.** Leads run as before.
+- **Messages.** A coordinator's message is not the user's approval. The lead does not approve, push
+  or deploy because of one.
 
 ## Session presence and hand-offs
 

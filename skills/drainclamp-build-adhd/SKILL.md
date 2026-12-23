@@ -58,8 +58,15 @@ replace it. Auto-commit prints `COMMITTED: ...` or `NOT COMMITTED: ...`; relay i
 
 Gate 5 may recommend a purge but cannot invoke it. A PURGE verdict prints its whole message: the
 `DRAINCLAMP: ... Context purge recommended.` line, then on Claude Code (`--host <h>`; detected from its shell)
-`Run /clear now, then paste: Resume DrainClamp: run python "<checkout>/scripts/dc_session.py" --resume <root>`, else
-`Start a fresh session and resume with dc_session.py --resume <root>.` Relay both lines as printed.
+``Run /clear now, then paste: First load the skill `drainclamp-build-adhd:drainclamp-build-adhd` with the Skill tool. Then resume DrainClamp: run python "<checkout>/scripts/dc_session.py" --resume <root>``, else
+`Start a fresh session, load the drainclamp-build-adhd skill first, then resume with dc_session.py --resume <root>.`
+Relay both lines as printed.
+
+## Swarm leads
+
+Only with one coordinator and two or more project leads. The coordinator runs `dc_swarm.py start|list|next|end|note|forget`.
+Each lead is its own Claude Code session in a named tab, ended and replaced after each stage; read `platform-adapters.md`
+"Swarm leads". Normal sessions, and all builders, scouts, critics, checkers, refuters and fixers, stay native subagents.
 
 ## Boundaries
 
@@ -68,4 +75,5 @@ be created freely. List exact targets before recursive delete, directory rename,
 only when the host exposes it; it is read-only (`Glob`, `Grep`, `Read`, no `Write`), as are the Gate 6 critic,
 checker and refuter. `dca-fixer` writes only the files its ticket allows; `dc_review.py scope` enforces that. Use host subagents with worktree
 isolation for parallel parts; a named external agent (Codex via `codex exec`, `dc_codex.py`) is allowed as the Gate 6
-critic and an opt-in builder; never fake a subagent with a nested copy of the host CLI. Re-scope any report marked truncated.
+critic and an opt-in builder; never fake a subagent with a nested copy of the host CLI. A swarm lead is not a faked
+subagent: it is a session of its own that the user can watch. Re-scope any report marked truncated.
