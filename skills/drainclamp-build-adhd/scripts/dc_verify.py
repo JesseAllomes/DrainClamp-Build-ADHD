@@ -528,9 +528,18 @@ def record_hold(root: Path) -> str:
     return f"NOT RUN: the {named} never ran; run dc_verify.py --tier {tiers[-1]} again"
 
 
+def refuse_damaged(agent: Path, outcome: str) -> None:
+    """Whatever would rewrite the records asks here first: a damaged file loads as empty,
+    so a rewrite would drop, without a word, whatever it held."""
+    hold = record_hold(agent.parent)
+    if hold.startswith("DAMAGED RECORDS:"):
+        raise DcError(f"{hold}. {outcome}", _dcio.EXIT_INTERNAL)
+
+
 def spend_final(agent: Path, ids: list[str]) -> None:
     """A --final approval record counts once at the final tier; its result stays."""
     with _dcio.FileLock(agent):
+        refuse_damaged(agent, "Nothing was recorded.")
         records = load_records(agent)
         for rid in ids:
             if isinstance(records.get(rid), dict):
@@ -605,6 +614,7 @@ def save_record(agent: Path, entry_id: str, digest: str, status: str,
                 log: str | None, tree: str | None = None, fail: str = "",
                 final: bool = False) -> None:
     with _dcio.FileLock(agent):
+        refuse_damaged(agent, "Nothing was recorded.")
         records = load_records(agent)
         records[entry_id] = {
             "digest": digest,
@@ -1211,6 +1221,7 @@ def main() -> int:
     except OSError as exc:
         raise DcError(f"cannot read {records_path(agent)}: {_dcio.collapse(str(exc), 160)}. "
                       "Nothing was run.", _dcio.EXIT_INTERNAL)
+    refuse_damaged(agent, "Nothing was run.")
     classic = dc_run.settings()["classic"]  # before anything of the queue is touched
     final = args.tier == "final"
     rows: list[dict] = []
@@ -1225,6 +1236,7 @@ def main() -> int:
         if args.fix and rows[-1]["status"] in (FAIL, TIMEOUT, NOT_RUN):
             break
 
+    refuse_damaged(agent, "No result was recorded.")  # damaged while the checks ran: print no pass
     write_log(agent, args.tier, rows, changed, source, notes)
     emit(args.tier, rows, changed, origin, source, notes)
     cost = ran_line(rows)  # outside emit: its line caps would drop these two

@@ -949,5 +949,58 @@ check("a --final record counts at final once",
 check("the used record keeps its result for the other tiers",
       saved(hand, "custom")["status"] == "pass" and verify(hand, "--tier", "milestone").returncode == 0)
 
+# --- a damaged records file is never silently replaced ------------------------
+MARKED = "open('ran.txt', 'w').close()\n"
+BREAK = "open('.agent/verify-records.json', 'w').write('{')\n"
+DAMAGE = "DAMAGED RECORDS: .agent/verify-records.json "
+
+
+def refused(out, root, raw):
+    """Non-zero, the line said, no pass said, the file byte for byte as it was."""
+    said = out.stdout + out.stderr
+    return (out.returncode != 0 and DAMAGE in said and "RESULT: PASS" not in said
+            and "RECORDED " not in said and "recorded " not in said.split(DAMAGE)[0]
+            and (root / ".agent" / dc_verify.RECORDS_NAME).read_bytes() == raw)
+
+
+bad = real_repo("damaged", [suite("fast"), custom], body=MARKED, **{"check.py": MARKED})
+target = bad / ".agent" / dc_verify.RECORDS_NAME
+with queue_dir():
+    for label, raw in (("not JSON", b'{"tier:final": {"status": "not-run"'), ("a list", b"[]\n"),
+                       ("an empty file", b""),
+                       ("a damaged tier record", b'{"tier:final": "pass"}')):
+        target.write_bytes(raw)
+        for how, out in (
+                ("a tier run", verify(bad, "--tier", "fast")),
+                ("--record", verify(bad, "--record", "custom", "--status", "pass", "--digest",
+                                    dc_verify.digest_for(custom["argv"], "."))),
+                ("dc_run --record", dc_run_record(bad, custom))):
+            check(f"{label}: {how} is refused and the file kept",
+                  refused(out, bad, raw) and not (bad / "ran.txt").exists(), out.stdout + out.stderr)
+    for label, call in (("save_record", lambda: dc_verify.save_record(bad / ".agent", "custom", "d",
+                                                                      "pass", "")),
+                        ("spend_final", lambda: dc_verify.spend_final(bad / ".agent", ["custom"]))):
+        try:
+            call()
+            got = "no refusal"
+        except _dcio.DcError as exc:
+            got = str(exc)
+        check(f"{label} refuses a damaged file and keeps it",
+              got.startswith(DAMAGE) and target.read_bytes() == b'{"tier:final": "pass"}', got)
+    target.unlink()
+    out = verify(bad, "--tier", "fast")
+    check("no records file: the run works and writes one as before",
+          out.returncode == 0 and (bad / "ran.txt").exists() and saved(bad, "tier:fast")["status"] == "pass",
+          out.stdout + out.stderr)
+
+    broke = real_repo("broke", [suite("fast"), custom], body=BREAK, **{"check.py": BREAK})
+    out = verify(broke, "--tier", "fast")
+    check("a file damaged during a tier run: no pass is printed, the file is kept",
+          refused(out, broke, b"{"), out.stdout + out.stderr)
+    (broke / ".agent" / dc_verify.RECORDS_NAME).unlink()
+    out = dc_run_record(broke, custom)
+    check("a file damaged during a dc_run --record run: no pass is recorded or printed",
+          refused(out, broke, b"{") and "recorded custom" not in out.stdout, out.stdout + out.stderr)
+
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)
