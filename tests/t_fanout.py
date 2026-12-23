@@ -159,7 +159,7 @@ side.write_text(json.dumps(data), encoding="utf-8")
 rc, out = proj(r7, "merge-order", "--milestone", "m1", "--chunks", "c1,c2")
 check("cycle is an error", rc != 0 and "cycle" in out, out)
 
-# r43: the default Verify line falls back to a pointer when DC:VERIFY has no usable fast runner
+# r43: no fast runner -> the milestone command through dc_run.py; neither -> the brief says so
 EMPTY_VERIFY = "```json\n[]\n```"
 
 
@@ -174,12 +174,29 @@ def verify_line(root):
     return rc, next((ln for ln in out.splitlines() if ln.startswith("Verify:")), out)
 
 
-NO_RUNNER = "Verify: (no DC:VERIFY fast runner: ask the conductor)"
+NO_RUNNER = "Verify: (no DC:VERIFY fast or milestone runner: ask the conductor)"
 v1 = make_repo("verify-none")
 add(v1, "one", "--targets", "a.py")
 set_verify(v1, [{"id": "quick", "argv": ["pytest", "-q"], "cwd": ".", "tier": "milestone"}])
 rc, line = verify_line(v1)
-check("brief falls back when DC:VERIFY has no fast entry", rc == 0 and line == NO_RUNNER, line)
+check("brief without a fast entry runs the milestone command through dc_run.py",
+      rc == 0 and line.startswith('Verify: python "') and line.endswith('/dc_run.py" run -- pytest -q'), line)
+v1b = make_repo("verify-cwd")
+add(v1b, "one", "--targets", "a.py")
+set_verify(v1b, [{"id": "all", "argv": ["pytest"], "cwd": "sub", "tier": "final"},
+                 {"id": "quick", "argv": ["pytest", "-q"], "cwd": "sub", "tier": "milestone"}])
+rc, line = verify_line(v1b)
+check("the milestone fallback keeps its folder", rc == 0 and line.endswith(" run -- pytest -q (in sub)"), line)
+v1c = make_repo("verify-both")
+add(v1c, "one", "--targets", "a.py")
+set_verify(v1c, [{"id": "slow", "argv": ["pytest"], "cwd": ".", "tier": "milestone"},
+                 {"id": "unit", "argv": ["pytest", "-x"], "cwd": ".", "tier": "fast"}])
+rc, line = verify_line(v1c)
+check("a fast entry wins over an earlier milestone one", rc == 0 and line == "Verify: pytest -x", line)
+v1d = make_repo("verify-empty")
+add(v1d, "one", "--targets", "a.py")
+rc, line = verify_line(v1d)
+check("brief says so when DC:VERIFY has neither tier", rc == 0 and line == NO_RUNNER, line)
 v2 = make_repo("verify-bad")
 add(v2, "one", "--targets", "a.py")
 set_verify(v2, [{"id": "broken"}])

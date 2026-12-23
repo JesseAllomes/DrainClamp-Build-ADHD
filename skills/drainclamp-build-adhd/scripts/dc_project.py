@@ -668,11 +668,20 @@ def fanout(data: dict, root: Path, mid: str, no_subagents: bool = False,
 
 
 def default_verify(root: Path) -> str:
-    """The first fast-tier DC:VERIFY command as a line, or a pointer to the conductor."""
+    """The first fast-tier DC:VERIFY command as a line; without one the first milestone-tier
+    command, through dc_run.py; without either a pointer to the conductor."""
     argv, cwd = _fast_verify_argv(root)
+    lead = ""
     if not argv:
-        return "(no DC:VERIFY fast runner: ask the conductor)"
-    return " ".join(argv) + ("" if cwd == "." else f" (in {cwd})")
+        argv, cwd = _tier_verify_argv(root, "milestone")
+        lead = f'python "{_run_script()}" run -- '
+    if not argv:
+        return "(no DC:VERIFY fast or milestone runner: ask the conductor)"
+    return lead + " ".join(argv) + ("" if cwd == "." else f" (in {cwd})")
+
+
+def _run_script() -> str:
+    return (Path(__file__).resolve().parent / "dc_run.py").as_posix()
 
 
 def brief(data: dict, root: Path, mid: str, cid: str, budget: int = 40000,
@@ -701,9 +710,8 @@ def brief(data: dict, root: Path, mid: str, cid: str, budget: int = 40000,
         rel = dc_plan.plan_path(root, mid).relative_to(root).as_posix()
         lines += [f"Plan: {rel} (read ## Interfaces and ### {cid})",
                   f"Test to write or pass: {_clip(planned[0].split(': ', 1)[1])}"]
-    run = (Path(__file__).resolve().parent / "dc_run.py").as_posix()
     lines += [f"Verify: {verify or default_verify(root)}",
-              f'Run every check as: python "{run}" run -- <command>',
+              f'Run every check as: python "{_run_script()}" run -- <command>',
               f"Branch: {branch}",
               f"Worktree: {tree}",
               f"Token budget: {budget}",
@@ -1001,6 +1009,11 @@ def autocommit_cfg(data: dict) -> dict:
 
 def _fast_verify_argv(root: Path) -> tuple[list[str], str]:
     """First DC:VERIFY entry of the fast tier, or []."""
+    return _tier_verify_argv(root, "fast")
+
+
+def _tier_verify_argv(root: Path, tier: str) -> tuple[list[str], str]:
+    """First DC:VERIFY entry of this tier, or []."""
     text = _dcio.read_text(root / _dcio.AGENT_DIR_NAME / _dcio.STATE_NAME)
     try:
         entries = dc_state.validate_verify_block(
@@ -1008,7 +1021,7 @@ def _fast_verify_argv(root: Path) -> tuple[list[str], str]:
     except DcError:
         entries = []
     for e in entries:
-        if e["tier"] == "fast":
+        if e["tier"] == tier:
             return list(e["argv"]), e.get("cwd") or "."
     return [], "."
 
