@@ -11,6 +11,9 @@
 
 Settings live in `run.json` in DC_QUEUE_DIR, else the DrainClamp home folder:
 {"places": 1, "floor_gb": 2.5, "classic": false}.
+
+A new run with the same Claude session, folder and command stops the older one,
+which reports NOT RUN.
 """
 
 from __future__ import annotations
@@ -43,6 +46,7 @@ GATE_SECONDS = 30.0
 LOOK_SECONDS = 15.0
 DEFAULT_WAIT = 1700.0
 LAST_LINE = "DCRUN: exit"
+REPLACED = "NOT RUN: replaced by a newer run of the same command"
 SLOT_ENV = "DC_SLOT"
 LOCK_AT = 1 << 30  # the locked byte is past the text, so the text stays readable
 TICKET = re.compile(r"\d+-\d+")
@@ -205,6 +209,10 @@ def _info(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _stop_file(ticket: Path) -> Path:
+    return ticket.with_name(ticket.name + ".stop")
+
+
 def _tickets(folder: Path) -> list[Path]:
     """The live tickets, oldest first; dead ones are removed. Call under the gate."""
     live = []
@@ -215,6 +223,7 @@ def _tickets(folder: Path) -> list[Path]:
             live.append(path)
         else:
             _remove(path)
+            _remove(_stop_file(path))
     return live
 
 
@@ -231,9 +240,19 @@ def _slot_is_live(value: str | None, folder: Path) -> bool:
 
 @contextlib.contextmanager
 def _ticket(folder: Path, info: dict):
-    """A place in the line, held while the block runs."""
+    """A place in the line, held while the block runs.
+
+    A live ticket of the same session, folder and command is the older run of this one: it is
+    told to stop. Only this script makes tickets, and no process is ever looked up by its id.
+    """
     with _gate(folder):
-        newest = max((int(p.name.split("-")[0]) for p in _tickets(folder)), default=0)
+        live = _tickets(folder)
+        if info["session"]:
+            for old in live:
+                other = _info(old)
+                if all(other.get(key) == info[key] for key in ("session", "folder", "argv")):
+                    _stop_file(old).write_bytes(b"")
+        newest = max((int(p.name.split("-")[0]) for p in live), default=0)
         path = folder / f"{max(time.time_ns(), newest + 1):020d}-{os.getpid()}"
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         os.write(fd, json.dumps(info).encode("utf-8"))
@@ -257,6 +276,7 @@ def _drop(fd: int, path: Path) -> None:
         _unlock(fd)
         os.close(fd)
         _remove(path)
+        _remove(_stop_file(path))
 
 
 def _wait_turn(folder: Path, mine: Path, config: dict, max_wait: float) -> tuple[float, str | None]:
@@ -278,6 +298,8 @@ def _wait_turn(folder: Path, mine: Path, config: dict, max_wait: float) -> tuple
             elif free is not None and free < floor * 1024 ** 3:
                 short = f"free {dc_swarm.memory_text(free)} < floor {floor:g} GB"
         waited = time.monotonic() - started
+        if _stop_file(mine).exists():
+            return waited, REPLACED
         if len(ahead) < config["places"] and not short:
             return waited, None
         why = [short] if short else []
@@ -300,8 +322,18 @@ def _capped(raw: bytes) -> str:
     return f"{text(raw[:cap // 2])}\n[TRUNCATED at {cap} bytes]\n{text(raw[-(cap // 2):])}"
 
 
+def _watch(proc: subprocess.Popen, stop: Path, done: threading.Event,
+           stopped: threading.Event) -> None:
+    """While the command runs, end it and what it started once `stop` appears."""
+    while not done.wait(POLL_SECONDS):
+        if stop.exists() and proc.poll() is None:
+            stopped.set()
+            _dcio._terminate_tree(proc)
+            return
+
+
 def _run_child(argv: list[str], cwd: str, env: dict, timeout: float,
-               waited: float) -> Result:
+               waited: float, stop: Path | None = None) -> Result:
     started = time.monotonic()
     try:
         proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
@@ -309,8 +341,19 @@ def _run_child(argv: list[str], cwd: str, env: dict, timeout: float,
                                 **_dcio.own_group())
     except OSError as exc:
         return Result(FAIL, None, waited, 0.0, None, f"cannot run {argv[0]}: {exc.strerror or exc}")
-    out, _, timed_out = _dcio.finish_tree(proc, timeout)
+    done, stopped = threading.Event(), threading.Event()
+    watcher = threading.Thread(target=_watch, args=(proc, stop, done, stopped), daemon=True) if stop else None
+    if watcher:
+        watcher.start()
+    try:
+        out, _, timed_out = _dcio.finish_tree(proc, timeout)
+    finally:
+        done.set()
+        if watcher:
+            watcher.join()
     ran = time.monotonic() - started
+    if stopped.is_set():
+        return Result(NOT_RUN, None, waited, ran, None, f"{_capped(out)}\n{REPLACED}")
     if timed_out:
         return Result(TIMEOUT, None, waited, ran, None,
                       f"{_capped(out)}\nstopped: past the time limit of {timeout:g} s")
@@ -335,12 +378,14 @@ def execute(argv: list[str], cwd: str | Path | None = None, env: dict | None = N
         if _slot_is_live(env.get(SLOT_ENV), folder):
             return _run_child(resolved, cwd, env, timeout, 0.0)
         folder.mkdir(parents=True, exist_ok=True)
-        info = {"project": dc_registry.display_name(cwd), "folder": cwd, "argv": argv}
+        info = {"project": dc_registry.display_name(cwd), "folder": cwd, "argv": argv,
+                "session": env.get("CLAUDE_CODE_SESSION_ID") or env.get("CLAUDE_PID") or ""}
         with _ticket(folder, info) as mine:
             waited, why = _wait_turn(folder, mine, config, max_wait)
             if why:
                 return Result(NOT_RUN, None, waited, 0.0, None, why)
-            return _run_child(resolved, cwd, {**env, SLOT_ENV: str(mine)}, timeout, waited)
+            return _run_child(resolved, cwd, {**env, SLOT_ENV: str(mine)}, timeout, waited,
+                              _stop_file(mine))
     except OSError as exc:
         return Result(NOT_RUN, None, 0.0, 0.0, None,
                       f"NOT RUN: the queue can't be used ({exc.strerror or exc}); "

@@ -316,8 +316,51 @@ def waiting():
     check("wait: all files, one of them late", code == 0 and str(b) in out, (code, out))
 
 
+def replaced():
+    c = Case("replaced", places=2)
+    argv = c.job("same")
+    alone = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    started.append(alone)
+    c.seen("start same")
+    old = c.start("old", argv, CLAUDE_CODE_SESSION_ID="s1")
+    end = time.time() + 10
+    while c.lines().count("start same") < 2 and time.time() < end:
+        time.sleep(0.05)
+    others = [c.start("other", argv, CLAUDE_CODE_SESSION_ID="s2"), c.start("nobody", argv)]
+    time.sleep(1)
+    check("another session or none replaces nothing", old.poll() is None, c.text(old))
+    new = c.start("new", argv, CLAUDE_CODE_SESSION_ID="s1")
+    code, out = c.finish(old, limit=10)
+    check("a newer run of the same command stops the older one, which exits 6",
+          code == 6 and "NOT RUN: replaced" in out and last(out).startswith("DCRUN: exit 6,"), (code, out))
+    check("a same-argv process without a ticket is left alone", alone.poll() is None, alone.poll())
+    c.go("same")
+    codes = [c.finish(p)[0] for p in (new, *others)]
+    alone.wait(10)
+    check("the newer run and the others pass", codes == [0, 0, 0], (codes, c.text(new)))
+    check("the stopped run's command did not finish", c.lines().count("end same") == 4, c.lines())
+    check("nothing is left in the queue", [p.name for p in (c.queue / "queue").iterdir()] == [".gate"],
+          list((c.queue / "queue").iterdir()))
+
+    c = Case("replaced-waiting")
+    holder = c.start("a", c.job("a"))
+    c.seen("start a")
+    argv = c.job("b")
+    old = c.start("old", argv, CLAUDE_PID="7")
+    end = time.time() + 10
+    while len(tickets(c)) < 2 and time.time() < end:
+        time.sleep(0.05)
+    new = c.start("new", argv, CLAUDE_PID="7")
+    code, out = c.finish(old, limit=10)
+    check("a waiting run is replaced too", code == 6 and "NOT RUN: replaced" in out, (code, out))
+    c.go("a")
+    c.go("b")
+    check("its successor gets the turn", c.finish(new)[0] == 0 and c.finish(holder)[0] == 0, c.text(new))
+
+
 try:
-    for part in (basics, settings, turns, two_places, killed_holder, never_a_turn, memory, way_back, waiting):
+    for part in (basics, settings, turns, two_places, killed_holder, never_a_turn, memory, way_back, waiting,
+                 replaced):
         part()
 finally:
     for path in releases:
