@@ -779,7 +779,6 @@ check("(m57 c2) the exact number of rows lets it through",
 
 # --- a check that never ran, or a damaged records file, is never a pass ------
 import dc_review  # noqa: E402
-import dc_verify  # noqa: E402
 
 nr_rows = [("m1", "one", "tool.py", "active"), ("m2", "two", "b.py", "pending"),
            ("m3", "three", "c.py", "done")]
