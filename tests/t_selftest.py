@@ -225,5 +225,206 @@ with patch.object(dc_selftest.shutil, 'rmtree', side_effect=simulate_cleanup_fai
 check('non-permission cleanup errors propagate without chmod',
       propagated and not chmod.called and cleanup_file.read_bytes() == b'keep')
 
+# Side by side, proved with stub suites: the real tests/ folder is never run here.
+import _thread
+import contextlib
+import io
+import json
+import threading
+import time
+
+# Waits are on marker files, not the clock: this suite runs under load too.
+STUB_HEAD = """import json, os, subprocess, sys, time
+from pathlib import Path
+out = Path(os.environ["STUB_OUT"])
+name = Path(__file__).stem
+def up(mark):
+    (out / mark).write_text("x")
+def wait_for(mark):
+    end = time.time() + 20
+    while not (out / mark).exists():
+        if time.time() > end:
+            sys.exit(1)
+        time.sleep(0.05)
+up(name + ".up")
+"""
+
+
+def stubs(**bodies):
+    """A throwaway checkout of stub suites. Returns (tests, run root, marker dir)."""
+    base = Path(tempfile.mkdtemp(prefix="dcstub-"))
+    tests, root, out = base / "tests", base / "run", base / "out"
+    for folder in (tests, root, out):
+        folder.mkdir()
+    for name, body in bodies.items():
+        (tests / f"{name}.py").write_text(STUB_HEAD + body, encoding="utf-8")
+    os.environ["STUB_OUT"] = str(out)
+    return tests, root, out
+
+
+def suites(tests, root, jobs, only=None):
+    try:
+        return dc_selftest.run_suites(tests, root, only, jobs)
+    except TypeError as exc:  # no jobs argument at all
+        return [(str(exc), 1, "")], 1
+
+
+def flat(text):
+    return text.strip().replace("\n", " | ")
+
+
+def cli(tests, *argv):
+    """main() over the stubs. Returns (exit code, stdout, stderr)."""
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with patch.object(dc_selftest, "suite_dir", return_value=tests), \
+            patch.object(sys, "argv", ["dc_selftest.py", *argv]), \
+            contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        try:
+            code = dc_selftest.main()
+        except SystemExit as exc:
+            code = exc.code
+        except DcError as exc:
+            code = exc.code
+            print(exc, file=sys.stderr)
+    return code, stdout.getvalue(), stderr.getvalue()
+
+
+SEEN = """json.dump([os.environ["DRAINCLAMP_HOME"], os.environ["DC_FIXTURES"],
+           os.path.isdir(os.environ["DRAINCLAMP_HOME"]),
+           os.path.isfile(os.path.join(os.environ["DC_FIXTURES"], "MANIFEST.txt"))],
+          open(out / (name + ".json"), "w"))
+"""
+tests, root, out = stubs(t_a=SEEN + 'wait_for("t_b.up")\n', t_b=SEEN + 'wait_for("t_a.up")\n')
+results, failed = suites(tests, root, 2)
+check("two suites run at once", failed == 0 and len(results) == 2, str(results))
+seen = [json.loads(p.read_text()) for p in sorted(out.glob("*.json"))]
+for index, label in ((0, "registry home"), (1, "fixtures folder")):
+    paths = [Path(item[index]).resolve() for item in seen]
+    check(f"each suite has its own {label} inside the run folder",
+          len(set(paths)) == 2 and all(root.resolve() in p.parents for p in paths),
+          str(paths))
+check("each home exists and each fixtures folder is materialised",
+      len(seen) == 2 and all(item[2] and item[3] for item in seen))
+
+# t_a finishes last and t_b fails: the report must not follow finishing order.
+tests, root, out = stubs(t_a='wait_for("b.done")\nwait_for("c.done")\n',
+                         t_b='up("b.done")\nprint("FAILURES: [1]")\nsys.exit(1)\n',
+                         t_c='up("c.done")\n')
+code, text, _err = cli(tests, "--jobs", "3")
+lines = [ln.split()[:2] for ln in text.splitlines()[:3]]
+check("results print in name order",
+      lines == [["PASS", "t_a"], ["FAIL", "t_b"], ["PASS", "t_c"]], flat(text))
+check("the RESULT line is unchanged and a failure still fails the run",
+      code == dc_selftest._dcio.EXIT_CHECK_FAILED and "RESULT: FAIL (2/3 suites)" in text,
+      f"rc={code}")
+code, text, _err = cli(tests, "--only", "t_c", "--jobs", "3")
+check("--only still picks suites",
+      code == 0 and "RESULT: PASS (1/1 suites)" in text and "t_a" not in text,
+      flat(text))
+
+# t_z is the largest file, so it takes one of the two first slots.
+tests, root, out = stubs(t_a='wait_for("t_z.up")\n', t_b="",
+                         t_z='sys.exit(1 if (out / "t_b.up").exists() else 0)\n'
+                             + "#" * 4000 + "\n")
+results, failed = suites(tests, root, 2)
+check("the largest suite starts first",
+      failed == 0 and [r[0] for r in results] == ["t_a", "t_b", "t_z"], str(results))
+
+ALONE = """os.close(os.open(out / "busy", os.O_CREAT | os.O_EXCL))
+time.sleep(0.5)
+os.remove(out / "busy")
+"""
+tests, root, out = stubs(t_a=ALONE, t_b=ALONE, t_c=ALONE)
+results, failed = suites(tests, root, 1)
+check("--jobs 1 is a serial run", failed == 0 and len(results) == 3, str(results))
+
+tests, root, out = stubs(t_a="")
+for value in ("0", "9"):
+    code, _text, err = cli(tests, "--jobs", value)
+    check(f"--jobs {value} is refused", code != 0 and "invalid choice" in err,
+          flat(err)[-120:])
+check("a refused run starts no suite", not list(out.iterdir()))
+for cpus, want in ((2, 2), (64, 8), (None, 1)):
+    with patch.object(dc_selftest.os, "cpu_count", return_value=cpus), \
+            patch.object(dc_selftest, "run_suites", return_value=([], 0)) as ran:
+        cli(tests)
+    got = ran.call_args.args[3] if ran.call_args and len(ran.call_args.args) > 3 else None
+    check(f"--jobs defaults to {want} with {cpus} CPUs", got == want, str(got))
+
+# A stopped run. Each long stub and its grandchild write a heartbeat; a process
+# still alive keeps growing its file. Both expire by themselves if left behind.
+BEAT = """import sys, time
+end = time.time() + 30
+while time.time() < end:
+    with open(sys.argv[1], "a") as f:
+        f.write(".")
+    time.sleep(0.1)
+"""
+LONG = f"""subprocess.Popen([sys.executable, "-c", {BEAT!r}, str(out / (name + ".child"))])
+sys.argv = ["", str(out / (name + ".self"))]
+exec({BEAT!r})
+""" + "#" * 4000 + "\n"
+BEATS = ["t_a.child", "t_a.self", "t_b.child", "t_b.self"]
+
+
+def wait_beats(out):
+    end = time.time() + 25
+    while time.time() < end and not all((out / b).exists() for b in BEATS):
+        time.sleep(0.05)
+    return all((out / b).exists() for b in BEATS)
+
+
+def still_beating(out):
+    def sizes():
+        return {b: (out / b).stat().st_size for b in BEATS if (out / b).exists()}
+    time.sleep(0.5)
+    before = sizes()
+    time.sleep(1.5)
+    return [b for b, size in sizes().items() if size != before.get(b)]
+
+
+tests, root, out = stubs(t_a=LONG, t_b=LONG, t_c="")
+armed = threading.Event()
+armed.set()
+
+
+def press_ctrl_c():
+    if wait_beats(out) and armed.is_set():
+        _thread.interrupt_main()
+
+
+presser = threading.Thread(target=press_ctrl_c, daemon=True)
+interrupted = False
+try:
+    presser.start()
+    dc_selftest.run_suites(tests, root, None, 2)
+    armed.clear()
+except KeyboardInterrupt:
+    interrupted = True
+except TypeError:
+    armed.clear()
+check("Ctrl-C comes out of the run", interrupted)
+left = still_beating(out)
+check("Ctrl-C leaves no child process", interrupted and not left, ", ".join(left))
+check("Ctrl-C starts no queued suite", interrupted and not (out / "t_c.up").exists())
+
+
+# A time limit kills the run outright, so none of its own clean-up happens.
+if os.name == "nt":
+    tests, root, out = stubs(t_a=LONG, t_b=LONG)
+    driver = subprocess.Popen(
+        [sys.executable, "-B", "-c",
+         "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+         "import dc_selftest; "
+         "dc_selftest.run_suites(Path(sys.argv[2]), Path(sys.argv[3]), None, 2)",
+         str(SCRIPTS), str(tests), str(root)])
+    started = wait_beats(out)
+    driver.kill()
+    driver.wait(timeout=10)
+    left = still_beating(out)
+    check("a killed run leaves no child process", started and not left, ", ".join(left))
+else:
+    check("a killed run leaves no child process", True, "SKIPPED: Windows job object only")
+
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)
