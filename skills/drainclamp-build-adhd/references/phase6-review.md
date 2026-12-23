@@ -137,7 +137,9 @@ it is `STALE`, and it refuses while findings block or a round is open.
     as they are: `dc_review.py resolve --round R1 --from-transcript <agent id>` (or `--file -`).
     `RESOLVED` → fixed; `NOT-RESOLVED` / `REGRESSION` → reopened, back to step 7. The subagent's own
     note is stored verbatim and the reopened ids are printed. One id by hand still works:
-    `resolve --id r1 --fixed|--reopen --note "<why>"`.
+    `resolve --id r1 --fixed|--reopen --note "<why>"`. Registering the run records the ticketed
+    files as they are, so register it right before you spawn it. If one changed since, `resolve`
+    refuses the fix (`STALE`, exit 5) and records nothing: run scope, then a new re-check.
 13. **Finish.** `dc_review.py finish --round R1` stamps the reviewed files and prints the verdict.
     `REVIEW-PASS` → close the milestone (Gate 4 log line, roadmap `done`, Gate 5).
     `FINDINGS n` → the milestone stays open, and `dc_project.py next` shows it as waiting on the user.

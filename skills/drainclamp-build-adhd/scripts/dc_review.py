@@ -1213,6 +1213,27 @@ def scope_check(root: Path, fix: dict) -> tuple[list[str], list[str]]:
     return modified, [p for p in modified if p not in allowed]
 
 
+def _batches(rnd: dict) -> list[dict]:
+    """The round's fix batches, oldest first, the current one last."""
+    return [b for b in [*(rnd.get("accepted_fix_batches") or []), rnd.get("fix")] if b]
+
+
+def unjudged(root: Path, rnd: dict, fid: str) -> str:
+    """Why a ticket can't be marked fixed: its files aren't what the re-check read. Empty when they are.
+
+    With no re-check on record for these files, only a ticket that changed nothing is refused.
+    """
+    batches = [b for b in _batches(rnd) if fid in (b.get("allow") or {})]
+    paths = {p for b in batches for p in b["allow"][fid]}
+    saw = next((r["saw"] for r in reversed(rnd["runs"]) if isinstance(r.get("saw"), dict)), {})
+    if paths and paths <= set(saw):
+        moved = sorted(p for p in paths if _hash(root, p) != saw[p])
+        return f"{', '.join(moved[:5])} changed since the re-check read it" if moved else ""
+    if paths and not any(paths & set(b.get("modified") or []) for b in batches):
+        return f"its fix changed none of {', '.join(sorted(paths)[:5])}"
+    return ""
+
+
 def record_pins(root: Path) -> dict:
     """Each verify record -> a hash of its entry, pinned at the first ticket."""
     records = dc_verify.load_records(root / _dcio.AGENT_DIR_NAME)
@@ -2311,8 +2332,11 @@ def main() -> int:
                 fix["guard"] = guard_digest(root, rv, records=False)
                 fix["records"] = record_pins(root)
                 fix["records_at"] = dc_verify.load_records(agent)
-            rnd["runs"].append({"role": args.role, "model": _clip(args.model, 40), "at": _now(),
-                                "found": None})
+            run = {"role": args.role, "model": _clip(args.model, 40), "at": _now(), "found": None}
+            if args.role == "recheck":  # its verdict stands only for the content it is given now
+                run["saw"] = {p: _hash(root, p) for b in _batches(rnd)
+                              for paths in (b.get("allow") or {}).values() for p in paths}
+            rnd["runs"].append(run)
             used = sum(1 for r in rnd["runs"] if r["role"] not in UNCAPPED_ROLES)
             out.append(f"REVIEW {args.round} run {used}/{cap}: {args.role} ({args.model})"
                        + (" (outside the cap)" if args.role in UNCAPPED_ROLES else ""))
@@ -2583,6 +2607,10 @@ def main() -> int:
             if (rnd.get("fix") or {}).get("scope") != "ok":
                 raise DcError(f"round {rnd['id']} has no passing scope check since the fix; "
                               "run dc_review.py scope first")
+            why = unjudged(root, rnd, f["id"])
+            if why:
+                raise DcError(f"STALE: {f['id']}: {why}; nothing recorded. Run scope, then register "
+                              "and run a new re-check, or reopen it", _dcio.EXIT_TIMEOUT)
             f["status"] = "fixed"
             f["fix_note"] = _clip(note, TEXT_CAP["note"])
             f["resolved_at"] = _now()
