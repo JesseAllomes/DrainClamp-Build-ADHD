@@ -1,5 +1,6 @@
 """Advisor gate checks: consult briefs, counsel replies, the trial log, problem triggers and the
 DC:DECISIONS write gate."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import subprocess

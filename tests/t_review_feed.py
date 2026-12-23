@@ -4,6 +4,7 @@ project-board renders the "Adversarial review" section straight from the sidecar
 `review` key, read-only. A renamed field there fails silently in a browser, so the
 shape is pinned here, on the writing side.
 """
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import subprocess

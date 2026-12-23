@@ -10,6 +10,7 @@ thing or no agent at all.
 These checks are about arrangement, not content. Every other suite runs the
 scripts; this one asserts the tree those scripts are reached through.
 """
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import re
@@ -184,10 +185,10 @@ for forbidden in ("requirements.txt", "pyproject.toml", "setup.py"):
     check(f"no {forbidden} (scripts are stdlib-only)", forbidden not in TRACKED)
 
 # A suite run on its own must not register its temp repos in the user's real
-# registry; dc_selftest isolates it, but a standalone run only has this line.
+# registry or touch the real home; a standalone run only has the guard for that.
 leaky = [p.name for p in sorted((ROOT / "tests").glob("t_*.py"))
-         if "DRAINCLAMP_HOME" not in p.read_text(encoding="utf-8")]
-check("every suite isolates the project registry", not leaky, ", ".join(leaky))
+         if "import home_guard" not in p.read_text(encoding="utf-8")]
+check("every suite runs in a throwaway home", not leaky, ", ".join(leaky))
 
 print()
 print(f"FAILURES: {fails if fails else 'none'}")

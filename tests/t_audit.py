@@ -4,6 +4,7 @@ The freshness test is the whole value of the cache, so most of this file is
 about what must invalidate it. HEAD plus a TTL would pass a naive test while
 missing every uncommitted edit — which is the state a working session lives in.
 """
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import subprocess

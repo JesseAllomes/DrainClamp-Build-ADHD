@@ -3,6 +3,7 @@
 Exercises the mechanical half (scripts, state, verdicts). The behavioural half
 (model compliance with SKILL.md) is the separate fresh-session trial.
 """
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import subprocess

@@ -11,6 +11,7 @@ So these checks derive the expected name from the directory and assert that
 everything else already agrees. They are deliberately name-agnostic -- this
 file is identical in the baseline and in any fork of it.
 """
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import re

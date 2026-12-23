@@ -1,4 +1,5 @@
 """dc_map.py checks (skeleton step 4): ast mapping, cache reuse, verdicts."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import os
 import subprocess
 import sys

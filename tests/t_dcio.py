@@ -1,4 +1,5 @@
 """Windows lock + atomic write checks for _dcio.py (skeleton step 2)."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import signal

@@ -9,6 +9,7 @@ The column is optional. The row parser already tolerated extra cells and
 ignored them, so a four-column table means exactly what it always did and no
 state file needs migrating.
 """
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import os
 import subprocess
 import sys
