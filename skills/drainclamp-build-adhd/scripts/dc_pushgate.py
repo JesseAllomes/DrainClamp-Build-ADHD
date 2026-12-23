@@ -195,11 +195,53 @@ def status(root: Path | None, home: str | None) -> tuple[bool, list[str]]:
     return ok, lines
 
 
+def sibling_dirs(top: Path) -> list[str]:
+    """The folders of the HEAD tree that are projects, as `_dcio.project_root` tells them.
+
+    One git call and no walk, so submodules, nested worktrees and untracked folders are left
+    out. It raises when git gives no answer: an empty list would read as "no siblings".
+    """
+    proc = subprocess.run(["git", "ls-tree", "-r", "-d", "-z", "HEAD"], cwd=top,
+                          capture_output=True, timeout=GIT_TIMEOUT)
+    if proc.returncode != 0:
+        raise DcError("git ls-tree failed")
+    found = []
+    for entry in proc.stdout.split(b"\0"):
+        meta, _, raw = entry.partition(b"\t")
+        if meta.split()[1:2] != [b"tree"]:
+            continue  # a submodule is listed too, as a commit
+        rel = os.fsdecode(raw)
+        folder = top / rel
+        if ((folder / _dcio.PROJECT_MARKER).is_file()
+                or (folder / _dcio.AGENT_DIR_NAME / _dcio.STATE_NAME).is_file()):
+            found.append(rel)
+    return found
+
+
+def _shown(rel: str) -> str:
+    """A folder name is repository data: one short printable line, quoted when it has spaces."""
+    name = _dcio.collapse(rel.encode("utf-8", "replace").decode("utf-8"), 120)
+    return f'"{name}"' if " " in name else name
+
+
+def sibling_hold(top: Path, record_hold) -> str:
+    """The hold of the other projects a push of this branch publishes, "" when none holds."""
+    held = [(rel, hold) for rel in sibling_dirs(top) if (hold := record_hold(top / rel))]
+    if not held:
+        return ""
+    first, why = _shown(held[0][0]), held[0][1]
+    if len(held) == 1:
+        return f"sibling project {first}: {why} with --root {first}"
+    names = ", ".join(_shown(rel) for rel, _ in held[:3])
+    more = f" and {len(held) - 3} more" if len(held) > 3 else ""
+    return f"sibling projects {names}{more}; for {first}: {why} with --root {first}"
+
+
 def check(root: Path, home: str | None, project: Path | None = None) -> tuple[int, list[str]]:
     """Gate P: scan what pushing the current branch would publish.
 
-    The check records hold it too: the repository's and, in a group repo, those of the
-    `project` folder asked about. It runs no checks itself.
+    The check records hold it too: those of the `project` folder asked about, then the
+    repository's, then those of every other project in HEAD. It runs no checks itself.
     """
     head = _git("rev-parse", "HEAD", cwd=root)
     if not head:
@@ -228,7 +270,8 @@ def check(root: Path, home: str | None, project: Path | None = None) -> tuple[in
         out.append(f"WARN: the drift check timed out after {DRIFT_TIMEOUT}s")
     try:
         import dc_verify  # here only: the git hook's copy of these scripts has no dc_verify
-        hold = dc_verify.record_hold(project or root) or dc_verify.record_hold(root)
+        hold = (dc_verify.record_hold(project or root) or dc_verify.record_hold(root)
+                or sibling_hold(root, dc_verify.record_hold))
     except Exception as exc:  # no answer is not a yes
         hold = f"the check records could not be read: {type(exc).__name__}"
     verdict = push_verdict(scan_rc, gate_lines, hold)

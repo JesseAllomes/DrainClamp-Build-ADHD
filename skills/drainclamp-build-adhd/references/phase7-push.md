@@ -21,6 +21,9 @@ commit messages, added file names, Office text; unreadable binaries refused), pr
 status and any pii-redact drift, and ends with one verdict line. **Push only on `PUSH: go`**
 (exit 0); on `PUSH: hold (<reason>)` tell the user the reason and stop.
 
+In a group repo a push publishes the whole branch, so a sibling project's never-ran check or
+damaged records hold it too. Run that project's tier, then check again.
+
 A local user path (`C:\Users\<name>\`, `/Users/<name>/`, `/home/<name>/`; kind `USERPATH`)
 holds a push to a public remote only; a remote `gh` can't call private counts as public.
 A path that ends at the name counts too (`/home/<name>`), and so does a web route of that shape
@@ -65,6 +68,9 @@ kind) and stop. They decide:
   never got its turn. Run the tier the line names until it gets a result, then check again.
 - `PUSH: hold (DAMAGED RECORDS: .agent/verify-records.json <what>; move that file away, then run
   the tier again)`: move the file, don't delete it, run the tier, then check again.
+- `PUSH: hold (sibling project <path>: <NOT RUN or DAMAGED RECORDS line> with --root <path>)`:
+  as above, for that project; run its tier with that `--root`. Several are listed up to three,
+  then counted.
 - `PUSH: hold (the check records could not be read: <error type>)`: report the error type. Nothing
   says the checks passed; fix what stops the read, then check again.
 - A `WARN: pii-redact ... changed since the port` line never holds a push; tell the user the
