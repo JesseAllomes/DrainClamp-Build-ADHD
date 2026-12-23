@@ -395,7 +395,7 @@ covered (a repo with its own `core.hooksPath` is not); `uninstall` puts git back
 ## Tests
 
 ```powershell
-py -3 -B skills/drainclamp-build-adhd/scripts/dc_selftest.py               # the whole matrix
+py -3 -B skills/drainclamp-build-adhd/scripts/dc_selftest.py               # the whole matrix, up to 8 suites at once (--jobs 1: one by one)
 py -3 -B skills/drainclamp-build-adhd/scripts/dc_selftest.py --materialise # fixtures only
 ```
 

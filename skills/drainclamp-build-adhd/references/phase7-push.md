@@ -48,8 +48,12 @@ kind) and stop. They decide:
 - `PUSH: go (manual pushes from this repo are not covered by the hook)` — the repo has its own
   `core.hooksPath` (husky and similar). Push, and tell the user once.
 - `PUSH: hold (PII found ...)` — see "On a refusal".
-- `PUSH: hold (push gate not installed ...)` or `(installed scanner is out of date ...)` — the
-  user runs `dc_pushgate.py install` (a global git config change is theirs to approve).
+- `PUSH: hold (push gate not installed ...)` — the user runs `dc_pushgate.py install` (a global
+  git config change is theirs to approve).
+- `PUSH: hold (installed scanner differs from this plugin ...)` — the user installs from the
+  installed plugin. From a source checkout ahead of the release, don't install from it (that puts
+  unreleased code in front of every repository's push): run the installed plugin's
+  `dc_pushgate.py --root <repo> check` instead.
 - `PUSH: hold (the scanner failed ...)` — report the error; nothing was checked.
 - A `WARN: pii-redact ... changed since the port` line never holds a push; tell the user the
   detectors need porting again (`dc_pii.py drift`).

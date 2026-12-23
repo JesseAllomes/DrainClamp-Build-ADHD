@@ -184,15 +184,20 @@ def _filtered(root: Path, rels: list[str]) -> set:
 
 
 def _git_stamps(root: Path, paths: list[str]) -> dict:
-    """`git:<object id>` for each path whose index version is LF text; others are left out."""
-    listing = _git(root, "ls-files", "--eol", "-z") or ""
+    """`git:<object id>` for each path whose index version is LF text, or that is untracked and
+    holds plain LF text; others, ignored files among them, are left out.
+    """
+    listing = _git(root, "ls-files", "--eol", "-z", "--cached", "--others", "--exclude-standard") or ""
     eols: dict = {}
     for record in listing.split("\0"):
         info, tab, rel = record.partition("\t")
         if tab:
-            eols.setdefault(rel, set()).add((info.split() or [""])[0])
+            words = info.split()
+            # An untracked file has no index end of line ("i/"): git's reading of the working
+            # file stands in. "w/lf" is at least one LF and no CR or NUL.
+            eols.setdefault(rel, set()).add(words[1] if words[0] == "i/" else words[0])
     # One missing file aborts the whole batch, and a newline or leading quote changes how it is read.
-    eligible = [p for p in paths if eols.get(p) == {"i/lf"} and "\n" not in p and not p.startswith('"')
+    eligible = [p for p in paths if eols.get(p) in ({"i/lf"}, {"w/lf"}) and "\n" not in p and not p.startswith('"')
                 and (root / p).is_file() and not (root / p).is_symlink()]
     if eligible:
         filtered = _filtered(root, eligible)
@@ -1245,7 +1250,8 @@ def guard_digest(root: Path, rv: dict, records: bool = True) -> str:
     """What a fixer must never change: review decisions and config, state, charter, verify records.
 
     The change set leaves out .agent/, so these are pinned at the first ticket and compared
-    at scope. Ticket text is left out: storing a ticket is the orchestrator's own write.
+    at scope; `resolve` moves a pin that still matched over its own write. Ticket text is left
+    out: storing a ticket is the orchestrator's own write.
     Verify records are pinned per entry (record_pins) for tickets stored since 1.9.0;
     `records` keeps the whole-file pin for a fix begun before that.
     """
@@ -2510,6 +2516,11 @@ def main() -> int:
             if not fix or not fix.get("allow"):
                 raise DcError(f"round {args.round} has no fix tickets")
             modified, breach = scope_check(root, fix)
+            judged = fix.get("judged")
+            if isinstance(judged, dict):  # a verdict stands only for the content it was given on
+                now = {p: _hash(root, p) for p in modified}
+                breach = breach + [f"{p} (changed after the re-check)"
+                                   for p in sorted({*judged, *now}) if judged.get(p) != now.get(p) and p not in breach]
             pinned = isinstance(fix.get("records"), dict)
             if fix.get("guard") and guard_digest(root, rv, records=not pinned) != fix["guard"]:
                 breach = breach + [".agent/ (review findings or config, state, charter or verify records)"]
@@ -2607,7 +2618,21 @@ def main() -> int:
                     fix(rv, f, note)
                 else:
                     reopen(f, note, "")  # the re-checker's own words, verbatim
-        change(apply_resolve)
+
+        def repin_resolve(rv: dict) -> None:
+            # Resolve changes status and resolved_at, which the guard covers. Re-pin only the
+            # guards that match before that write, so anyone else's edit stays a breach.
+            def digest(pin: dict) -> str:
+                return guard_digest(root, rv, records=not isinstance(pin.get("records"), dict))
+
+            held = [pin for r in rv["rounds"] if not (r.get("finished") or r.get("aborted"))
+                    for pin in [r.get("fix") or {}]
+                    if pin.get("scope") == "ok" and pin.get("guard") and digest(pin) == pin["guard"]]
+            apply_resolve(rv)
+            for pin in held:
+                pin["guard"] = digest(pin)
+                pin["judged"] = dict(pin.get("checked_hashes") or {})  # what the verdict was about
+        change(repin_resolve)
         if batch:
             fixed = [ln.split()[1] for ln in out]
             print(f"REVIEW {args.round} re-check: {len(fixed)} fixed, {len(reopened)} reopened"

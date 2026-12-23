@@ -15,7 +15,9 @@ dedupe, suppression, agent cap, fixer scope, verdict. Run it, never re-implement
 The mode is enforced, not advisory: `dc_state.py --set ROADMAP` refuses to mark a row `done` while
 findings block it (exit 2), when no finished round covers it (`NOT-RUN`, exit 6), or when its files
 changed after the review (`STALE`, exit 5). Git rewriting the line endings of a tracked file stored
-with LF is not a change; any other file is compared byte for byte. Turning review on is the user's call:
+with LF is not a change, also when the file was untracked plain LF text at review and committed since;
+any other change is compared byte for byte, a CRLF rewrite of a still untracked file included.
+Turning review on is the user's call:
 `dc_review.py config --mode final --depth quick` (one quick review per release) or `--mode milestone`.
 
 **Skipping a small release** is also the user's call, never yours: offer it, and on the user's word run
@@ -127,7 +129,9 @@ it is `STALE`, and it refuses while findings block or a round is open.
     user the stray files. Never revert them yourself, because they may hold the user's own work. Then
     `dc_verify.py --tier fast`. Scope also watches gitignored files (build and test caches excepted)
     and each verify record; a record a real `dc_verify.py` run wrote for the current tree passes, so
-    scope can be re-run after the tests.
+    scope can be re-run after the tests, and after `resolve` while the fixed files are as the
+    re-check saw them. Between ticket and finish, write nothing
+    else to `.agent/`: a decision or state change after the fixer is a `SCOPE-BREACH`.
 12. **Re-check.** Register `recheck`, spawn `dca-refuter` with
     `Re-check mode. Tickets: .agent/review/R1/tickets.md. Ids: r1 r3.` Then feed its JSON lines in
     as they are: `dc_review.py resolve --round R1 --from-transcript <agent id>` (or `--file -`).

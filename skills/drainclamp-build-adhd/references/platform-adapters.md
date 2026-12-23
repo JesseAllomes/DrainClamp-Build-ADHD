@@ -107,6 +107,8 @@ Each lead is its own Claude Code session in a named Windows Terminal tab. Only t
 - **Held-back branch.** For a branch rightly not pushed, `next` and `end` take
   `--accept-unpushed BRANCH` (repeatable). It is printed and kept on the record. Uncommitted files
   are always refused.
+- **No id.** After an unknown start, a running session is cleared by hand: open it (`claude agents`
+  shows it), check its work is saved, stop it, then `forget`.
 - **Low memory.** Under 1.5 GB it prints the figure and does not start. `--low-memory-ok`
   overrides.
 - **Untrusted folder.** It names the folder and prints the command that opens a tab there. The user

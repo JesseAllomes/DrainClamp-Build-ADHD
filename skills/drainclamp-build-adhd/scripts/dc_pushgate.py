@@ -160,6 +160,13 @@ def uninstall(home: str | None) -> list[str]:
     return lines
 
 
+# The check also runs from a source checkout, whose scripts may be ahead of the release: installing
+# from there would put unreleased code in front of every repository's push.
+WHERE_TO_INSTALL = ("run dc_pushgate.py install from the installed plugin. From a source checkout "
+                    "ahead of the release, don't install from it: run the installed plugin's "
+                    "dc_pushgate.py --root <repo> check instead")
+
+
 def status(root: Path | None, home: str | None) -> tuple[bool, list[str]]:
     hooks, gate = hooks_dir(home), gate_dir(home)
     if not (hooks / "pre-push").is_file():
@@ -176,7 +183,7 @@ def status(root: Path | None, home: str | None) -> tuple[bool, list[str]]:
     if stale:
         ok = False
         lines.append(f"PUSH GATE: installed scanner differs from this plugin ({', '.join(stale)}); "
-                     "rerun dc_pushgate.py install.")
+                     f"{WHERE_TO_INSTALL}.")
     if ok:
         lines.append("PUSH GATE: active.")
     return ok, lines
@@ -224,7 +231,7 @@ def push_verdict(scan_rc: int, gate_lines: list[str]) -> str:
     if "not installed" in text:
         return "PUSH: hold (push gate not installed: the user runs dc_pushgate.py install)"
     if "differs from this plugin" in text:
-        return "PUSH: hold (installed scanner is out of date: rerun dc_pushgate.py install)"
+        return f"PUSH: hold (installed scanner differs from this plugin: {WHERE_TO_INSTALL})"
     if "INACTIVE" in text:
         return "PUSH: go (manual pushes from this repo are not covered by the hook)"
     return "PUSH: go"
