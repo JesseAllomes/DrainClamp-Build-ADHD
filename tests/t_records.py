@@ -11,7 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "drainclamp-build-adhd" / "scripts"
 os.environ.setdefault("DRAINCLAMP_HOME", tempfile.mkdtemp(prefix="dcreg-"))  # never the real registry
@@ -129,6 +129,30 @@ check("a log outside is kept as its file name", got["outside"]["log"] == "out.lo
 check("a typed relative log is kept from the project root", got["typed"]["log"] == "logs/in.log", got["typed"]["log"])
 row = dc_verify.run_entry(entries[0], root, agent)
 check("the failure is still read from a relative log", row.get("fail_key") == "assert 1 == 2", row)
+
+# two different failures in logs outside the project are not the same failure
+keys = []
+for text in ("assert 1 == 2\n", "assert 3 == 4\n", "assert 3 == 4\n"):
+    (outside / "bad.log").write_text(text, encoding="utf-8")
+    record("outside", outside / "bad.log", "fail")
+    keys.append(dc_verify.run_entry(entries[1], root, agent).get("fail_key"))
+check("failures in outside logs are told apart", keys[0] != keys[1] and keys[1] == keys[2], keys)
+check("their text is not kept", "assert" not in json.dumps(records()["outside"]), records()["outside"])
+(root / ".git" / "info" / "exclude").write_text("bad.log\n", encoding="utf-8")  # not part of the tree
+(root / "bad.log").write_text("assert 5 == 6\n", encoding="utf-8")
+row = dc_verify.run_entry(entries[1], root, agent)
+(root / "bad.log").unlink()
+check("a log of the same name in the project is not read for it", row.get("fail_key") == keys[2], row)
+record("outside", outside / "out.log")
+
+# a Windows path in a record read on another system keeps its file name only
+win_log = str(root / "logs" / "in.log") if os.name == "nt" else "D:" + chr(92) + "work" + chr(92) + "in.log"
+real_path, dc_verify.Path = dc_verify.Path, PurePosixPath
+try:
+    kept = dc_verify.stored_log(root, win_log)
+finally:
+    dc_verify.Path = real_path
+check("a Windows log path read elsewhere is kept as its file name", kept == "in.log", kept)
 
 review_block()
 ticket()

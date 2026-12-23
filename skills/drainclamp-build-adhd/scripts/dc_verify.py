@@ -515,8 +515,21 @@ def slim_fix(root: Path, fix: dict) -> None:
     fix["records_at"] = slim
 
 
+def fail_hash(line: str) -> str:
+    """Tells one failure from another without keeping its text, which may name a folder."""
+    return "sha256:" + hashlib.sha256(line.encode("utf-8")).hexdigest()[:12] if line else ""
+
+
+def log_failure(path: Path) -> str:
+    """The first failure line of a log, or "" when it cannot be read."""
+    try:
+        return _dcio.first_failure_line(_dcio.read_text(path) or "")
+    except (OSError, UnicodeError):
+        return ""
+
+
 def save_record(agent: Path, entry_id: str, digest: str, status: str,
-                log: str | None, tree: str | None = None) -> None:
+                log: str | None, tree: str | None = None, fail: str = "") -> None:
     with _dcio.FileLock(agent):
         records = load_records(agent)
         records[entry_id] = {
@@ -525,6 +538,7 @@ def save_record(agent: Path, entry_id: str, digest: str, status: str,
             "status": status,
             "when": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
             "log": log or "",
+            **({"fail": fail} if fail else {}),
         }
         # Every record, so that paths stored by older releases go too.
         records = {k: clean_record(agent.parent, r) for k, r in records.items()}
@@ -713,11 +727,10 @@ def run_entry(entry: dict, root: Path, agent: Path) -> dict:
                            detail=f"host-approved record from {record.get('when', '?')}")
                 if record.get("status") != "pass":
                     # The streak key is the failure, not the time it was recorded.
-                    try:
-                        text = _dcio.read_text(root / record["log"]) if record.get("log") else ""
-                    except (OSError, UnicodeError):
-                        text = ""
-                    row["fail_key"] = _dcio.first_failure_line(text or "") or "host-approved failure"
+                    line = log_failure(root / record["log"]) if record.get("log") else ""
+                    if record.get("fail") and fail_hash(line) != record["fail"]:
+                        line = f"failure {record['fail']}"  # the log was outside, or has changed since
+                    row["fail_key"] = line or "host-approved failure"
                 return row
             row["stale"] = f"record from {record.get('when', '?')} is for a different tree"
         row.update(status=APPROVAL, detail=digest)
@@ -979,7 +992,8 @@ def main() -> int:
         tree = tree_fingerprint(root)
         # A typed relative path is from the current folder; records keep it from the project's.
         log = str(Path(args.log).resolve()) if args.log and Path(args.log).is_file() else args.log
-        save_record(agent, args.record_id, expected, args.status, log, tree)
+        fail = fail_hash(log_failure(Path(log))) if log and args.status == "fail" else ""
+        save_record(agent, args.record_id, expected, args.status, log, tree, fail)
         print(f"RECORDED {args.record_id} {args.status} {expected} tree={tree or 'unknown'}")
         return _dcio.EXIT_OK
 

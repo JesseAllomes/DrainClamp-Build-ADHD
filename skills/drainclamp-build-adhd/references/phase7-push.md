@@ -23,7 +23,9 @@ status and any pii-redact drift, and ends with one verdict line. **Push only on 
 
 A local user path (`C:\Users\<name>\`, `/Users/<name>/`, `/home/<name>/`; kind `USERPATH`)
 holds a push to a public remote only; a remote `gh` can't call private counts as public.
-Removing it in a later commit doesn't clean the history.
+A path that ends at the name counts too (`/home/<name>`), and so does a web route of that shape
+(`/home/<page>`), which needs an allow rule. Removing a path in a later commit doesn't clean the
+history.
 
 ## On a refusal
 

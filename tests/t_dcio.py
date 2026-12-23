@@ -281,7 +281,7 @@ check("a line with a version number does not count",
 # the output pipes
 TREE = (
     "import subprocess, sys\n"
-    "kid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+    "kid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
     "open(sys.argv[1], 'w').write(str(kid.pid))\n"
     "kid.wait()\n")
 repo, pid_file, kid = tmp / "treerepo", tmp / "kid.pid", 0
@@ -309,6 +309,61 @@ finally:
     if kid and _dcio._process_alive(kid):
         os.kill(kid, signal.SIGTERM)
     _dcio._rmtree(scratch)
+
+# 9a. the same when the first process has already exited and only its child holds the pipes
+def gone(pid):
+    end = time.monotonic() + 5
+    while time.monotonic() < end:
+        if not _dcio._process_alive(pid):
+            return True
+        time.sleep(0.1)
+    os.kill(pid, signal.SIGTERM)
+    return False
+
+
+pid_file.unlink()
+started = time.monotonic()
+done = _dcio.run_tree([sys.executable, "-c", TREE.replace("kid.wait()", "print('said')"), str(pid_file)], 4)
+took = time.monotonic() - started
+check("a call whose first process has exited returns at its limit",
+      done.returncode is None and took < 20, f"{took:.1f}s {done}")
+check("the child it left behind is stopped", gone(int(pid_file.read_text())))
+check("what was printed before is kept", done.stdout.strip() == b"said", str(done))
+
+# 9b. an interrupt while waiting stops the tree and comes out
+pid_file.unlink()
+proc = subprocess.Popen([sys.executable, "-c", TREE, str(pid_file)], stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, **_dcio.own_group())
+
+
+def interrupt(*_args, **_kw):
+    for _ in range(200):
+        if pid_file.exists() and pid_file.read_text():
+            break
+        time.sleep(0.05)
+    raise KeyboardInterrupt
+
+
+proc.communicate = interrupt
+try:
+    _dcio.finish_tree(proc, 30)
+    came_out = False
+except KeyboardInterrupt:
+    came_out = True
+check("an interrupt comes out of the wait", came_out)
+check("and stops the process and its child", proc.poll() is not None and gone(int(pid_file.read_text())))
+proc.stdout.close()
+proc.stderr.close()
+
+# 9c. a run that ends in time leaves what it started alone
+pid_file.unlink()
+quiet_kid = TREE.replace("'-c', 'import time; time.sleep(120)']",
+                         "'-c', 'import time; time.sleep(120)'], stdin=subprocess.DEVNULL, "
+                         "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL")
+done = _dcio.run_tree([sys.executable, "-c", quiet_kid.replace("kid.wait()", ""), str(pid_file)], 20)
+kid = int(pid_file.read_text())
+check("a run that ends in time stops nothing", done.returncode == 0 and _dcio._process_alive(kid), str(done))
+os.kill(kid, signal.SIGTERM)
 
 # 10. output over the cap keeps its start and its end, where the failure summary is
 LOUD = ("import sys\n"

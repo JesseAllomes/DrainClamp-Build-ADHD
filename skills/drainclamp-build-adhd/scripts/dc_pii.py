@@ -52,6 +52,7 @@ import sys
 import unicodedata
 import zipfile
 from pathlib import Path
+from urllib.parse import unquote
 
 import _dcio
 import dc_registry
@@ -584,7 +585,8 @@ _USER_PATH = re.compile(
     rf"(?<![A-Za-z])[A-Za-z]:{_SLASH}(?i:users){_SLASH}{_USER}"
     # Git Bash, WSL, macOS and Linux. A host or a variable before the slash makes it a URL or
     # someone else's folder, and `/users/` in lower case is an API path.
-    rf"|(?<![\w.~$%{{}}<>)\]-])(?:(?:/mnt)?/[A-Za-z]/(?i:users)|/Users|/home)/{_USER}(?=/)")
+    rf"|(?<![\w.~$%{{}}<>)\]-])(?:(?:/mnt)?/[A-Za-z]/(?i:users)|/Users|/home)/{_USER}")
+_PLACEHOLDER = re.compile(r"[<>{}%$*?\[^(|+\u2026]")
 _ANY_USER = {"user", "username", "name", "you", "me", "x", "public", "default", "runner"}
 
 
@@ -596,9 +598,11 @@ def user_paths(text: str, allowlist: list[str] | None = None) -> list[dict]:
         name = m.group(g)
         if "<" not in name:
             name = name.split(">")[0]  # a shell prompt: `...\\name> git status`
-        end = m.start(g) + len(name)
+        if _PLACEHOLDER.search(name):
+            name = name.split(" ")[0]  # `...\name or %TEMP%\x`: the words after the name are prose
         name = name.rstrip(".)]}")
-        if not name or name.casefold() in _ANY_USER or re.search(r"[<>{}%$*?\[^(|+\u2026]", name):
+        end = m.start(g) + len(name)
+        if not name or name.casefold() in _ANY_USER or _PLACEHOLDER.search(name):
             continue  # a placeholder or a generic name is nobody's
         value = text[m.start():end]
         if not _allowed(value, "USERPATH", allowlist or []):
@@ -720,12 +724,15 @@ _ATTR_VALUE = re.compile(r'=\s*"([^"]*)"|=\s*\'([^\']*)\'')
 
 
 def _tag_attr_values(xml: str) -> list[str]:
-    """Attribute values that can carry contact details: with "@", or mailto: / tel: links."""
+    """Attribute values that can carry contact details ("@", mailto: / tel: links) or a user path."""
     out = []
     for tag in re.findall(r"<[^>]+>", xml):
         for m in _ATTR_VALUE.finditer(tag):
             v = m.group(1) if m.group(1) is not None else m.group(2)
-            if "@" in v or v.startswith(("mailto:", "tel:")):
+            plain = unquote(v)  # a link to a file writes a space as %20
+            if user_paths(plain):
+                out.append(plain)
+            elif "@" in v or v.startswith(("mailto:", "tel:")):
                 out.append(v)
     return out
 
@@ -1048,7 +1055,9 @@ def cmd_scan(root: Path, args, home: str | None) -> int:
             if sha:
                 scan_text(hits, opts, rules, sha, "(commit message)",
                           list(enumerate(body.split("\n"), 1)))
-    hits = public_hits(root, hits, args.remote or "origin")
+    # Without --remote the commits may be on any of them: one public remote is enough.
+    remotes = [args.remote] if args.remote else git(root, "remote").split() or [None]
+    hits = max((public_hits(root, hits, r) for r in remotes), key=len)
     lines = report(hits, f"DRAINCLAMP PII: {root.name}", None if args.full else REPORT_CAP)
     print("\n".join(lines) if lines else f"DRAINCLAMP PII: {root.name} clean.")
     return _dcio.EXIT_CHECK_FAILED if hits else _dcio.EXIT_OK

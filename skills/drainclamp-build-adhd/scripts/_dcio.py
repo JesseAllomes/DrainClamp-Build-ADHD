@@ -676,14 +676,14 @@ def resolve_cwd(cwd: str | Path | None, root: Path) -> Path:
 
 
 def _terminate_tree(proc: subprocess.Popen) -> None:
-    """Kill the process *and its children*.
+    """Kill the process *and its children*. It was started with `own_group`.
 
     Killing only the parent leaves orphaned test runners and compilers holding
     file handles — which on Windows then blocks the next atomic write.
     """
-    if proc.poll() is not None:
-        return
     if os.name == "nt":
+        if proc.poll() is not None:
+            return  # taskkill finds nothing without the parent; `finish_tree` has a job for that
         try:
             subprocess.run(
                 ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
@@ -693,10 +693,10 @@ def _terminate_tree(proc: subprocess.Popen) -> None:
             pass
     else:
         try:
-            os.killpg(os.getpgid(proc.pid), 15)
+            # The group is there as long as one member is, also after the first process exited.
+            os.killpg(proc.pid, 15)
             time.sleep(0.2)
-            if proc.poll() is None:
-                os.killpg(os.getpgid(proc.pid), 9)
+            os.killpg(proc.pid, 9)
         except (OSError, ProcessLookupError):
             pass
     try:
@@ -716,17 +716,43 @@ def own_group() -> dict:
     return {"start_new_session": True}
 
 
+def _tree_job(proc: subprocess.Popen):
+    """(kill, close) for a Windows job around `proc` and what it starts from now on.
+
+    It reaches a child whose parent has already exited. Closing it stops nothing, so a run
+    that ends in time is left as it is. Elsewhere both do nothing: the group is enough.
+    """
+    if os.name != "nt":
+        return (lambda: None), (lambda: None)
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        return (lambda: None), (lambda: None)
+    kernel.AssignProcessToJobObject(job, int(proc._handle))
+    return (lambda: kernel.TerminateJobObject(job, 1)), (lambda: kernel.CloseHandle(job))
+
+
 def finish_tree(proc: subprocess.Popen, timeout: float,
                 input: bytes | None = None) -> tuple[bytes, bytes, bool]:
     """(stdout, stderr, timed out) of a child started with `own_group`.
 
-    Past the limit, or on an interrupt, the whole process tree is stopped.
+    Past the limit, or on an interrupt, the whole process tree is stopped, also when the
+    first process has exited and something it started still holds the output.
     """
+    kill_job, close_job = _tree_job(proc)
     try:
         out, err = proc.communicate(input, timeout=timeout)
         return out, err, False
     except subprocess.TimeoutExpired:
         _terminate_tree(proc)
+        kill_job()
         try:
             out, err = proc.communicate(timeout=10)
         except (subprocess.TimeoutExpired, ValueError):
@@ -734,7 +760,10 @@ def finish_tree(proc: subprocess.Popen, timeout: float,
         return out, err, True
     except BaseException:
         _terminate_tree(proc)
+        kill_job()
         raise
+    finally:
+        close_job()
 
 
 def run_tree(argv: list[str], timeout: float, input: bytes | None = None,
