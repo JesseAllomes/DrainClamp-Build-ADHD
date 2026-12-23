@@ -472,7 +472,8 @@ def install(prefix, xdist, site="Lib/site-packages", bin_dir="Scripts", venv=Fal
 @contextlib.contextmanager
 def machine(bin_dir, cores=8, userbase=None):
     env = {"PATH": str(bin_dir), "PYTHONUSERBASE": str(userbase or xd / "no-user"),
-           "APPDATA": str(xd / "no-appdata")}
+           "APPDATA": str(xd / "no-appdata"),
+           "PYTHONNOUSERSITE": "", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": ""}
     with patch.dict(os.environ, env), patch.object(dc_verify.os, "cpu_count", return_value=cores):
         yield
 
@@ -627,6 +628,13 @@ install(xd / "off" / "Python312", False)
 with machine(xd, userbase=userbase), patch.dict(os.environ, {"PYTHONNOUSERSITE": "1"}):
     check("PYTHONNOUSERSITE: the per-user folder does not count",
           dc_verify.has_xdist(xd / "off" / "Python312" / "python.exe") is False)
+with patch.dict(os.environ, {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTHONNOUSERSITE": "1"}):
+    with machine(have):
+        check("the caller's own plugin autoload setting does not reach these checks",
+              full_argv(plain)["pytest"] == ["pytest", *SIDE])
+    with machine(xd, userbase=userbase):
+        check("the caller's own user site setting does not reach these checks",
+              dc_verify.has_xdist(xd / "off" / "Python312" / "python.exe") is True)
 with machine(have), patch.object(dc_verify, "has_xdist", side_effect=RuntimeError("no home")):
     check("a lookup that fails gives no advice and no error",
           full_argv(plain)["pytest"] == ["pytest"] and advice(plain, ["pytest"]) == "")
