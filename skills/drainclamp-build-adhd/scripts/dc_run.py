@@ -263,7 +263,7 @@ def is_quick(argv: list[str], cwd: str | Path) -> bool:
         tool, args = args[0], args[1:]
     if tool == "pytest":
         quick = _quick_pytest(args, cwd)
-    elif tool == "selftest":
+    elif tool == "selftest" and args and Path(args[0]).name == "dc_selftest.py":
         quick = _quick_selftest(args[0], args[1:], cwd)
     else:
         quick = _quick_lint(tool, args)

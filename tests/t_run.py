@@ -800,6 +800,7 @@ def quick():
           self_, self_ + ["--only", "t"], self_ + ["--only", "nothing"], self_ + ["--only", "one", "--keep", "-x"]]
     wrong = [a for a in yes if not dc_run.is_quick(a, str(f))]
     check("lint, type checks, up to 2 pytest files and 2 suites are quick", not wrong, wrong)
+    no += [["selftest"], ["selftest", "--only", "t_a"], ["python", "-m", "selftest"], ["pytest"], ["python"]]
     wrong = [a for a in no if dc_run.is_quick(a, str(f))]
     check("everything else is full", not wrong, wrong)
 
