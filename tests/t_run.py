@@ -28,8 +28,11 @@ for name in ("DC_SLOT", "DC_QUEUE_DIR", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID"):
 JOB = tmp / "job.py"
 JOB.write_text("""import os, sys, time
 log, name, limit, release = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4]
+notes = 0
 def note(word):  # one file a note: appends from several processes can overwrite each other on Windows
-    path = os.path.join(log, '%020d-%d' % (time.time_ns(), os.getpid()))
+    global notes
+    notes += 1  # two notes can share one clock tick, and the second would replace the first
+    path = os.path.join(log, '%020d-%d-%d' % (time.time_ns(), os.getpid(), notes))
     with open(path + '.part', 'w') as f:
         f.write(word + ' ' + name)
     os.replace(path + '.part', path)
