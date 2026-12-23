@@ -27,8 +27,10 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 
@@ -293,6 +295,110 @@ def node_test_configured(root: Path) -> bool:
     return bool(declared & {"jest", "vitest", "mocha"})
 
 
+# --------------------------------------------------------------------------
+# pytest-xdist: side by side, only when the entry's own Python has it
+#
+# Folders and files are looked at, nothing is run: the repository is not an
+# authority. "Not found" is the safe answer, because a wrong -n stops pytest.
+# --------------------------------------------------------------------------
+
+MAX_WORKERS = 4
+ADDOPTS_FILES = ("pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml")
+# Options that make a run a part run, or that pytest refuses next to -n.
+_PART_RUN = re.compile(r"-[qvxs]*[km]|--(lf|last-failed|sw|stepwise|pdb)")
+_HAS_N = re.compile(r"-[qvxs]*n|--numprocesses|(-p)?no:xdist")
+# Their value may be a file: it does not name a test.
+_TAKES_FILE = {"-c", "--junitxml", "--junit-xml", "--ignore", "--deselect", "--confcutdir",
+               "--log-file", "--cov-config", "--result-log"}
+
+
+def has_xdist(exe: Path) -> bool | None:
+    """Whether the Python that `exe` belongs to has xdist; None when no pytest is found there."""
+    prefix = exe.parent.parent if exe.parent.name.lower() in ("scripts", "bin") else exe.parent
+    venv = (prefix / "pyvenv.cfg").is_file()
+    user = os.environ.get("PYTHONUSERBASE") or (
+        Path(os.environ.get("APPDATA") or Path.home()) / "Python" if os.name == "nt"
+        else Path.home() / ".local")
+    named = re.match(r"python(\d\.\d+)", exe.name)
+    versions = [named[1]] if named else sorted(
+        d.name[6:] for lib in ("lib", "lib64") for d in (prefix / lib).glob("python3.*"))
+    groups = []  # site folders, one list per Python that `exe` could be
+    for ver in dict.fromkeys(versions):
+        roots = [prefix, prefix / "local"] if prefix.name == "usr" else [prefix]
+        sites = [r / lib / name / kind for r in roots for lib in ("lib", "lib64")
+                 for name in (f"python{ver}", "python3") for kind in ("site-packages", "dist-packages")]
+        if not venv:
+            sites.append(Path(user) / "lib" / f"python{ver}" / "site-packages")
+        groups.append(sites)
+    if not groups:  # Windows
+        sites = [prefix / "Lib" / "site-packages", prefix / "site-packages"]
+        tag = re.fullmatch(r"(?i)python(\d+)", prefix.name)
+        if tag and not venv:
+            sites.append(Path(user) / f"Python{tag[1]}" / "site-packages")
+        groups.append(sites)
+    found = [any((d / "xdist" / "plugin.py").is_file() for d in sites)
+             for sites in groups if any((d / "_pytest").is_dir() for d in sites)]
+    return all(found) if found else None
+
+
+def addopts_has_n(folder: Path) -> bool:
+    """True when the project's own addopts already chooses -n (or switches xdist off)."""
+    for name in ADDOPTS_FILES:
+        text = _dcio.read_text(folder / name) or ""
+        text = re.sub(r"(?m)^[ \t]*[#;].*\n?", "", text)
+        # A list may close at the margin; other values go on in indented lines.
+        for value in re.findall(r"(?m)^[ \t]*addopts[ \t]*[=:][ \t]*"
+                                r"(\[[^\]]*\]|.*(?:\n[ \t]+.*)*)", text):
+            if any(_HAS_N.match(t) for t in re.split(r"[\s\"',\[\]]+", value)):
+                return True
+    return False
+
+
+def full_suite(root: Path, argv: list[str], cwd: str) -> bool:
+    """A pytest run that names no file or test id and filters nothing."""
+    if not _is_pytest(argv):
+        return False
+    args = argv[1:] if exe_name(argv) == "pytest" else argv[3:]
+    return not any(_PART_RUN.match(a) for a in args) and not any(
+        "::" in a or a.endswith(".py") or os.path.isfile(root / cwd / a)
+        for before, a in zip(["", *args], args)
+        if not a.startswith("-") and before not in _TAKES_FILE)
+
+
+def side_by_side(root: Path, argv: list[str], cwd: str) -> tuple[bool, list[str]] | None:
+    """(xdist is there, the argv with -n) for a full pytest run without -n, else None."""
+    workers = min(MAX_WORKERS, os.cpu_count() or 1)
+    if workers < 2 or not full_suite(root, argv, cwd) or any(_HAS_N.match(a) for a in argv[1:]):
+        return None
+    try:
+        workdir = _dcio.resolve_cwd(cwd, root)
+        exe = _resolved_executable(argv[0], workdir)  # the one run_entry would start
+        there = None if exe is None else has_xdist(exe)
+        if there is None or addopts_has_n(root) or addopts_has_n(workdir):
+            return None
+    except (DcError, OSError, UnicodeError):
+        return None
+    dist = [] if any(a.startswith("--dist") for a in argv) else ["--dist", "loadfile"]
+    return there, [*argv, "-n", str(workers), *dist]
+
+
+def xdist_advice(root: Path, entries: list[dict]) -> str:
+    """One line naming the exact change, or "". Advice only: nothing is installed or rewritten.
+
+    The first full-suite pytest entry decides: stored ones come before discovered ones.
+    """
+    entry = next((e for e in entries
+                  if full_suite(root, e["argv"], e.get("cwd", "."))), None)
+    hit = entry and side_by_side(root, entry["argv"], entry.get("cwd", "."))
+    if not hit:
+        return ""
+    there, argv = hit
+    if there:
+        return f"ADVICE: {entry['id']} can run side by side: set its argv to {json.dumps(argv)}"
+    return (f"ADVICE: {entry['id']} could run side by side: install pytest-xdist for the Python "
+            f"that runs it, then set its argv to {json.dumps(argv)}")
+
+
 def discover(root: Path, changed: list[str]) -> list[dict]:
     """Configured runners and check-only refiners, as DC:VERIFY-shaped entries."""
     entries: list[dict] = []
@@ -300,8 +406,9 @@ def discover(root: Path, changed: list[str]) -> list[dict]:
     changed_js = [p for p in changed if p.endswith((".js", ".jsx", ".ts", ".tsx"))]
 
     if pytest_configured(root):
-        entries.append({"id": "pytest", "argv": ["pytest"], "cwd": ".",
-                        "tier": "milestone"})
+        hit = side_by_side(root, ["pytest"], ".")
+        entries.append({"id": "pytest", "argv": hit[1] if hit and hit[0] else ["pytest"],
+                        "cwd": ".", "tier": "milestone"})
         scoped = [p for p in changed_py if "test" in Path(p).name.lower()]
         if scoped:
             entries.append({"id": "pytest-changed", "argv": ["pytest", *scoped],
@@ -875,6 +982,9 @@ def main() -> int:
 
     if args.discover:
         print(json.dumps(discovered, indent=2))
+        advice = xdist_advice(root, discovered)
+        if advice:
+            print(advice, file=sys.stderr)  # stdout stays the JSON people paste
         return _dcio.EXIT_OK
 
     if not args.tier:
@@ -933,6 +1043,9 @@ def main() -> int:
 
     write_log(agent, args.tier, rows, changed, source, notes)
     emit(args.tier, rows, changed, origin, source, notes)
+    advice = xdist_advice(root, entries)  # outside emit: its line caps would drop it
+    if advice:
+        print(advice)
     if any(row["status"] == APPROVAL for row in rows):
         print_approval(rows)
     for line in update_streaks(agent, rows, tree_fingerprint(root)):

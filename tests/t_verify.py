@@ -436,5 +436,220 @@ for write_flag in ('-w', '-w=true'):
     check('gofmt write never executes ' + write_flag,
           write_row['status'] == dc_verify.APPROVAL and not execution.called)
 
+# --- pytest-xdist: side by side only when the entry's own Python has it ------
+import contextlib
+import io
+
+EXE = ".exe" if os.name == "nt" else ""
+SIDE = ["-n", "4", "--dist", "loadfile"]
+xd = Path(tempfile.mkdtemp(prefix="dcxdist-"))
+
+
+def package(site, name):
+    (site / name).mkdir(parents=True, exist_ok=True)
+    (site / name / "plugin.py").write_text("", encoding="utf-8")
+
+
+def program(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def install(prefix, xdist, site="Lib/site-packages", bin_dir="Scripts", venv=False):
+    """A fake Python installation: programs and site folders, nothing that runs."""
+    program(prefix / bin_dir / ("pytest" + EXE))
+    program(prefix / bin_dir / ("python" + EXE))
+    package(prefix / site, "_pytest")
+    if xdist:
+        package(prefix / site, "xdist")
+    if venv:
+        (prefix / "pyvenv.cfg").write_text("home = elsewhere\n", encoding="utf-8")
+    return prefix / bin_dir
+
+
+@contextlib.contextmanager
+def machine(bin_dir, cores=8, userbase=None):
+    env = {"PATH": str(bin_dir), "PYTHONUSERBASE": str(userbase or xd / "no-user"),
+           "APPDATA": str(xd / "no-appdata")}
+    with patch.dict(os.environ, env), patch.object(dc_verify.os, "cpu_count", return_value=cores):
+        yield
+
+
+def project(name, **files):
+    root = xd / name
+    root.mkdir()
+    for rel, text in {"requirements.txt": "pytest\n", **files}.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text, encoding="utf-8")
+    return root
+
+
+def full_argv(root, changed=()):
+    return {e["id"]: e["argv"] for e in dc_verify.discover(root, list(changed))}
+
+
+def advice(root, *argvs):
+    """The advice for these stored entries; with none given, for what discovery finds."""
+    return dc_verify.xdist_advice(root, [
+        {"id": f"e{i}", "argv": a, "cwd": ".", "tier": "milestone"} for i, a in enumerate(argvs)
+    ] or dc_verify.discover(root, []))
+
+
+have = install(xd / "have", True)
+lack = install(xd / "lack", False)
+plain = project("plain", **{"tests/test_a.py": "", "tests/unit/.keep": ""})
+with machine(have):
+    check("xdist there: the full suite is suggested side by side",
+          full_argv(plain)["pytest"] == ["pytest", *SIDE], str(full_argv(plain)))
+    found = full_argv(plain, ["tests/test_a.py"])
+    check("one changed file: pytest-changed never gets -n",
+          found["pytest-changed"] == ["pytest", "tests/test_a.py"] and "-n" in found["pytest"], str(found))
+    check("discovered entries with xdist there need no advice", advice(plain) == "", advice(plain))
+    line = advice(plain, ["pytest", "tests/", "--tb", "short"])
+    check("a stored full suite without -n gets the exact argv",
+          json.dumps(["pytest", "tests/", "--tb", "short", *SIDE]) in line and "\n" not in line, line)
+    line = advice(plain, ["pytest", "--dist", "worksteal"])
+    check("an existing --dist is kept", json.dumps(["pytest", "--dist", "worksteal", "-n", "4"]) in line, line)
+    two = advice(plain, ["pytest"], ["pytest", "tests/"])
+    check("two qualifying entries give one line", two.count("ADVICE:") == 1, two)
+    check("a part run before the full suite does not decide",
+          "e1 " in advice(plain, ["pytest", "-k", "x"], ["pytest"]))
+    check("the first full suite decides: -n 0 silences a later plain pytest",
+          advice(plain, ["pytest", "-n", "0"], ["pytest"]) == "")
+    for flags in (["-n", "4"], ["-n4"], ["-n", "0"], ["-n", "auto"], ["--numprocesses=4"],
+                  ["--numprocesses", "2"], ["-qn2"], ["-p", "no:xdist"]):
+        check("no advice for " + " ".join(flags), advice(plain, ["pytest", *flags]) == "")
+    for part in (["tests/test_a.py"], ["tests/test_a.py::test_x"], ["-k", "x"], ["-kx"], ["-m", "slow"],
+                 ["--lf"], ["--last-failed"], ["-qk", "x"], ["--pdb"]):
+        check("no advice for a part run " + " ".join(part), advice(plain, ["pytest", *part]) == "")
+    check("a directory and an ini file as an option value are still the full suite",
+          advice(plain, ["pytest", "-c", "setup.py", "tests/unit"]) != "")
+    check("the new form passes the allowlist", dc_verify.classify(["pytest", *SIDE])[0] == "pytest")
+    for rc, status in ((0, dc_verify.PASS), (1, dc_verify.FAIL)):
+        with patch.object(dc_verify._dcio, "run_sandboxed",
+                          return_value=_dcio.RunResult(["pytest"], ".", rc, "", "", 0.1)):
+            row = dc_verify.run_entry({"id": "p", "argv": ["pytest", *SIDE], "cwd": ".",
+                                       "tier": "milestone"}, plain, plain / ".agent")
+        check(f"its exit code {rc} is read as before", row["status"] == status, row["status"])
+with machine(have, cores=2):
+    check("two cores give -n 2", full_argv(plain)["pytest"][1:3] == ["-n", "2"])
+for cores in (1, None):
+    with machine(have, cores=cores):
+        check(f"cpu_count {cores}: no -n and no advice",
+              full_argv(plain)["pytest"] == ["pytest"] and advice(plain, ["pytest"]) == "")
+with machine(lack):
+    check("xdist not there: discover suggests plain pytest", full_argv(plain)["pytest"] == ["pytest"])
+    line = advice(plain)
+    check("xdist not there: one install line with the argv to use",
+          "install pytest-xdist" in line and json.dumps(["pytest", *SIDE]) in line and "\n" not in line, line)
+    check("xdist not there and -n 0: no advice", advice(plain, ["pytest", "-n", "0"]) == "")
+    check("the advice names no local folder", str(xd) not in line, line)
+with machine(xd / "nothing"):
+    check("no pytest found: no advice and no -n",
+          advice(plain, ["pytest"]) == "" and full_argv(plain)["pytest"] == ["pytest"])
+
+for number, (name, text) in enumerate((
+        ("pytest.ini", "[pytest]\naddopts = -q -n auto\n"),
+        ("tox.ini", "[pytest]\naddopts =\n    -q\n    -n4\n"),
+        ("setup.cfg", "[tool:pytest]\naddopts = --numprocesses=2\n"),
+        ("pyproject.toml", '[tool.pytest.ini_options]\naddopts = "-ra -n 4"\n'),
+        ("pyproject.toml", '[tool.pytest.ini_options]\naddopts = [\n  "-ra",\n  "-n", "4",\n]\n'))):
+    set_up = project(f"addopts{number}", **{name: text})
+    with machine(have):
+        check(f"-n in addopts ({name} #{number}): plain pytest, no advice",
+              full_argv(set_up)["pytest"] == ["pytest"] and advice(set_up, ["pytest"]) == "")
+    with machine(lack):
+        check(f"-n in addopts ({name} #{number}): no install advice either", advice(set_up) == "")
+quiet = project("addopts-quiet", **{"pytest.ini": "[pytest]\n# addopts = -n 4\naddopts = -q --no-header\n"})
+with machine(have):
+    check("addopts without -n does not silence it", "-n" in full_argv(quiet)["pytest"])
+
+venv_repo = project("venv-repo")
+venv_bin = install(venv_repo / ".venv", True, venv=True)
+with machine(lack):
+    check("xdist only in .venv and the entry runs another Python: no -n",
+          full_argv(venv_repo)["pytest"] == ["pytest"] and "install" in advice(venv_repo, ["pytest"]))
+with machine(venv_bin):
+    check(".venv that pytest resolves into counts", full_argv(venv_repo)["pytest"] == ["pytest", *SIDE])
+own = [str(venv_bin / ("python" + EXE)), "-m", "pytest"]
+with machine(lack):
+    check("an entry that names the .venv Python gets its argv back with -n added",
+          json.dumps([*own, *SIDE]) in advice(venv_repo, own), advice(venv_repo, own))
+
+# layouts, probed on every OS
+for label, site, bin_dir, exe, expect in (
+        ("Linux site-packages", "lib/python3.11/site-packages", "bin", "python3.11", True),
+        ("Linux dist-packages", "lib/python3/dist-packages", "bin", "python3.11", True),
+        ("versioned dist-packages", "lib/python3.11/dist-packages", "bin", "pytest", True),
+        ("Windows user scripts", "site-packages", "Scripts", "pytest", True)):
+    prefix = xd / label.replace(" ", "-")
+    if site.startswith("lib/"):
+        (prefix / "lib" / "python3.11").mkdir(parents=True)
+    package(prefix / site, "_pytest")
+    package(prefix / site, "xdist")
+    with machine(xd):
+        got = dc_verify.has_xdist(program(prefix / bin_dir / exe))
+    check(label + " layout is found", got is expect, str(got))
+mixed = xd / "two-versions"
+for ver, both in (("3.11", True), ("3.12", False)):
+    package(mixed / "lib" / f"python{ver}" / "site-packages", "_pytest")
+    if both:
+        package(mixed / "lib" / f"python{ver}" / "site-packages", "xdist")
+script = program(mixed / "bin" / "pytest")
+with machine(xd):
+    check("two Pythons and no version to pick from: no -n", dc_verify.has_xdist(script) is False)
+    check("the version in the program name picks one",
+          dc_verify.has_xdist(program(mixed / "bin" / "python3.11")) is True)
+for label, base_rel, site in (("Windows", "Python312", "Python312/site-packages"),
+                              ("Linux", "py-linux", "lib/python3.12/site-packages")):
+    userbase = xd / f"user-{label}"
+    package(userbase / site, "xdist")
+    base = xd / base_rel
+    if label == "Windows":
+        install(base, False)
+        exe = base / "python.exe"
+    else:
+        package(base / "lib" / "python3.12" / "site-packages", "_pytest")
+        exe = base / "bin" / "python3.12"
+    with machine(xd, userbase=userbase):
+        check(f"{label} per-user site-packages counts", dc_verify.has_xdist(program(exe)) is True)
+        (base / "pyvenv.cfg").write_text("home = elsewhere\n", encoding="utf-8")
+        check(f"{label} a venv ignores the per-user folder", dc_verify.has_xdist(exe) is False)
+
+
+def run_main(root, *args):
+    out, err = io.StringIO(), io.StringIO()
+    with patch.object(sys, "argv", ["dc_verify.py", "--root", str(root), *args]), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+            patch.object(dc_verify._dcio, "run_sandboxed",
+                         return_value=_dcio.RunResult(["pytest"], ".", 1, "boom", "", 0.1)):
+        rc = dc_verify.main()
+    return rc, out.getvalue(), err.getvalue()
+
+
+# a stored old entry, not a git repository and no roadmap: both existing notes are printed
+old = project("old-entry")
+set_verify(old, [{"id": "suite", "argv": ["pytest"], "cwd": ".", "tier": "milestone"}])
+state = old / ".agent" / _dcio.STATE_NAME
+before_state = state.read_bytes()
+with machine(have):
+    rc, out, _ = run_main(old, "--allow-no-state", "--tier", "milestone")
+    with patch.object(dc_verify, "xdist_advice", return_value=""):
+        silent_rc, silent, _ = run_main(old, "--allow-no-state", "--tier", "milestone")
+advised = [ln for ln in out.splitlines() if ln.startswith("ADVICE:")]
+check("a stored old entry gets one advice line beside two notes",
+      len(advised) == 1 and out.count("NOTE:") == 2 and json.dumps(["pytest", *SIDE]) in out, str(advised))
+check("same verdict and exit code as without the advice",
+      rc == silent_rc == _dcio.EXIT_CHECK_FAILED
+      and [ln for ln in out.splitlines() if ln.startswith("RESULT")]
+      == [ln for ln in silent.splitlines() if ln.startswith("RESULT")], f"{rc} {silent_rc}")
+check("the stored entry is unchanged", state.read_bytes() == before_state)
+with machine(lack):
+    rc, out, err = run_main(plain, "--discover")
+check("--discover stays valid JSON and advises on stderr",
+      rc == 0 and json.loads(out)[0]["argv"] == ["pytest"] and err.count("ADVICE:") == 1, err)
+
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)
