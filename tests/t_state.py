@@ -777,6 +777,124 @@ w = set_rows(rows_all[:2], "--allow-drop", "2")
 check("(m57 c2) the exact number of rows lets it through",
       w.returncode == 0 and "| m4 |" not in state_bytes(kr).decode("utf-8"), w.stderr)
 
+# --- a check that never ran, or a damaged records file, is never a pass ------
+import dc_review  # noqa: E402
+import dc_verify  # noqa: E402
+
+nr_rows = [("m1", "one", "tool.py", "active"), ("m2", "two", "b.py", "pending"),
+           ("m3", "three", "c.py", "done")]
+
+
+def nr_file(rows):
+    return str(roadmap(Path(tempfile.mkdtemp(prefix="dcrm-")), rows))  # outside the tree
+
+
+def nr_repo():
+    d = newrepo()
+    (d / ".gitignore").write_text(".agent/\n", encoding="utf-8")
+    (d / "tool.py").write_text("x = 1\n", encoding="utf-8")
+    run(d, "--set", "ROADMAP", "--file", nr_file(nr_rows))
+    return d
+
+
+def put(d, **found):
+    """Tier records for the current tree: name=(status, step), the steps 2 s apart."""
+    tree, cfg = dc_verify.tree_fingerprint(d), dc_verify.verify_digest(d)
+    data = {f"tier:{t}": {"status": status, "digest": cfg, "tree": None if status == "not-run" else tree,
+                          "when": f"2026-01-01T00:00:{step * 2:02d}+00:00"}
+            for t, (status, step) in found.items()}
+    (d / ".agent" / dc_verify.RECORDS_NAME).write_text(json.dumps(data), encoding="utf-8")
+
+
+def writes(d):
+    done = [("m1", "one", "tool.py", "done"), *nr_rows[1:]]
+    return (("--mark", ("--mark", "m1=done")), ("--close", ("--close", "m1")),
+            ("--set ROADMAP", ("--set", "ROADMAP", "--file", nr_file(done))))
+
+
+def all_hold(label, d, line):
+    for tiers in (("final", "milestone", "fast"), ("final", "milestone")):
+        try:
+            got = dc_review.tier_record(d, tiers)
+        except OSError as exc:
+            got = repr(exc)
+        check(f"{label}: no tier record vouches ({len(tiers)} tiers)", got == (None, line), str(got))
+    p = rv(d, "packet", "--milestone", "m1")
+    check(f"{label}: the packet refuses and says why",
+          p.returncode != 0 and f"REVIEW GATE3-RED: {line}. Nothing reviewed." in p.stdout,
+          p.stdout[-300:] + p.stderr[-300:])
+    for name, args in writes(d):
+        before = state_bytes(d)
+        w = run(d, *args)
+        check(f"{label}: {name} to done is refused and writes nothing",
+              w.returncode != 0 and line in w.stdout + w.stderr and state_bytes(d) == before,
+              (w.stdout + w.stderr)[-300:])
+
+
+damaged = f"DAMAGED RECORDS: .agent/{dc_verify.RECORDS_NAME} "
+way_out = "; move that file away, then run the tier again"
+final_line = "NOT RUN: the final check never ran; run dc_verify.py --tier final again"
+ms_line = "NOT RUN: the milestone check never ran; run dc_verify.py --tier milestone again"
+
+nh = nr_repo()
+(nh / "tool.py").write_text("x = 2\n", encoding="utf-8")
+put(nh, milestone=("pass", 1), final=("not-run", 2))
+all_hold("older pass, then not run", nh, final_line)
+put(nh, milestone=("not-run", 1), fast=("pass", 2))
+all_hold("a lower tier passes later", nh, ms_line)
+
+w = run(nh, "--mark", "m2=active")
+check("under a hold a row may still move to active", w.returncode == 0, w.stderr)
+w = run(nh, "--mark", "m2=pending")
+check("under a hold a row may still move to pending", w.returncode == 0, w.stderr)
+w = run(nh, "--set", "ROADMAP", "--file", nr_file(nr_rows))
+check("under a hold a row already done stays free", w.returncode == 0, w.stderr)
+
+check("review mode on for the hold", rv(nh, "config", "--mode", "milestone").returncode == 0)
+all_hold("review mode on", nh, ms_line)
+check("review mode off again", rv(nh, "config", "--mode", "off").returncode == 0)
+
+records_file = nh / ".agent" / dc_verify.RECORDS_NAME
+records_file.write_text("{", encoding="utf-8")
+all_hold("damaged records file", nh, f"{damaged}is not JSON or UTF-8{way_out}")
+records_file.unlink()
+records_file.mkdir()
+all_hold("unopenable records file", nh, f"{damaged}can't be opened{way_out}")
+records_file.rmdir()
+
+put(nh, milestone=("not-run", 1), final=("not-run", 2))
+sk = rv(nh, "skip", "--milestone", "m1", "--reason", "small")
+rounds = json.loads((nh / ".agent" / "drainclamp-project.json").read_text(encoding="utf-8"))["review"]["rounds"]
+check("a skip under a hold is recorded as not checked",
+      sk.returncode == 0 and rounds[-1]["gate3"] == "not checked", sk.stdout + sk.stderr)
+p = rv(nh, "packet", "--milestone", "m1", "--no-gate3", "the user's reason")
+check("--no-gate3 still builds the packet, marked skipped",
+      p.returncode == 0 and "GATE3-RED" not in p.stdout, p.stdout[-300:] + p.stderr[-300:])
+
+# after a real pass every reader goes on; with no records file they behave as before
+for label, recs in (("after a real pass", {"milestone": ("not-run", 1), "final": ("pass", 2)}),
+                    ("no records file", None)):
+    for name, args in (("--mark", 0), ("--close", 1), ("--set ROADMAP", 2)):
+        d = nr_repo()
+        (d / "tool.py").write_text("x = 2\n", encoding="utf-8")
+        if recs:
+            put(d, **recs)
+        w = run(d, *writes(d)[args][1])
+        check(f"{label}: {name} to done goes on",
+              w.returncode == 0 and "| m1 | one | tool.py | done |" in state_bytes(d).decode("utf-8"),
+              (w.stdout + w.stderr)[-300:])
+    got = dc_review.tier_record(d)
+    p = rv(d, "packet", "--milestone", "m1")
+    if recs:
+        check(f"{label}: the final record vouches", (got[0] or "").startswith("final PASS "), str(got))
+        check(f"{label}: the packet goes on", p.returncode == 0 and "GATE3-RED" not in p.stdout,
+              p.stdout[-300:] + p.stderr[-300:])
+    else:
+        check(f"{label}: tier_record says no record", got == (None, "no record"), str(got))
+        check(f"{label}: the packet says what it said before",
+              "REVIEW GATE3-RED: no passing `dc_verify.py --tier milestone`" in p.stdout,
+              p.stdout[-300:] + p.stderr[-300:])
+
 print()
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)
