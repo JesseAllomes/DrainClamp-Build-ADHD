@@ -695,14 +695,15 @@ check("end: no lead left, presence released, entry in ended",
 root, hand, fake = setup()
 seen = {}
 fake.launches.append((ran(OK_NEW), [
-    lambda: seen.update(lead(root)) or row(NEW, cwd=root, sessionId="new-full")]))
+    lambda: seen.update(lead(root), presence=presence(root)) or row(NEW, cwd=root, sessionId="new-full")]))
 code, out = nxt(hand)
 entry = lead(root) or {}
 check("next: stopped, then a new id under the same name",
       code == 0 and fake.stops() == [[CLAUDE, "stop", SID]] and entry.get("id") == NEW
       and entry.get("name") == "alpha" and entry.get("coordinator") == "boss" and entry.get("model") == "opus"
       and entry.get("note") == str(hand) and "status" not in entry, (code, out, entry))
-check("next: the place is reserved while starting", seen.get("status") == "starting", seen)
+check("next: the place is reserved and presence released while starting",
+      seen.get("status") == "starting" and seen.get("presence") is None, seen)
 check("next: old entry in ended, presence with the new lead",
       dc_swarm.load_record()["ended"][-1]["id"] == SID and presence(root)["session"] == "alpha", out)
 

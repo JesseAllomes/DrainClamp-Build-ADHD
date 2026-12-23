@@ -8,7 +8,7 @@
 
 `next` checks that the lead's work is saved, stops it and starts a fresh one
 with the same name; `end` only checks and stops. A lock file per lead keeps two
-of them apart; a crashed run's lock clears itself.
+of them apart; a crashed run's lock clears itself after 5 minutes.
 
 Claude and Windows Terminal get argument lists, never a shell. The record of
 leads is `~/.drainclamp/swarm.json`. Nothing here writes a trust setting, and
@@ -685,7 +685,7 @@ def lead_lock(name: str):
         lock.acquire()
     except DcError:
         raise DcError(f"another next, end or forget is working on {name}; nothing was stopped. "
-                      "After a crash this clears by itself within a few minutes.",
+                      f"After a crash it clears by itself in 5 minutes; if not, delete {lock.path}",
                       _dcio.EXIT_CHECK_FAILED) from None
     try:
         yield
@@ -722,8 +722,9 @@ def _inside(cwd, root: Path) -> bool:
     if not cwd:
         return False
     here = Path(dc_registry._key(Path(cwd).resolve()))
+    inside = {here, *here.parents}
     trees, _ = worktrees(_dcio.repo_root(root))
-    return any(here.is_relative_to(dc_registry._key(t.path.resolve())) for t in trees)
+    return any(Path(dc_registry._key(t.path.resolve())) in inside for t in trees)
 
 
 def row_problems(entry: dict, rows: list[dict], root: Path) -> tuple[list[str], bool]:
@@ -804,7 +805,7 @@ def push_problems(root: Path, base: dict, now: dict, accept: list[str]) -> tuple
         print("no remote: the push was not checked")
         return found, []
     new = set(now.get("unpushed", [])) - set(base.get("unpushed", []))
-    held = holders(root, new)
+    held = holders(root, new) if new else {}
     accepted, left = [], set(new)
     for name in names:
         commits = held.get(name) or set()
