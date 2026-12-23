@@ -9,6 +9,10 @@ Two jobs:
    untracked file, an empty roadmap, and duplicate symbol names.
 2. With no arguments it runs every `tests/t_*.py` suite, `--jobs` at a time,
    each with its own fixtures in a temporary directory, aggregating the results.
+   That run goes through `dc_run`: it takes its turn in the queue, ends everything
+   it started, counts the processes, and reuses an identical full pass unless
+   `--final` is given or the plugin version differs from the default branch.
+   `"classic": true` in `run.json` runs it without any of that.
 
 Fixtures are generated, never hand-edited: a suite that needs a new shape adds
 it here so every suite sees the same tree. Anything the platform refuses to
@@ -20,6 +24,9 @@ like a passing test is the failure this avoids.
 from __future__ import annotations
 
 import argparse
+import atexit
+import hashlib
+import json
 import os
 import shutil
 import stat
@@ -27,17 +34,25 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 import _dcio
 import dc_map
+import dc_reuse
+import dc_run
 from _dcio import DcError
 
 FIXTURE_SCHEMA = 1
 MANIFEST_NAME = "MANIFEST.txt"
 MAX_JOBS = 8
 SUITE_TIMEOUT = 20 * 60  # seconds for one suite; the slowest takes minutes on a busy PC
+RUN_TIMEOUT = 2 * 60 * 60  # seconds for a whole queued run, the wait outside it
+MAX_WAIT = dc_run.DEFAULT_MAX_WAIT
+CHILD_ENV = "DC_SELFTEST_CHILD"  # set on the run that has its turn and runs the suites
+FAILS = "selftest-fails.json"  # the suites that failed last, beside the queue
+SLOWEST = 5
 
 # --------------------------------------------------------------------------
 # Fixture bodies
@@ -217,6 +232,32 @@ def link_dir(link: Path, target: Path) -> str:
 # Materialisation
 # --------------------------------------------------------------------------
 
+_repo_lock = threading.Lock()
+_repo_built: tuple[Path, str] | None = None
+
+
+def fixture_repo() -> tuple[Path, str]:
+    """(the committed fixture repository, its HEAD), built once per process and then copied."""
+    global _repo_built
+    with _repo_lock:  # suites start side by side
+        if _repo_built is None:
+            base = Path(tempfile.mkdtemp(prefix="dcfixrepo-"))
+            atexit.register(_dcio._rmtree, base)
+            repo = base / "repo_calc"
+            write(repo / "src" / "calc.py", CALC_PY)
+            write(repo / "tests" / "test_calc.py", TEST_CALC_PY)
+            write(repo / "pyproject.toml", PYPROJECT_TOML)
+            git(repo, "init", "-q")
+            git(repo, "config", "user.email", FIXTURE_EMAIL)
+            git(repo, "config", "user.name", FIXTURE_IDENTITY)
+            # A host with core.autocrlf=true would rewrite these LF blobs on the way in
+            # and change every object id with them.
+            git(repo, "config", "core.autocrlf", "false")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", "fixture: initial")
+            _repo_built = repo, git(repo, "rev-parse", "HEAD").stdout.strip()
+    return _repo_built
+
 
 def materialise(dest: Path, *, clean: bool = True) -> dict:
     """Write every fixture family under `dest`. Returns the manifest."""
@@ -300,18 +341,9 @@ def materialise(dest: Path, *, clean: bool = True) -> dict:
 
     # A real git repository: committed tree plus one untracked file.
     repo = dest / "repo_calc"
-    write(repo / "src" / "calc.py", CALC_PY)
-    write(repo / "tests" / "test_calc.py", TEST_CALC_PY)
-    write(repo / "pyproject.toml", PYPROJECT_TOML)
-    git(repo, "init", "-q")
-    git(repo, "config", "user.email", FIXTURE_EMAIL)
-    git(repo, "config", "user.name", FIXTURE_IDENTITY)
-    # A host with core.autocrlf=true would rewrite these LF blobs on the way in
-    # and change every object id with them.
-    git(repo, "config", "core.autocrlf", "false")
-    git(repo, "add", "-A")
-    git(repo, "commit", "-qm", "fixture: initial")
-    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+    template, head = fixture_repo()
+    keep = shutil.ignore_patterns(".git") if (repo / ".git").exists() else None
+    shutil.copytree(template, repo, ignore=keep, dirs_exist_ok=True)
     if not head:
         notes.append("git fixture SKIPPED: git unavailable or commit refused")
     write(repo / "notes_untracked.py", "def untracked_entry():\n    return 1\n")
@@ -364,10 +396,19 @@ def child_job():
 
     Windows closes it for us if this run is killed outright (a time limit), when
     no clean-up of ours runs. It also reaches a grandchild whose parent is gone.
-    Elsewhere both do nothing.
+    Elsewhere a suite has its own group, out of reach of whoever ends this run, so
+    each gets a watchdog that kills its group once this process is gone.
     """
     if os.name != "nt":
-        return (lambda proc: None), (lambda: None)
+        dogs: list = []
+
+        def end() -> None:
+            while dogs:
+                pid, pipe = dogs.pop()
+                os.close(pipe)
+                os.waitpid(pid, 0)
+
+        return (lambda proc: dogs.append(dc_run._watchdog(proc.pid))), end
     import ctypes
     from ctypes import wintypes
 
@@ -403,12 +444,15 @@ def child_job():
     return (lambda proc: kernel.AssignProcessToJobObject(job, int(proc._handle))), close
 
 
-def run_suites(tests: Path, root: Path, only: str | None,
-               jobs: int) -> tuple[list[tuple[str, int, str]], int]:
+def run_suites(tests: Path, root: Path, only: str | None, jobs: int, *,
+               first: set[str] = frozenset(), stop_first: bool = False,
+               times: dict | None = None) -> tuple[list[tuple[str, int | None, str]], int]:
     """Run each `t_*.py`, `jobs` at a time. Returns ([(name, rc, tail)], failed count).
 
     Each suite gets `root/<name>/`: its own fixtures and registry, since two
     suites writing into one fixture repository break each other.
+    Suites named in `first` start first. With `stop_first` no suite starts after a
+    failure, and one that did not start has the code None.
     """
     env = dict(os.environ)
     # The fixtures include a Unicode filename, and a suite that prints it must
@@ -416,14 +460,27 @@ def run_suites(tests: Path, root: Path, only: str | None,
     # same discipline the sandbox uses.
     env["PYTHONIOENCODING"] = "utf-8"
     env.pop("CLAUDE_PID", None)  # suites never write a resume marker for this session
+    env.pop(CHILD_ENV, None)  # a selftest a suite starts takes its own turn
     scripts = sorted(s for s in tests.glob("t_*.py") if not only or only in s.stem)
 
     lock = threading.Lock()
     live: set[subprocess.Popen] = set()
     stopped = False
+    halted = threading.Event()  # a failure with `stop_first`
     join_job, close_job = child_job()
 
-    def run_one(script: Path) -> tuple[str, int, str]:
+    def run_one(script: Path) -> tuple[str, int | None, str]:
+        if halted.is_set():
+            return script.stem, None, ""
+        started = time.monotonic()
+        row = run_suite(script)
+        if times is not None:
+            times[script.stem] = time.monotonic() - started
+        if stop_first and row[1] not in (0, None):
+            halted.set()
+        return row
+
+    def run_suite(script: Path) -> tuple[str, int | None, str]:
         home = root / script.stem / "registry-home"
         fixtures = root / script.stem / "fixtures"
         materialise(fixtures)
@@ -435,6 +492,8 @@ def run_suites(tests: Path, root: Path, only: str | None,
         with lock:  # spawn and register as one step, or a stop can miss a child
             if stopped:
                 return script.stem, 1, "stopped"
+            if halted.is_set():
+                return script.stem, None, ""
             proc = subprocess.Popen(
                 [sys.executable, "-B", str(script)],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(tests.parent),
@@ -462,6 +521,7 @@ def run_suites(tests: Path, root: Path, only: str | None,
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         # Largest first side by side, so a long suite does not start late.
         order = scripts if jobs == 1 else sorted(scripts, key=lambda s: -s.stat().st_size)
+        order = sorted(order, key=lambda s: s.stem not in first)
         futures = {script: pool.submit(run_one, script) for script in order}
         try:
             pending = set(futures.values())
@@ -482,7 +542,124 @@ def run_suites(tests: Path, root: Path, only: str | None,
         finally:
             close_job()
     results = [futures[script].result() for script in scripts]
-    return results, sum(1 for _name, code, _tail in results if code != 0)
+    return results, sum(1 for _name, code, _tail in results if code not in (0, None))
+
+
+# --------------------------------------------------------------------------
+# The run: queued through dc_run, or plain
+# --------------------------------------------------------------------------
+
+
+def _checkout_id(tests: Path) -> str:
+    """A hash, so that no folder is kept."""
+    return hashlib.sha256(os.path.normcase(str(tests.parent)).encode("utf-8")).hexdigest()[:16]
+
+
+def _failures() -> dict:
+    try:
+        data = json.loads((dc_run.base_dir() / FAILS).read_text(encoding="utf-8"))
+        return {k: [str(n) for n in v] for k, v in data.items() if isinstance(v, list)}
+    except (OSError, ValueError, RecursionError, AttributeError):
+        return {}
+
+
+def note_failures(tests: Path, results: list) -> None:
+    """A suite that ran and failed is remembered; one that passed is forgotten."""
+    found, key = _failures(), _checkout_id(tests)
+    names = set(found.get(key, []))
+    names -= {name for name, code, _tail in results if code == 0}
+    names |= {name for name, code, _tail in results if code not in (0, None)}
+    found[key] = sorted(names)
+    try:
+        dc_run.base_dir().mkdir(parents=True, exist_ok=True)
+        _dcio.atomic_write(dc_run.base_dir() / FAILS, json.dumps(found) + "\n")
+    except (OSError, DcError):
+        pass  # only the order of a later --fix
+
+
+def run_matrix(tests: Path, args: argparse.Namespace, *, queued: bool) -> int:
+    """Run the suites and print the report. `queued` False is the classic run."""
+    fix = queued and args.fix
+    first = set(_failures().get(_checkout_id(tests), [])) if fix else set()
+    times: dict = {}
+    temp = Path(tempfile.mkdtemp(prefix="dcfix-"))
+    try:
+        results, failed = run_suites(tests, temp, args.only, args.jobs,
+                                     first=first, stop_first=fix, times=times)
+    finally:
+        if not args.keep:
+            _dcio._rmtree(temp)  # git's read-only objects stop a plain rmtree on Windows
+
+    if not results:
+        print("NO-CHECKS-RUN: no suite matched")
+        return _dcio.EXIT_NO_CHECKS
+
+    for name, code, tail in results:
+        print(f"NOT RUN  {name}" if code is None else f"{'PASS' if code == 0 else 'FAIL'}  {name}  {tail}")
+    skipped = sum(1 for _name, code, _tail in results if code is None)
+    print(f"RESULT: {'FAIL' if failed else 'PASS'} "
+          f"({len(results) - failed - skipped}/{len(results)} suites"
+          f"{f', {skipped} NOT RUN' if skipped else ''})")
+    if queued:
+        note_failures(tests, results)
+        slow = sorted(times.items(), key=lambda item: -item[1])[:SLOWEST]
+        print("SLOWEST: " + ", ".join(f"{name} {seconds:.1f}s" for name, seconds in slow))
+    if args.keep:
+        print(f"fixtures kept: {temp}")
+    return _dcio.EXIT_CHECK_FAILED if failed else _dcio.EXIT_OK
+
+
+def version_changed(root: Path) -> bool:
+    """Is plugin.json other than on the default branch, or is that branch unknown?"""
+    code, head, _ = _dcio._git(root, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
+    refs = [head.strip()] if code == 0 and head.strip() else []
+    ref = next((r for r in [*refs, "main", "master"]
+                if _dcio._git(root, "rev-parse", "--verify", "-q", f"{r}^{{commit}}")[0] == 0), None)
+    if ref is None:
+        return True
+    name = ".claude-plugin/plugin.json"
+    there = _dcio._git(root, "cat-file", "-e", f"{ref}:{name}")[0] == 0
+    if there != (root / name).is_file():
+        return True
+    return there and _dcio._git(root, "diff", "--quiet", ref, "--", name)[0] != 0
+
+
+def run_queued(tests: Path, args: argparse.Namespace) -> int:
+    """Run this script again as one `dc_run` command, which runs the suites."""
+    root = tests.parent
+    script = str(root / dc_reuse.SELFTEST)
+    argv = [sys.executable, "-B", script, *sys.argv[1:]]
+    env = {**os.environ, CHILD_ENV: "1", "PYTHONIOENCODING": "utf-8"}
+    # One key for the full run, whatever the flags: a failure of a part ends its pass too.
+    def key() -> str | None:
+        return dc_reuse.key([sys.executable, "-B", script], root, root, env)[0]
+
+    full = not (args.only or args.fix or args.keep)
+    before = key()
+    # Inside another queued run the caller may be a final check, so nothing is reused.
+    if full and not args.final and not os.environ.get(dc_run.SLOT_ENV) and not version_changed(root):
+        when = dc_reuse.lookup(before)
+        if when:
+            print(f"RESULT: PASS (reused: the identical full run passed {when}; --final runs it again)")
+            return _dcio.EXIT_OK
+
+    result = dc_run.execute(argv, cwd=root, env=env, timeout=RUN_TIMEOUT, max_wait=MAX_WAIT,
+                            quick=dc_run.is_quick(argv, root))
+    encoding = sys.stdout.encoding or "utf-8"  # the console may not take every character
+    if result.output.strip():
+        print(result.output.rstrip("\n").encode(encoding, "replace").decode(encoding))
+    if result.status == dc_run.NOT_RUN:
+        print("RESULT: NOT RUN (this is not a pass)")
+    elif result.status == dc_run.PASS:
+        if full:
+            dc_reuse.save(key(), before)
+    elif result.code != _dcio.EXIT_NO_CHECKS:
+        dc_reuse.save(key(), before, passed=False)
+    counted = ("not counted on this system" if result.processes is None else result.processes)
+    print(f"DCRUN: waited {result.waited:.1f}s, ran {result.ran:.1f}s, processes: {counted}")
+    if result.status == dc_run.FAIL and result.code is not None:
+        return result.code
+    return dc_run.EXIT_FOR[result.status]
 
 
 def main() -> int:
@@ -497,6 +674,10 @@ def main() -> int:
                         help="suites to run at once, 1 is serial (default: %(default)s)")
     parser.add_argument("--keep", action="store_true",
                         help="keep the temporary fixture tree after a run")
+    parser.add_argument("--final", action="store_true",
+                        help="run even where an identical pass could be reused")
+    parser.add_argument("--fix", action="store_true",
+                        help="last failures first, stop at the first failure; saves no pass")
     args = parser.parse_args()
 
     tests = suite_dir()
@@ -524,24 +705,13 @@ def main() -> int:
             _dcio.EXIT_NO_CHECKS,
         )
 
-    temp = Path(tempfile.mkdtemp(prefix="dcfix-"))
-    try:
-        results, failed = run_suites(tests, temp, args.only, args.jobs)
-    finally:
-        if not args.keep:
-            _dcio._rmtree(temp)  # git's read-only objects stop a plain rmtree on Windows
-
-    if not results:
-        print("NO-CHECKS-RUN: no suite matched")
-        return _dcio.EXIT_NO_CHECKS
-
-    for name, code, tail in results:
-        print(f"{'PASS' if code == 0 else 'FAIL'}  {name}  {tail}")
-    print(f"RESULT: {'FAIL' if failed else 'PASS'} "
-          f"({len(results) - failed}/{len(results)} suites)")
-    if args.keep:
-        print(f"fixtures kept: {temp}")
-    return _dcio.EXIT_CHECK_FAILED if failed else _dcio.EXIT_OK
+    if os.environ.get(CHILD_ENV):
+        return run_matrix(tests, args, queued=True)
+    if dc_run.settings()["classic"]:  # read before anything of the queue is touched
+        if args.fix:
+            print("--fix is off in classic mode")
+        return run_matrix(tests, args, queued=False)
+    return run_queued(tests, args)
 
 
 if __name__ == "__main__":
