@@ -14,6 +14,10 @@ Settings live in `run.json` in DC_QUEUE_DIR, else the DrainClamp home folder:
 
 A new run with the same Claude session, folder and command stops the older one,
 which reports NOT RUN.
+
+A run ends everything it started: when the command ends, past the time limit, when
+it is replaced, and when the runner, the process that started it or the Claude
+session (CLAUDE_PID) is gone. Processes are counted on Windows only.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -47,10 +52,14 @@ LOOK_SECONDS = 15.0
 DEFAULT_WAIT = 1700.0
 LAST_LINE = "DCRUN: exit"
 REPLACED = "NOT RUN: replaced by a newer run of the same command"
+ORPHANED = "NOT RUN: stopped because the process that started it, or its session, is gone"
+PARTIAL = "cleanup is partial: this run can't have its own job or watchdog, so something may be left running"
+NONE_STARTED = 0 if os.name == "nt" else None  # the count of a run that started nothing
+SUSPENDED = 0x4
 SLOT_ENV = "DC_SLOT"
 LOCK_AT = 1 << 30  # the locked byte is past the text, so the text stays readable
 TICKET = re.compile(r"\d+-\d+")
-_held: set[str] = set()  # this process's tickets: POSIX drops a lock when any handle on it closes
+_held: set[str] = set()  # this process's tickets not yet dropped
 
 PASS, FAIL, TIMEOUT, NOT_RUN = "PASS", "FAIL", "TIMEOUT", "NOT-RUN"
 EXIT_FOR = {PASS: _dcio.EXIT_OK, FAIL: _dcio.EXIT_CHECK_FAILED,
@@ -84,7 +93,7 @@ def _valid(key: str, value) -> bool:
 
 
 def settings() -> dict:
-    """`places`, `floor_gb` and `classic`. A missing or broken file gives the defaults and says so."""
+    """`places`, `floor_gb` and `classic`. A broken file gives the defaults and says so."""
     found = dict(DEFAULTS)
     path = base_dir() / "run.json"
     try:
@@ -92,7 +101,6 @@ def settings() -> dict:
         if not isinstance(data, dict):
             raise ValueError("not an object")
     except FileNotFoundError:
-        _say("no run.json, using the defaults")
         return found
     except (OSError, ValueError, RecursionError):
         _say("run.json can't be read, using the defaults")
@@ -140,7 +148,7 @@ def _lock(fd: int) -> bool:
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
-            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, LOCK_AT)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         return False
     return True
@@ -154,7 +162,7 @@ def _unlock(fd: int) -> None:
             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:
             import fcntl
-            fcntl.lockf(fd, fcntl.LOCK_UN, 1, LOCK_AT)
+            fcntl.flock(fd, fcntl.LOCK_UN)
     except OSError:
         pass
 
@@ -279,7 +287,8 @@ def _drop(fd: int, path: Path) -> None:
         _remove(_stop_file(path))
 
 
-def _wait_turn(folder: Path, mine: Path, config: dict, max_wait: float) -> tuple[float, str | None]:
+def _wait_turn(folder: Path, mine: Path, config: dict, max_wait: float,
+               host: _Host) -> tuple[float, str | None]:
     """(seconds waited, None) at its turn, or (seconds, why not) after `max_wait`."""
     started = time.monotonic()
     floor = config["floor_gb"]
@@ -300,6 +309,8 @@ def _wait_turn(folder: Path, mine: Path, config: dict, max_wait: float) -> tuple
         waited = time.monotonic() - started
         if _stop_file(mine).exists():
             return waited, REPLACED
+        if host.gone():
+            return waited, ORPHANED
         if len(ahead) < config["places"] and not short:
             return waited, None
         why = [short] if short else []
@@ -322,43 +333,337 @@ def _capped(raw: bytes) -> str:
     return f"{text(raw[:cap // 2])}\n[TRUNCATED at {cap} bytes]\n{text(raw[-(cap // 2):])}"
 
 
-def _watch(proc: subprocess.Popen, stop: Path, done: threading.Event,
-           stopped: threading.Event) -> None:
-    """While the command runs, end it and what it started once `stop` appears."""
+# -- what a run starts, and who it runs for --------------------------------------
+
+def _kernel():
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle, dword, pointer = wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p
+    for name, result, args in (
+            ("CreateJobObjectW", handle, [pointer, wintypes.LPCWSTR]),
+            ("SetInformationJobObject", wintypes.BOOL, [handle, ctypes.c_int, pointer, dword]),
+            ("QueryInformationJobObject", wintypes.BOOL, [handle, ctypes.c_int, pointer, dword, pointer]),
+            ("AssignProcessToJobObject", wintypes.BOOL, [handle, handle]),
+            ("TerminateJobObject", wintypes.BOOL, [handle, wintypes.UINT]),
+            ("OpenProcess", handle, [dword, wintypes.BOOL, dword]),
+            ("GetProcessId", dword, [handle]),
+            ("GetProcessTimes", wintypes.BOOL, [handle, pointer, pointer, pointer, pointer]),
+            ("WaitForSingleObject", dword, [handle, dword]),
+            ("CreateToolhelp32Snapshot", handle, [dword, dword]),
+            ("Process32FirstW", wintypes.BOOL, [handle, pointer]),
+            ("Process32NextW", wintypes.BOOL, [handle, pointer]),
+            ("CloseHandle", wintypes.BOOL, [handle])):
+        function = getattr(kernel, name)
+        function.restype, function.argtypes = result, args
+    return kernel
+
+
+def _job(kernel):
+    """A job that ends its processes when its last handle closes, or None."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Basic(ctypes.Structure):
+        _fields_ = [("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64),
+                    ("flags", wintypes.DWORD), ("min_set", ctypes.c_size_t),
+                    ("max_set", ctypes.c_size_t), ("active", wintypes.DWORD),
+                    ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD),
+                    ("scheduling", wintypes.DWORD)]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [("basic", Basic), ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+
+    job = kernel.CreateJobObjectW(None, None)  # not inheritable, so only this process holds it
+    if not job:
+        return None
+    limits = Extended()
+    limits.basic.flags = 0x2000  # kill on job close
+    if not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+        kernel.CloseHandle(job)
+        return None
+    return job
+
+
+def _assign(kernel, job, proc: subprocess.Popen) -> bool:
+    """False where the host's own job forbids another one inside it."""
+    return bool(kernel.AssignProcessToJobObject(job, int(proc._handle)))
+
+
+def _watchdog(group: int) -> tuple[int, int]:
+    """(pid, pipe) of a fork that kills `group` once the pipe closes, also when the runner dies."""
+    read, write = os.pipe()
+    try:
+        pid = os.fork()
+    except OSError:
+        os.close(read)
+        os.close(write)
+        raise
+    if pid == 0:
+        try:
+            os.setsid()  # a signal to the runner's group must not take the watchdog too
+            # Holding any other handle would keep a ticket locked or an output open.
+            os.closerange(0, read)
+            os.closerange(read + 1, min(os.sysconf("SC_OPEN_MAX"), 65536))
+            os.read(read, 1)
+            os.killpg(group, signal.SIGKILL)
+        finally:
+            os._exit(0)
+    os.close(read)
+    return pid, write
+
+
+class _Tree:
+    """Everything one run starts: its own job on Windows, else its group and a watchdog.
+
+    Each run has its own, so ending one never reaches the caller or another run.
+    """
+
+    def __init__(self, proc: subprocess.Popen):
+        """`proc` was started with `own_group`, on Windows also suspended: it runs from here on."""
+        self.proc, self.job, self.dog = proc, None, None
+        if os.name != "nt":
+            try:
+                self.dog = _watchdog(proc.pid)
+            except OSError:
+                _say(PARTIAL)
+            return
+        import ctypes
+        from ctypes import wintypes
+        self.kernel = _kernel()
+        job = _job(self.kernel)
+        if job and _assign(self.kernel, job, proc):
+            self.job = job
+        else:
+            if job:
+                self.kernel.CloseHandle(job)
+            _say(PARTIAL)
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.restype = ctypes.c_long
+        ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+        if ntdll.NtResumeProcess(int(proc._handle)) < 0:
+            self.close()
+            raise OSError("the command can't be resumed")
+
+    def _count(self) -> tuple[int, int]:
+        """(started, still running) in the job."""
+        import ctypes
+        from ctypes import wintypes
+
+        class Accounting(ctypes.Structure):
+            _fields_ = [("times", ctypes.c_int64 * 4), ("faults", wintypes.DWORD),
+                        ("total", wintypes.DWORD), ("active", wintypes.DWORD),
+                        ("terminated", wintypes.DWORD)]
+
+        found = Accounting()
+        self.kernel.QueryInformationJobObject(self.job, 1, ctypes.byref(found), ctypes.sizeof(found), None)
+        return found.total, found.active
+
+    def processes(self) -> int | None:
+        return self._count()[0] if self.job else None
+
+    def active(self) -> bool:
+        if self.job:
+            return self._count()[1] > 0
+        if os.name != "nt":
+            try:
+                os.killpg(self.proc.pid, 0)
+                return True
+            except OSError:
+                return False
+        return self.proc.poll() is None
+
+    def end(self) -> None:
+        if self.job:
+            self.kernel.TerminateJobObject(self.job, 1)
+        _dcio._terminate_tree(self.proc)
+
+    def close(self) -> None:
+        """Ends whatever is left."""
+        if self.job:
+            self.kernel.CloseHandle(self.job)
+            self.job = None
+        if self.dog:
+            pid, pipe = self.dog
+            self.dog = None
+            os.close(pipe)
+            with contextlib.suppress(OSError):
+                os.waitpid(pid, 0)
+
+
+class _Host:
+    """The processes a run is for: CLAUDE_PID and the ancestors up to it, else the parent.
+
+    Looked up once, at the start. They are only ever waited on.
+    """
+
+    def __init__(self, env: dict):
+        text = str(env.get("CLAUDE_PID", "")).strip()
+        session = int(text) if text.isdigit() and int(text) < 2 ** 31 else 0
+        self.parent = os.getppid()
+        self.handles: list = []
+        self.pids: list[int] = []
+        if os.name == "nt":
+            self._open_windows(session)
+        else:
+            self._open_posix(session)
+
+    def _open_posix(self, session: int) -> None:
+        chain, pid = [], self.parent
+        while pid > 1 and pid not in chain and len(chain) < 64:
+            chain.append(pid)
+            if pid == session:
+                break
+            try:
+                pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                try:
+                    pid = int(subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)],
+                                             capture_output=True, timeout=10).stdout)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    break
+        if session not in chain:
+            chain = chain[:1] + [session]
+        self.pids = [p for p in chain if p > 1 and self._alive(p)]
+
+    @staticmethod
+    def _alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True
+        try:  # a zombie still answers
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except (OSError, IndexError):
+            return True
+
+    def _open_windows(self, session: int) -> None:
+        import ctypes
+        from ctypes import wintypes
+        self.kernel = _kernel()
+
+        class Entry(ctypes.Structure):
+            _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("pid", wintypes.DWORD),
+                        ("heap", ctypes.c_size_t), ("module", wintypes.DWORD),
+                        ("threads", wintypes.DWORD), ("parent", wintypes.DWORD),
+                        ("priority", ctypes.c_long), ("flags", wintypes.DWORD),
+                        ("exe", wintypes.WCHAR * 260)]
+
+        parents = {}
+        snapshot = self.kernel.CreateToolhelp32Snapshot(2, 0)
+        if snapshot and snapshot != wintypes.HANDLE(-1).value:
+            entry = Entry(size=ctypes.sizeof(Entry))
+            more = self.kernel.Process32FirstW(snapshot, ctypes.byref(entry))
+            while more:
+                parents[entry.pid] = entry.parent
+                more = self.kernel.Process32NextW(snapshot, ctypes.byref(entry))
+            self.kernel.CloseHandle(snapshot)
+
+        def born(handle) -> int:
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not self.kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+                return 0
+            return times[0].dwHighDateTime << 32 | times[0].dwLowDateTime
+
+        def open_(pid: int):
+            handle = self.kernel.OpenProcess(0x101000, False, pid)  # wait and query only
+            if handle and self.kernel.GetProcessId(handle) != pid:  # Windows rounds an odd id
+                self.kernel.CloseHandle(handle)
+                return None
+            return handle
+
+        chain: dict[int, int] = {}
+        own = open_(os.getpid())
+        pid, child_born = self.parent, born(own)
+        self.kernel.CloseHandle(own)
+        while pid and pid not in chain and len(chain) < 64:
+            handle = open_(pid)
+            if not handle:
+                break
+            when = born(handle)
+            if when > child_born:  # the id was reused: the real parent is gone
+                self.kernel.CloseHandle(handle)
+                break
+            chain[pid], child_born = handle, when
+            if pid == session:
+                break
+            pid = parents.get(pid, 0)
+        if session not in chain:
+            for pid in list(chain)[1:]:
+                self.kernel.CloseHandle(chain.pop(pid))
+            handle = open_(session) if session else None
+            if handle:
+                chain[session] = handle
+        self.handles = list(chain.values())
+
+    def gone(self) -> bool:
+        if os.name == "nt":
+            return any(self.kernel.WaitForSingleObject(h, 0) == 0 for h in self.handles)
+        if self.parent in self.pids and os.getppid() != self.parent:
+            return True
+        return not all(self._alive(p) for p in self.pids)
+
+    def close(self) -> None:
+        for handle in self.handles:
+            self.kernel.CloseHandle(handle)
+        self.handles = []
+
+
+def _watch(tree: _Tree, host: _Host, stop: Path | None, done: threading.Event,
+           stopped: list[str]) -> None:
+    """While the command runs, end the tree once it is replaced or nobody is left to run it for."""
     while not done.wait(POLL_SECONDS):
-        if stop.exists() and proc.poll() is None:
-            stopped.set()
-            _dcio._terminate_tree(proc)
+        why = REPLACED if stop and stop.exists() else ORPHANED if host.gone() else None
+        if why and tree.active():
+            stopped.append(why)
+            tree.end()
             return
 
 
 def _run_child(argv: list[str], cwd: str, env: dict, timeout: float,
-               waited: float, stop: Path | None = None) -> Result:
+               waited: float, host: _Host, stop: Path | None = None) -> Result:
+    if host.gone():
+        return Result(NOT_RUN, None, waited, 0.0, NONE_STARTED, ORPHANED)
     started = time.monotonic()
+    group = _dcio.own_group()
+    if os.name == "nt":  # nothing may start before it is in the job
+        group["creationflags"] |= SUSPENDED
     try:
         proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                **_dcio.own_group())
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **group)
+        try:
+            tree = _Tree(proc)
+        except BaseException:
+            proc.kill()
+            proc.communicate(timeout=10)
+            raise
     except OSError as exc:
-        return Result(FAIL, None, waited, 0.0, None, f"cannot run {argv[0]}: {exc.strerror or exc}")
-    done, stopped = threading.Event(), threading.Event()
-    watcher = threading.Thread(target=_watch, args=(proc, stop, done, stopped), daemon=True) if stop else None
-    if watcher:
-        watcher.start()
+        return Result(FAIL, None, waited, 0.0, NONE_STARTED,
+                      f"cannot run {argv[0]}: {exc.strerror or exc}")
+    done, stopped = threading.Event(), []
+    watcher = threading.Thread(target=_watch, args=(tree, host, stop, done, stopped), daemon=True)
     try:
-        out, _, timed_out = _dcio.finish_tree(proc, timeout)
-    finally:
-        done.set()
-        if watcher:
+        watcher.start()
+        try:
+            out, _, timed_out = _dcio.finish_tree(proc, timeout)
+        finally:
+            done.set()
             watcher.join()
+        if timed_out:
+            tree.end()
+        processes = tree.processes()
+    finally:
+        tree.close()
     ran = time.monotonic() - started
-    if stopped.is_set():
-        return Result(NOT_RUN, None, waited, ran, None, f"{_capped(out)}\n{REPLACED}")
+    if stopped:
+        return Result(NOT_RUN, None, waited, ran, processes, f"{_capped(out)}\n{stopped[0]}")
     if timed_out:
-        return Result(TIMEOUT, None, waited, ran, None,
+        return Result(TIMEOUT, None, waited, ran, processes,
                       f"{_capped(out)}\nstopped: past the time limit of {timeout:g} s")
     status = PASS if proc.returncode == 0 else FAIL
-    return Result(status, proc.returncode, waited, ran, None, _capped(out))
+    return Result(status, proc.returncode, waited, ran, processes, _capped(out))
 
 
 def execute(argv: list[str], cwd: str | Path | None = None, env: dict | None = None,
@@ -369,33 +674,43 @@ def execute(argv: list[str], cwd: str | Path | None = None, env: dict | None = N
     env = dict(os.environ if env is None else env)
     resolved = _resolve(argv, cwd, env)
     if resolved is None:
-        return Result(FAIL, None, 0.0, 0.0, None, f"command not found: {argv[0]}")
+        return Result(FAIL, None, 0.0, 0.0, NONE_STARTED, f"command not found: {argv[0]}")
+    host = _Host(env)  # before the queue, so a session that ends during the wait starts nothing
+    try:
+        return _take_turn(argv, resolved, cwd, env, timeout, max_wait, quick, host)
+    finally:
+        host.close()
+
+
+def _take_turn(argv: list[str], resolved: list[str], cwd: str, env: dict, timeout: float,
+               max_wait: float, quick: bool, host: _Host) -> Result:
     config = settings()
     if quick or config["classic"]:  # classic is read before the queue is touched
-        return _run_child(resolved, cwd, env, timeout, 0.0)
+        return _run_child(resolved, cwd, env, timeout, 0.0, host)
     folder = base_dir() / "queue"
     try:
         if _slot_is_live(env.get(SLOT_ENV), folder):
-            return _run_child(resolved, cwd, env, timeout, 0.0)
+            return _run_child(resolved, cwd, env, timeout, 0.0, host)
         folder.mkdir(parents=True, exist_ok=True)
         info = {"project": dc_registry.display_name(cwd), "folder": cwd, "argv": argv,
                 "session": env.get("CLAUDE_CODE_SESSION_ID") or env.get("CLAUDE_PID") or ""}
         with _ticket(folder, info) as mine:
-            waited, why = _wait_turn(folder, mine, config, max_wait)
+            waited, why = _wait_turn(folder, mine, config, max_wait, host)
             if why:
-                return Result(NOT_RUN, None, waited, 0.0, None, why)
-            return _run_child(resolved, cwd, {**env, SLOT_ENV: str(mine)}, timeout, waited,
+                return Result(NOT_RUN, None, waited, 0.0, NONE_STARTED, why)
+            return _run_child(resolved, cwd, {**env, SLOT_ENV: str(mine)}, timeout, waited, host,
                               _stop_file(mine))
     except OSError as exc:
-        return Result(NOT_RUN, None, 0.0, 0.0, None,
+        return Result(NOT_RUN, None, 0.0, 0.0, NONE_STARTED,
                       f"NOT RUN: the queue can't be used ({exc.strerror or exc}); "
                       '"classic": true in run.json runs without it')
 
 
 def _summary(code: int, result: Result | None = None) -> str:
-    waited, ran, processes = (result.waited, result.ran, result.processes) if result else (0, 0, None)
-    counted = "not counted" if processes is None else processes
-    return f"DCRUN: exit {code}, waited {waited:.1f}s, ran {ran:.1f}s, processes {counted}"
+    waited, ran, processes = ((result.waited, result.ran, result.processes) if result
+                              else (0, 0, NONE_STARTED))
+    counted = "processes: not counted on this system" if processes is None else f"processes {processes}"
+    return f"DCRUN: exit {code}, waited {waited:.1f}s, ran {ran:.1f}s, {counted}"
 
 
 def _seconds(text: str) -> float:
