@@ -4,6 +4,8 @@ A fixture that quietly fails to materialise turns a real assertion into a
 vacuous one, so the manifest has to say what was skipped and why.
 """
 import os
+import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -363,6 +365,34 @@ for cpus, want in ((2, 2), (64, 8), (None, 1)):
         cli(tests)
     got = ran.call_args.args[3] if ran.call_args and len(ran.call_args.args) > 3 else None
     check(f"--jobs defaults to {want} with {cpus} CPUs", got == want, str(got))
+
+# A suite past the limit fails by name, its tree is stopped, and the others still finish.
+STUCK = """kid = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+(out / "kid.pid").write_text(str(kid.pid))
+kid.wait()
+"""
+tests, root, out = stubs(t_a=STUCK, t_b="")
+kid = 0
+try:
+    with patch.object(dc_selftest, "SUITE_TIMEOUT", 5, create=True):
+        started = time.monotonic()
+        code, text, _err = cli(tests, "--jobs", "2")
+        took = time.monotonic() - started
+    kid = int((out / "kid.pid").read_text())
+    check("a stuck suite fails by name as timed out",
+          re.search(r"^FAIL  t_a  timed out", text, re.M) is not None and took < 25,
+          f"{took:.1f}s {flat(text)}")
+    check("the other suites still finish and the run fails",
+          code == dc_selftest._dcio.EXIT_CHECK_FAILED and "PASS  t_b" in text
+          and "RESULT: FAIL (1/2 suites)" in text, f"rc={code} {flat(text)}")
+    for _ in range(50):
+        if not dc_selftest._dcio._process_alive(kid):
+            break
+        time.sleep(0.1)
+    check("the stuck suite's own child is gone", not dc_selftest._dcio._process_alive(kid), str(kid))
+finally:
+    if kid and dc_selftest._dcio._process_alive(kid):
+        os.kill(kid, signal.SIGTERM)
 
 # A stopped run. Each long stub and its grandchild write a heartbeat; a process
 # still alive keeps growing its file. Both expire by themselves if left behind.
