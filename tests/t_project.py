@@ -161,7 +161,8 @@ rc, out = proj(bnd, "chunk", "done", "--milestone", "m1", "--id", "c2", "--host"
 check("disjoint next chunk recommends a purge",
       "PURGE (chunk overlap 0%)" in out and "Context purge recommended." in out, out)
 check("t21: chunk PURGE ends with the resume line",
-      out.splitlines()[-1] == "Start a fresh session and resume with dc_session.py --resume "
+      out.splitlines()[-1] == "Start a fresh session, load the drainclamp-build-adhd skill first, "
+      "then resume with dc_session.py --resume "
       + str(bnd.resolve()).replace("\\", "/") + ".", out)
 check("PURGE boundary leaves targets to the resume", "Targets:" not in out, out)
 check("m47: non-Claude chunk PURGE leaves no resume marker",
@@ -171,7 +172,8 @@ proj(clr, "chunk", "add", "--milestone", "m1", "--goal", "one", "--targets", "a.
 proj(clr, "chunk", "add", "--milestone", "m1", "--goal", "two", "--targets", "b.py")
 rc, out = proj(clr, "chunk", "done", "--milestone", "m1", "--id", "c1", "--note", "a", "--host", "claude")
 check("m47: Claude chunk PURGE ends with the /clear prompt",
-      out.splitlines()[-1] == 'Run /clear now, then paste: Resume DrainClamp: run python "'
+      out.splitlines()[-1] == 'Run /clear now, then paste: First load the skill '
+      '`drainclamp-build-adhd:drainclamp-build-adhd` with the Skill tool. Then resume DrainClamp: run python "'
       + (SCRIPTS / "dc_session.py").resolve().as_posix() + '" --resume '
       + str(clr.resolve()).replace("\\", "/"), out)
 check("m47: Claude chunk PURGE leaves a resume marker",

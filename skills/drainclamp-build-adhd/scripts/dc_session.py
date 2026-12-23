@@ -125,6 +125,7 @@ def write_group_overviews(entries: list[dict]) -> list[Path]:
     written: list[Path] = []
     for top, rows in sorted(by_top.items(), key=lambda kv: str(kv[0])):
         lines = ["# DrainClamp group overview",
+                 _dcio.LOAD_LINE,
                  "Cache rebuilt on Gate S from each project's state; the state files are the authority.",
                  ""]
         lines += [project_line(e) for e in sorted(rows, key=lambda e: e.get("name") or "")]

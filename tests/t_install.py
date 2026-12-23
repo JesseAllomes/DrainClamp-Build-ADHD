@@ -487,5 +487,26 @@ for safe_name in ('ordinary', 'with spaces'):
         mechanism = dc_install.make_link(link_path, target_path)
     check('safe junction branch ' + safe_name, mechanism == 'junction' and shell.called)
 
+# --- m54: the text printed after /clear loads the skill before the resume ------
+import _dcio  # noqa: E402
+import dc_state  # noqa: E402
+
+hook_repo = Path(tempfile.mkdtemp(prefix="dchook-"))
+subprocess.run(["git", "init", "-q"], cwd=hook_repo, capture_output=True)
+(hook_repo / ".agent").mkdir()
+os.environ.pop("CLAUDE_PID", None)  # project marker only
+dc_state.mark_resume(hook_repo)
+hook_env = dict(os.environ, DRAINCLAMP_HOME=tempfile.mkdtemp(prefix="dchome-"), PYTHONIOENCODING="utf-8")
+hook_env.pop("CLAUDE_PROJECT_DIR", None)
+r = subprocess.run([sys.executable, "-B", str(SCRIPTS / "dc_install.py"), "--resume-hook-run"],
+                   input=json.dumps({"cwd": str(hook_repo), "source": "clear"}),
+                   capture_output=True, text=True, encoding="utf-8", env=hook_env)
+said = r.stdout.splitlines()
+check("m54: hook text has the load line right after its first line",
+      said[:2] == ["DrainClamp resume after /clear:", _dcio.LOAD_LINE] and _dcio.has_load_line(r.stdout))
+command = dc_state.resume_command(hook_repo)
+check("m54: hook still ends with the resume command",
+      command.startswith('run python "') and r.stdout.rstrip().endswith(": " + command))
+
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)
