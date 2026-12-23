@@ -457,6 +457,7 @@ check("final fail then milestone pass: the Gate 6 packet refuses and names final
 rc, out = commit_under(red)
 check("final fail then milestone pass: the commit refuses",
       "not verified: it failed" in out and head_of(red) == tip, out)
+check("the commit names the tier that clears it", "run dc_verify.py --tier final, or pass" in out, out)
 data = json.loads((red / ".agent" / "verify-records.json").read_text(encoding="utf-8"))
 data["tier:final"]["digest"] = "another DC:VERIFY"
 records(red, raw=json.dumps(data))

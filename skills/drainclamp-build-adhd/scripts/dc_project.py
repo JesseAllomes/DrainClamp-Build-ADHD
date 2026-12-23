@@ -1122,7 +1122,7 @@ def commit_step(root: Path, mid: str, cid: str = "", verified: bool = False,
         vouched, why = dc_review.tier_record(root)
         if not vouched:
             return [f"NOT COMMITTED: the step's DC:VERIFY tier is not verified: {why}; "
-                    "run dc_verify.py --tier fast, or pass --verified only after it passes"]
+                    f"run dc_verify.py --tier {dc_review.failed_tier(root) or 'fast'}, or pass --verified only after it passes"]
     chunk = _find(data["chunks"].get(mid, []), cid, f"chunk in {mid}") if cid else None
     snap = (chunk or {}).get("start") if cid else (data.get("milestone_start") or {}).get(mid)
     if not isinstance(snap, dict):
