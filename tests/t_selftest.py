@@ -15,8 +15,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "skills" / "drainclamp-build-adhd" / "scripts"
 os.environ.setdefault("DRAINCLAMP_HOME", tempfile.mkdtemp(prefix="dcreg-"))  # never the real registry
+os.environ["DC_QUEUE_DIR"] = tempfile.mkdtemp(prefix="dcqueue-")  # never the real queue
+os.environ.pop("DC_SLOT", None)  # or a run under this suite counts as already queued
 sys.path.insert(0, str(SCRIPTS))
 import dc_map  # noqa: E402
+import dc_run  # noqa: E402
+import dc_testrepo  # noqa: E402
 import dc_selftest  # noqa: E402
 
 fails = []
@@ -280,6 +284,7 @@ def cli(tests, *argv):
     """main() over the stubs. Returns (exit code, stdout, stderr)."""
     stdout, stderr = io.StringIO(), io.StringIO()
     with patch.object(dc_selftest, "suite_dir", return_value=tests), \
+            patch.dict(os.environ, {"DC_SELFTEST_CHILD": "1"}), \
             patch.object(sys, "argv", ["dc_selftest.py", *argv]), \
             contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
         try:
@@ -480,6 +485,154 @@ if os.name == "nt":
     check("a killed run leaves no child process", started and not left, ", ".join(left))
 else:
     check("a killed run leaves no child process", True, "SKIPPED: Windows job object only")
+
+# The run command: a whole stub checkout with the real scripts, so a child runs the stubs only.
+import shutil
+
+
+def checkout(**bodies):
+    """A committed checkout of stub suites on main. Markers and the queue lie outside it."""
+    base = Path(tempfile.mkdtemp(prefix="dcrepo-"))
+    repo, out, queue = base / "repo", base / "out", base / "queue-dir"
+    out.mkdir()
+    queue.mkdir()
+    files = {f"skills/drainclamp-build-adhd/scripts/{p.name}": p.read_text(encoding="utf-8")
+             for p in SCRIPTS.glob("*.py")}
+    files[".claude-plugin/plugin.json"] = '{"version": "1.0.0"}\n'
+    files.update({f"tests/{name}.py": STUB_HEAD + 'open(out / (name + ".runs"), "a").write("x")\n'
+                  + 'if (out / ("fail-" + name)).exists():\n    sys.exit(1)\n' + body
+                  for name, body in bodies.items()})
+    dc_testrepo.copy(repo, files=files)
+    for words in (["add", "-A"], ["commit", "-qm", "stubs"]):
+        subprocess.run(["git", "-C", str(repo), *words], check=True, capture_output=True)
+    (queue / "run.json").write_text('{"floor_gb": 0}', encoding="utf-8")
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("DC_SLOT", "DC_SELFTEST_CHILD", "PYTHONPATH")}
+    env.update(DC_QUEUE_DIR=str(queue), STUB_OUT=str(out))
+    return repo, out, queue, env
+
+
+def selftest(repo, env, *argv):
+    done = subprocess.run(
+        [sys.executable, "-B", str(repo / "skills/drainclamp-build-adhd/scripts/dc_selftest.py"), *argv],
+        env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+    return done.returncode, done.stdout + done.stderr
+
+
+def runs(out, name="t_a"):
+    mark = out / f"{name}.runs"
+    return len(mark.read_text()) if mark.exists() else 0
+
+
+repo, out, queue, env = checkout(t_a="", t_b="", t_c="")
+code, text = selftest(repo, env)
+check("a full run passes and reports the process count",
+      code == 0 and "RESULT: PASS (3/3 suites)" in text and re.search(r"processes(:)? ", text) is not None,
+      f"rc={code} {flat(text)}")
+check("the slowest suites are listed", "SLOWEST:" in text, flat(text))
+code, text = selftest(repo, env)
+check("a second identical run reuses the pass and says so",
+      code == 0 and "reused" in text and runs(out) == 1, f"rc={code} runs={runs(out)} {flat(text)}")
+code, text = selftest(repo, env, "--final")
+check("--final runs again", code == 0 and "reused" not in text and runs(out) == 2,
+      f"rc={code} runs={runs(out)} {flat(text)}")
+code, text = selftest(repo, {**env, "DC_SLOT": "elsewhere"})
+check("a run inside another queued run never reuses", code == 0 and "reused" not in text,
+      f"rc={code} {flat(text)}")
+plugin = repo / ".claude-plugin" / "plugin.json"
+plugin.write_text('{"version": "1.0.1"}\n', encoding="utf-8")
+before = runs(out)
+codes = [selftest(repo, env)[0] for _ in range(2)]
+check("a changed plugin.json turns reuse off", codes == [0, 0] and runs(out) == before + 2,
+      f"{codes} runs={runs(out) - before}")
+plugin.write_text('{"version": "1.0.0"}\n', encoding="utf-8")
+
+(out / "fail-t_b").write_text("x")
+code, text = selftest(repo, env, "--final")
+check("a failing suite exits 2", code == 2 and "FAIL  t_b" in text, f"rc={code} {flat(text)}")
+before = runs(out)
+code, text = selftest(repo, env)
+check("a failure ends the earlier pass", "reused" not in text and runs(out) == before + 1,
+      f"rc={code} {flat(text)}")
+before = [runs(out, n) for n in ("t_a", "t_b", "t_c")]
+code, text = selftest(repo, env, "--fix", "--jobs", "1")
+after = [runs(out, n) for n in ("t_a", "t_b", "t_c")]
+check("--fix runs the last failure first and stops there",
+      [b - a for a, b in zip(before, after)] == [0, 1, 0], f"{before} {after} {flat(text)}")
+check("--fix never passes with suites not run",
+      code == 2 and "NOT RUN  t_a" in text and "NOT RUN  t_c" in text
+      and "RESULT: FAIL (0/3 suites, 2 NOT RUN)" in text and "RESULT: PASS" not in text,
+      f"rc={code} {flat(text)}")
+(out / "fail-t_b").unlink()
+code, text = selftest(repo, env, "--fix", "--jobs", "1")
+fixed = runs(out)
+code2, text2 = selftest(repo, env)
+check("--fix saves no pass", code == 0 and code2 == 0 and "reused" not in text2 and runs(out) == fixed + 1,
+      f"rc={code},{code2} {flat(text2)}")
+
+# Never got its turn: this process holds the only place, so nothing is started.
+repo, out, queue, env = checkout(t_a="")
+(queue / "queue").mkdir()
+with patch.dict(os.environ, {"DC_QUEUE_DIR": str(queue), "STUB_OUT": str(out)}), \
+        dc_run._ticket(queue / "queue", {"project": "holder", "folder": "x", "argv": [], "session": ""}), \
+        patch.object(dc_selftest, "suite_dir", return_value=repo / "tests"), \
+        patch.object(dc_selftest, "MAX_WAIT", 1, create=True), \
+        patch.object(sys, "argv", ["dc_selftest.py"]):
+    stdout = io.StringIO()
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stdout):
+        try:
+            code = dc_selftest.main()
+        except SystemExit as exc:
+            code = exc.code
+text = stdout.getvalue()
+check("a selftest that never got its turn exits 6 and is no pass",
+      code == 6 and "NOT RUN" in text and "RESULT: PASS" not in text and runs(out) == 0,
+      f"rc={code} {flat(text)}")
+
+# classic: no queue and no reuse, even where the queue folder cannot be made.
+repo, out, queue, env = checkout(t_a="")
+(queue / "queue").write_text("not a folder")
+code, text = selftest(repo, env)
+check("without classic an unusable queue is NOT RUN", code == 6 and runs(out) == 0,
+      f"rc={code} {flat(text)}")
+(queue / "run.json").write_text('{"classic": true}', encoding="utf-8")
+got = [selftest(repo, env) for _ in range(2)]
+check("classic runs every time with an unusable queue",
+      [c for c, _t in got] == [0, 0] and runs(out) == 2
+      and not any("reused" in t or "DCRUN" in t for _c, t in got),
+      f"runs={runs(out)} {flat(got[-1][1])}")
+
+# An interrupted run: the queued child and every suite go with it.
+repo, out, queue, env = checkout(t_a=LONG, t_b=LONG)
+log = open(out / "log", "wb")
+driver = subprocess.Popen(
+    [sys.executable, "-B", str(repo / "skills/drainclamp-build-adhd/scripts/dc_selftest.py"), "--jobs", "2"],
+    env=env, stdout=log, stderr=subprocess.STDOUT)
+try:
+    started = wait_beats(out)
+finally:
+    driver.kill()
+    driver.wait(timeout=10)
+    log.close()
+left = still_beating(out)
+check("an interrupted queued run leaves no child process", started and not left,
+      ", ".join(left) or (out / "log").read_text(errors="replace")[-200:])
+
+
+# One fixture repository is built per process and copied, byte for byte.
+def tree(folder):
+    return {p.relative_to(folder).as_posix(): p.read_bytes()
+            for p in sorted(folder.rglob("*")) if p.is_file()}
+
+
+one, two = (Path(tempfile.mkdtemp(prefix="dcsame-")) for _ in range(2))
+dc_selftest.materialise(one)
+with patch.object(dc_selftest, "git", wraps=dc_selftest.git) as called:
+    dc_selftest.materialise(two)
+check("materialise copies the built repository, with no git call", not called.call_count,
+      f"{called.call_count} git calls")
+check("copied fixtures are byte-identical", tree(one) == tree(two),
+      ", ".join(k for k in tree(one) if tree(one)[k] != tree(two).get(k))[:200])
 
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)
