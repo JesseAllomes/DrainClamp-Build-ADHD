@@ -325,6 +325,122 @@ check("large unsupported target is not sent to dc_map",
 check("large supported target still indexed",
       dc_project.read_hint("big.py", sized).startswith("dc_map.py --path big.py"))
 
+# -- a check that never ran, or unreadable records: no close line says close, no commit ------------
+import dc_verify  # noqa: E402
+
+
+def records(root, *rows, raw=None):
+    """rows: (tier, status, seconds past a fixed time); a pass vouches for the tree as it is now.
+    No rows and no raw: no records file."""
+    path = root / ".agent" / "verify-records.json"
+    path.unlink(missing_ok=True)
+    if rows:
+        tree, cfg = dc_verify.tree_fingerprint(root), dc_verify.verify_digest(root)
+        raw = json.dumps({f"tier:{tier}": {"status": status, "digest": cfg,
+                                           "tree": None if status == "not-run" else tree,
+                                           "when": f"2026-01-01T00:00:{sec:02d}+00:00"}
+                          for tier, status, sec in rows})
+    if raw is not None:
+        path.write_text(raw, encoding="utf-8")
+
+
+def capsule_under(review, *rows, raw=None):
+    records(gate, *rows, raw=raw)
+    return gate_capsule(review)
+
+
+off = {"config": {"mode": "off"}}
+never = "NOT RUN: the final check never ran; run dc_verify.py --tier final again"
+out = capsule_under(off, ("final", "pass", 1))
+check("a recorded pass keeps the close line", "All chunks done: close the milestone" in out, out)
+out = capsule_under(off, ("milestone", "pass", 1), ("final", "not-run", 10))
+check("an older pass then a check that never ran: the close line names it",
+      f"All chunks done: do not close the milestone yet: {never}" in out and "--close" not in out, out)
+out = capsule_under(off, ("final", "not-run", 10), ("fast", "pass", 20))
+check("a lower tier passing later does not give the close line back",
+      never in out and "--close" not in out, out)
+rc, out = proj(gate, "chunk", "done", "--milestone", "m2", "--id", "c1")
+check("chunk boundary holds the close line too", never in out and "--close" not in out, out)
+out = capsule_under({"config": {"mode": "final"}}, ("final", "not-run", 10))
+check("with review on, the hold replaces the close line", never in out and "--close" not in out, out)
+out = capsule_under(off, raw="{")
+check("a damaged records file: the close line names it",
+      "do not close the milestone yet: DAMAGED RECORDS:" in out and "--close" not in out, out)
+out = capsule_under(off, ("final", "not-run", 10), ("final", "pass", 20))
+check("after a real pass the close line is back", "All chunks done: close the milestone" in out, out)
+records(gate)
+(gate / ".agent" / "verify-records.json").mkdir()
+out = gate_capsule(off)
+check("a records file that can't be opened: the close line names it",
+      "do not close the milestone yet: DAMAGED RECORDS:" in out and "--close" not in out, out)
+(gate / ".agent" / "verify-records.json").rmdir()
+
+
+def held_repo(name):
+    """A repo with auto-commit on and one started chunk holding an edit."""
+    root = make_repo(name, "| m1 | build | a.py | active |")
+    for key, value in (("user.name", "t"), ("user.email", "t@t")):
+        subprocess.run(["git", "-C", str(root), "config", key, value], check=True)
+    (root / ".git" / "info" / "exclude").write_text(".agent/\n", encoding="utf-8")
+    (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(root), "add", "a.py"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "start"], check=True)
+    proj(root, "config", "--autocommit", "on")
+    proj(root, "chunk", "add", "--milestone", "m1", "--goal", "edit", "--targets", "a.py")
+    proj(root, "chunk", "start", "--milestone", "m1", "--id", "c1")
+    (root / "a.py").write_text("x = 2\n", encoding="utf-8")
+    return root
+
+
+def commit_under(root, *args):
+    return proj(root, "commit", "--milestone", "m1", "--chunk", "c1", *args)
+
+
+def head_of(root):
+    return subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+held = held_repo("held")
+tip = head_of(held)
+refused = "NOT COMMITTED: NOT RUN: the milestone check never ran; run dc_verify.py --tier milestone again"
+records(held, ("fast", "pass", 1), ("milestone", "not-run", 10))
+rc, out = commit_under(held)
+check("commit under a check that never ran names the tier and only its way out",
+      out.strip().splitlines()[0] == refused and "--verified" not in out and head_of(held) == tip, out)
+records(held, ("milestone", "not-run", 10), ("fast", "pass", 20))
+rc, out = commit_under(held)
+check("a later fast pass does not get a commit round it",
+      out.strip().splitlines()[0] == refused and head_of(held) == tip, out)
+rc, out = commit_under(held, "--verified")
+check("commit --verified does not get round a hold",
+      out.strip().splitlines()[0] == refused and head_of(held) == tip, out)
+rc, out = proj(held, "chunk", "done", "--milestone", "m1", "--id", "c1", "--commit", "--verified")
+check("chunk done --commit is refused the same way", refused in out and head_of(held) == tip, out)
+records(held, raw="[]")
+rc, out = commit_under(held, "--verified")
+check("a damaged records file refuses the commit",
+      out.startswith("NOT COMMITTED: DAMAGED RECORDS:") and "--verified" not in out
+      and head_of(held) == tip, out)
+records(held)
+(held / ".agent" / "verify-records.json").mkdir()
+rc, out = commit_under(held, "--verified")
+check("a records file that can't be opened refuses the commit",
+      out.startswith("NOT COMMITTED: DAMAGED RECORDS:") and head_of(held) == tip, out)
+(held / ".agent" / "verify-records.json").rmdir()
+records(held, ("milestone", "not-run", 10), ("milestone", "pass", 20))
+rc, out = commit_under(held)
+check("after a real pass the commit goes on",
+      out.startswith("COMMITTED:") and head_of(held) != tip, out)
+quiet = held_repo("quiet")
+tip = head_of(quiet)
+rc, out = commit_under(quiet)
+check("no records file: refused as before, with the usual way out",
+      "not verified: no record; run dc_verify.py --tier fast, or pass --verified" in out
+      and head_of(quiet) == tip, out)
+rc, out = commit_under(quiet, "--verified")
+check("no records file: --verified commits as before", out.startswith("COMMITTED:"), out)
+
 print()
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)

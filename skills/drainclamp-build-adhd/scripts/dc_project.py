@@ -240,7 +240,12 @@ def close_line(root: Path, data: dict, rows: list[dict], mid: str) -> str:
     the last open one under `final`. Saying so here spares a resumed agent the refused
     roadmap write (NOT-RUN) that would otherwise be its first sign of the gate.
     Blocking findings come first in every mode but off, as they do in the guard.
+    Before all of them, as there: a `record_hold`, in every mode, so no close is offered.
     """
+    import dc_verify  # deferred, as dc_review below
+    hold = dc_verify.record_hold(root)
+    if hold:
+        return f"do not close the milestone yet: {hold}"
     review = data.get("review") if isinstance(data.get("review"), dict) else {}
     cfg = review.get("config") if isinstance(review.get("config"), dict) else {}
     mode = cfg.get("mode", "off")
@@ -1111,6 +1116,10 @@ def commit_step(root: Path, mid: str, cid: str = "", verified: bool = False,
     if not cfg["enabled"]:
         return ["NOT COMMITTED: auto-commit is off for this project "
                 "(dc_project.py config --autocommit on)"]
+    import dc_verify
+    hold = dc_verify.record_hold(root)
+    if hold:  # --verified does not get round it, and only the hold's own way out clears it
+        return [f"NOT COMMITTED: {hold}"]
     if not verified:
         import dc_review  # deferred: dc_review imports this module
         vouched, why = dc_review.tier_record(root)
