@@ -57,6 +57,12 @@ for name in ("pre-commit", "commit-msg", "post-checkout", "reference-transaction
 git(tmp, "config", "--global", "core.hooksPath", str(hooks))
 git(tmp, "config", "--global", "commit.gpgsign", "true")
 git(tmp, "config", "--global", "gpg.program", "no-such-signer")
+# Nor may the user's templates or default branch reach the build.
+theirs = tmp / "theirtemplate"
+theirs.mkdir()
+(theirs / "marker").write_text("x", encoding="utf-8")
+git(tmp, "config", "--global", "init.templateDir", str(theirs))
+git(tmp, "config", "--global", "init.defaultBranch", "trunk")
 
 starts = []
 real_popen = subprocess.Popen
@@ -101,6 +107,7 @@ def clean():
     check("by the made-up identity, not an inherited one",
           who.split("|")[1::2] == [EMAIL, EMAIL] and "Someone" not in who, who)
     check("set in its own config", out(one, "config", "--local", "user.email") == EMAIL)
+    check("nothing from the user's git template", not (one / ".git" / "marker").exists())
     check("hooks point nowhere", out(one, "config", "--local", "core.hooksPath") == ".git/nohooks")
 
 
