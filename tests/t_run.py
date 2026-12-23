@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -115,7 +116,7 @@ class Case:
         self.release(name).write_bytes(b"")
 
 
-LAST = re.compile(r"^DCRUN: exit (\d), waited [\d.]+s, ran [\d.]+s, processes .+$")
+LAST = re.compile(r"^DCRUN: exit (\d), waited [\d.]+s, ran [\d.]+s, processes:? .+$")
 
 
 def last(out):
@@ -161,15 +162,23 @@ def settings():
     check("run.json is read", got == {"places": 3, "floor_gb": 1.5, "classic": True}, got)
     check("reading the settings makes no queue folder", not (c.queue / "queue").exists())
     defaults = {"places": 1, "floor_gb": 2.5, "classic": False}
-    for label, text in (("broken", "{"), ("not an object", "[1]"), ("missing", None),
-                        ("bad values", '{"places": true, "floor_gb": -1, "classic": "yes"}')):
+    for label, text in (("broken", "{"), ("not an object", "[1]"),
+                        ("bad values", '{"places": true, "floor_gb": -1, "classic": "yes"}'),
+                        ("missing", None)):
         path = c.queue / "run.json"
         path.unlink(missing_ok=True)
         if text is not None:
             path.write_text(text, encoding="utf-8")
         code, out = c.run([sys.executable, "-c", "pass"], "--max-wait", "1")
-        check(f"run.json {label}: the defaults, and it says so",
-              dc_run.settings() == defaults and "default" in out, (dc_run.settings(), code, out))
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            got = dc_run.settings()
+        if label == "missing":
+            check("run.json missing: the defaults, and nothing is printed",
+                  got == defaults and said.getvalue() == "" and "run.json" not in out, (got, code, out))
+        else:
+            check(f"run.json {label}: the defaults, and it says so",
+                  got == defaults and "default" in out, (got, code, out))
     os.environ.pop("DC_QUEUE_DIR")
 
 
@@ -364,9 +373,292 @@ def replaced():
     check("its successor gets the turn", c.finish(new)[0] == 0 and c.finish(holder)[0] == 0, c.text(new))
 
 
+# A process tree the cleanup cases can watch. Every member ends by itself after its limit.
+TREE = tmp / "tree.py"
+TREE.write_text("""import os, subprocess, sys, time
+def mark(name, pid):
+    path = os.path.join(sys.argv[2], name)
+    with open(path + '.part', 'w') as f:
+        f.write(str(pid))
+    os.replace(path + '.part', path)
+role, marks = sys.argv[1], sys.argv[2]
+if role == 'many':
+    for _ in range(int(sys.argv[3]) - 1):
+        subprocess.run([sys.executable, '-c', 'pass'], timeout=30)
+    sys.exit(0)
+name, release = sys.argv[3], sys.argv[4]
+def linger():
+    end = time.time() + 30
+    while time.time() < end and not os.path.exists(release):
+        time.sleep(0.05)
+mark(name + '.' + role, os.getpid())
+if role == 'leaf':
+    linger()
+    sys.exit(0)
+quiet = {'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL} if role == 'leaver' else {}
+leaf = subprocess.Popen([sys.executable, '-B', __file__, 'leaf', marks, name, release], **quiet)
+if role == 'child':
+    linger()
+    leaf.wait()
+else:  # leave the leaf behind
+    end = time.time() + 10
+    while not os.path.exists(os.path.join(marks, name + '.leaf')) and time.time() < end:
+        time.sleep(0.02)
+""", encoding="utf-8")
+
+# A chain of parents: `depth` more of itself, then the run.
+CHAIN = tmp / "chain.py"
+CHAIN.write_text("""import json, os, subprocess, sys, time
+depth, marks, release, session, argv = json.loads(sys.argv[1])
+if session == 'here':
+    os.environ['CLAUDE_PID'] = str(os.getpid())
+    session = ''
+if depth:
+    argv_next = [sys.executable, '-B', __file__, json.dumps([depth - 1, marks, release, session, argv])]
+    proc = subprocess.Popen(argv_next)
+else:
+    with open(os.path.join(marks, 'out'), 'wb') as f:
+        proc = subprocess.Popen(argv, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+path = os.path.join(marks, 'chain%d' % depth)
+with open(path + '.part', 'w') as f:
+    f.write(str(proc.pid))
+os.replace(path + '.part', path)
+end = time.time() + 30
+while time.time() < end and not os.path.exists(release):
+    time.sleep(0.05)
+""", encoding="utf-8")
+
+# Two runs inside one process, the library way.
+TWICE = tmp / "twice.py"
+TWICE.write_text("""import json, sys, threading
+sys.path.insert(0, sys.argv[1])
+import dc_run
+def one(name, argv, limit):
+    got = dc_run.execute(argv, timeout=limit)
+    with open(sys.argv[2] + '/' + name + '.result', 'w') as f:
+        json.dump([got.status, got.processes], f)
+threads = [threading.Thread(target=one, args=(n, a, t)) for n, a, t in json.loads(sys.argv[3])]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+""", encoding="utf-8")
+
+# A venv's python is a launcher that starts the real one, so each counts twice.
+PER_PYTHON = 2 if os.name == "nt" and sys.prefix != sys.base_prefix else 1
+marked: set[int] = set()  # every pid a tree or chain noted; all of them are this suite's own
+
+
+def alive(pid):
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            state = Path(f"/proc/{pid}/stat")
+            return not state.exists() or state.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.OpenProcess(0x100000, False, pid)
+    if not handle:
+        return False
+    try:
+        return kernel.WaitForSingleObject(handle, 0) == 0x102
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def until(test, limit=10):
+    end = time.time() + limit
+    while not test() and time.time() < end:
+        time.sleep(0.05)
+    return test()
+
+
+def noted(marks, name):
+    found = []
+
+    def read():  # Windows can refuse a file for a moment after it is renamed into place
+        with contextlib.suppress(OSError, ValueError):
+            found.append(int((marks / name).read_text()))
+        return bool(found)
+
+    if not until(read):
+        return 0
+    marked.add(found[0])
+    return found[0]
+
+
+def tree(case, name="t", role="child"):
+    return [sys.executable, "-B", str(TREE), role, str(case.log), name, str(case.release(name))]
+
+
+def other_tree(case):
+    """The same tree under a child that is not Python."""
+    words = " ".join(f'"{word}"' for word in tree(case))
+    if os.name == "nt":
+        script = case.dir / "other.cmd"
+        script.write_text(f"@{words}\n", encoding="mbcs")
+        return [str(script)]
+    return ["sh", "-c", f"{words}; :"]
+
+
+def pids(case, name="t"):
+    return [noted(case.log, f"{name}.child"), noted(case.log, f"{name}.leaf")]
+
+
+def gone(found, limit=8):
+    return all(found) and until(lambda: not any(alive(p) for p in found), limit)
+
+
+def cleanup():
+    for label, argv_of in (("python", tree), ("other", other_tree)):
+        c = Case(f"limit-{label}")
+        proc = c.start("a", argv_of(c), "--timeout", "4")
+        found = pids(c)
+        code, out = c.finish(proc)
+        check(f"{label}: the time limit leaves no grandchild", code == 5 and gone(found), (code, found, out))
+
+        c = Case(f"runner-{label}")
+        proc = c.start("a", argv_of(c))
+        found = pids(c)
+        up = all(found) and all(alive(p) for p in found)
+        proc.kill()
+        proc.wait(10)
+        check(f"{label}: a killed runner leaves no grandchild", up and gone(found), found)
+
+        c = Case(f"parent-{label}")
+        parent, runner = chain(c, argv_of(c))
+        found = pids(c)
+        up = all(found) and all(alive(p) for p in found)
+        parent.kill()
+        parent.wait(10)
+        check(f"{label}: a dead parent ends the run and its tree", up and gone(found) and gone([runner]),
+              (found, runner))
+
+    c = Case("session")
+    host = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    started.append(host)
+    c.outputs[host] = c.dir / "host.out"
+    proc = c.start("a", tree(c), CLAUDE_PID=str(host.pid))
+    found = pids(c)
+    host.kill()
+    host.wait(10)
+    ended = gone(found)
+    code, out = c.finish(proc, limit=8)
+    check("a dead host session ends the tree, NOT RUN", ended and code == 6 and "NOT RUN" in out, (code, out))
+
+    c = Case("ancestor")
+    top, _ = chain(c, tree(c), depth=2, session="here")
+    middle = noted(c.log, "chain2")
+    runner = noted(c.log, "chain0")
+    found = pids(c)
+    up = all(found) and all(alive(p) for p in found)
+    if middle:
+        os.kill(middle, signal.SIGTERM)
+    check("a dead ancestor below the host session ends the run", up and gone(found) and gone([runner]),
+          (found, runner, top.poll()))
+
+    c = Case("orphaned-wait")
+    holder = c.start("a", c.job("a"))
+    c.seen("start a")
+    parent, runner = chain(c, c.job("b"))
+    until(lambda: len(tickets(c)) == 2)
+    parent.kill()
+    parent.wait(10)
+    quit_early = gone([runner])
+    c.go("a")
+    c.finish(holder)
+    check("a waiting run whose parent died never starts its command",
+          quit_early and "start b" not in c.lines(), c.lines())
+
+    c = Case("leftover")
+    code, out = c.run(tree(c, role="leaver"))
+    found = [noted(c.log, "t.leaf")]
+    check("a run that ends normally leaves nothing behind", code == 0 and gone(found), (code, found, out))
+
+    c = Case("replaced-tree")
+    argv = tree(c, role="orphan")
+    old = c.start("old", argv, CLAUDE_CODE_SESSION_ID="s")
+    found = pids(c)
+    exited = until(lambda: not alive(found[0]))  # only the grandchild is left, holding the output
+    (c.log / "t.leaf").unlink()
+    new = c.start("new", argv, CLAUDE_CODE_SESSION_ID="s")
+    ended = gone(found[1:])
+    code, out = c.finish(old, limit=8)
+    check("a replaced run ends the tree its command left behind", exited and ended and code == 6, (code, out))
+    noted(c.log, "t.leaf")
+    c.go("t")
+    check("its successor passes", c.finish(new)[0] == 0, c.text(new))
+
+
+def chain(case, argv, depth=0, session=""):
+    """Test-owned parents over a run: (the top process, the pid of the run)."""
+    full = [sys.executable, "-B", str(RUN), "run", "--", *argv]
+    data = json.dumps([depth, str(case.log), str(case.release("chain")), session, full])
+    top = subprocess.Popen([sys.executable, "-B", str(CHAIN), data], cwd=str(case.folder), env=case.env())
+    started.append(top)
+    case.outputs[top] = case.log / "out"
+    return top, noted(case.log, "chain0")
+
+
+def counting():
+    c = Case("count", places=2)
+    os.environ["DC_QUEUE_DIR"] = str(c.queue)
+    try:
+        for n in (1, 4):
+            got = dc_run.execute([sys.executable, "-B", str(TREE), "many", str(c.log), str(n)], timeout=30)
+            if os.name == "nt":
+                check(f"{n} processes are counted as {n}",
+                      got.status == "PASS" and got.processes == n * PER_PYTHON, got)
+            else:
+                check("not counted here", got.status == "PASS" and got.processes is None, got)
+        code, out = c.run([sys.executable, "-c", "pass"])
+        want = f"processes {PER_PYTHON}" if os.name == "nt" else "processes: not counted on this system"
+        check("the last line says how many processes", last(out).endswith(want), out)
+
+        if os.name == "nt":
+            real, said = dc_run._assign, io.StringIO()
+            dc_run._assign = lambda *a: False
+            try:
+                with contextlib.redirect_stdout(said):
+                    got = dc_run.execute([sys.executable, "-c", "print('ran')"], timeout=10)
+            finally:
+                dc_run._assign = real
+            check("a job that can't be joined: the command still runs, cleanup is said to be partial",
+                  got.status == "PASS" and "ran" in got.output and got.processes is None
+                  and "partial" in said.getvalue(), (got, said.getvalue()))
+    finally:
+        os.environ.pop("DC_QUEUE_DIR")
+
+
+def two_in_one():
+    c = Case("twice", places=2)
+    runs = [["short", tree(c, "s"), 4], ["long", tree(c, "l"), 25]]
+    proc = subprocess.Popen([sys.executable, "-B", str(TWICE), str(SCRIPTS), str(c.log), json.dumps(runs)],
+                            cwd=str(c.folder), env=c.env())
+    started.append(proc)
+    c.outputs[proc] = c.dir / "twice.out"
+    short, long = pids(c, "s"), pids(c, "l")
+    ended = gone(short) and until(lambda: (c.log / "short.result").exists())
+    time.sleep(0.5)
+    spared = all(long) and all(alive(p) for p in long) and proc.poll() is None
+    c.go("l")
+    until(lambda: (c.log / "long.result").exists(), 20)
+    proc.wait(15)
+    got = [json.loads((c.log / f"{n}.result").read_text()) for n in ("short", "long")]
+    count = 2 * PER_PYTHON if os.name == "nt" else None
+    check("ending one run leaves the caller and the other run alone", ended and spared, (short, long))
+    check("each run has its own result and count", got == [["TIMEOUT", count], ["PASS", count]], got)
+
+
 try:
     for part in (basics, settings, turns, two_places, killed_holder, never_a_turn, memory, way_back, waiting,
-                 replaced):
+                 replaced, cleanup, counting, two_in_one):
         part()
 finally:
     for path in releases:
@@ -377,6 +669,8 @@ finally:
             proc.wait(15)
         except subprocess.TimeoutExpired:
             proc.kill()
+    left = [pid for pid in marked if not gone([pid], 3)]
+    check("no process of this suite is left", not left, left)
     time.sleep(0.3)
     shutil.rmtree(tmp, ignore_errors=True)
 
