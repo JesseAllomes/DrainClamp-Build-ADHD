@@ -18,9 +18,9 @@ from pathlib import Path
 # A suite started by another suite still guards the real home, not its parent's throwaway one.
 REAL = Path(os.environ.get("DC_REAL_HOME") or Path.home())
 # Live sessions write these all the time, so only a temporary folder named in them is ours.
-SHARED = ("projects.json", "resume", "resume-hook.log")
-# There only while a live session writes the registry: its lock and its half-written file.
-PASSING = re.compile(r"\.dc\.lock|\.projects\.json\.\d+\.tmp")
+SHARED = ("projects.json", "swarm.json", "resume", "resume-hook.log")
+# There only while a live session writes the registry or the swarm record: locks and half-written files.
+PASSING = re.compile(r"\.dc\.lock|swarm(-[^/]+)?\.lock|\.(projects|swarm)\.json\.\d+\.tmp")
 TEMP = str(Path(tempfile.gettempdir()).resolve()).replace("\\", "/").casefold()
 
 

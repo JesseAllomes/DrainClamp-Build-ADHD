@@ -3,6 +3,7 @@ import home_guard  # noqa: F401  first, before anything can look up the home fol
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -61,6 +62,11 @@ for name, body, bad in (
         ("live-session", "(real / '.drainclamp/projects.json').write_bytes(b'{\"root\": \"D:/work/repo\"}')", False),
         ("live-lock", "(real / '.drainclamp/.dc.lock').write_bytes(b'{\"pid\": 1}')", False),
         ("live-half-write", "(real / '.drainclamp/.projects.json.123.tmp').write_bytes(b'{')", False),
+        ("live-swarm", "(real / '.drainclamp/swarm.json').write_bytes(b'{\"root\": \"D:/work/repo\"}')", False),
+        ("live-swarm-lock", "(real / '.drainclamp/swarm.lock').write_bytes(b'{\"pid\": 1}')", False),
+        ("live-claim-lock", "(real / '.drainclamp/swarm-ab12.lock').write_bytes(b'{\"pid\": 1}')", False),
+        ("live-swarm-half", "(real / '.drainclamp/.swarm.json.123.tmp').write_bytes(b'{')", False),
+        ("swarm-temp", "(real / '.drainclamp/swarm.json').write_text(str(real), encoding='utf-8')", True),
         ("other-tmp", "(real / '.drainclamp/.config.json.123.tmp').write_bytes(b'{')", True)):
     rc, out, real = suite(name, body)
     if bad:
@@ -73,5 +79,6 @@ late = [p.name for p in sorted(TESTS.glob("t_*.py"))
         if not re.match(r"import home_guard\b", re.sub(r'\A(?:#.*\n)*(?:""".*?"""\n)?\s*', "", p.read_text(encoding="utf-8"), count=1, flags=re.S))]
 check("every suite imports the guard first", not late, late)
 
+shutil.rmtree(tmp, ignore_errors=True)
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)
