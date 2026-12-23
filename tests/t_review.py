@@ -990,6 +990,91 @@ car.write_text(json.dumps(raw), encoding="utf-8")
 rc, out = rv(gd, "scope", "--round", "R1")
 check("a fixer edit to the review store is a SCOPE-BREACH (exit 4)", rc == 4 and ".agent/" in out, out)
 
+# -- resolve's own write is no breach: scope can be run again after it ----------------------------
+def scoped(name, *batch):
+    """R1 with every finding ticketed, the fix applied to a.py and a passing scope check."""
+    root = fixing_repo(name, *batch)
+    for f in side(root)["findings"]:
+        rv(root, "ticket", "--round", "R1", "--id", f["id"], "--allow", "a.py", "--file", "-", stdin="TICKET\n")
+    (root / "a.py").write_text(FIX, encoding="utf-8")
+    rv(root, "scope", "--round", "R1")
+    return root
+
+
+def hand(root, change):
+    path = root / ".agent" / "drainclamp-project.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    change(data["review"])
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def rescope(name, root, passes, rid="R1"):
+    rc, out = rv(root, "scope", "--round", rid)
+    check(name, (rc == 0 and "scope ok" in out) if passes else (rc == 4 and ".agent/" in out), out)
+
+
+FIX = A_PY.replace("range(len(items) - 1)", "range(len(items))")
+ONE = finding("loop stops one item early", "for i in range(len(items) - 1):")
+TWO = finding("sum ignores its list", "total += items[i]", line=4)
+
+s1 = scoped("rescope-one", ONE)
+before = side(s1)["rounds"][0]["fix"]
+rv(s1, "resolve", "--id", "r1", "--fixed")
+after = side(s1)["rounds"][0]["fix"]
+check("resolve re-pins only the guard: the scope evidence stays as it was",
+      {k: v for k, v in after.items() if k != "guard"} == {k: v for k, v in before.items() if k != "guard"},
+      (before, after))
+rescope("scope is ok again after resolve --fixed", s1, True)
+rc, out = rv(s1, "finish", "--round", "R1")
+check("and the round finishes", rc == 0 and "REVIEW-PASS" in out, out)
+
+s2 = scoped("rescope-batch", ONE, TWO)
+rv(s2, "resolve", "--round", "R1", "--file", "-",
+   stdin="\n".join([json.dumps({"id": "r1", "verdict": "RESOLVED", "note": "ok"}),
+                    json.dumps({"id": "r2", "verdict": "NOT-RESOLVED", "note": "still skips"})]))
+rescope("scope is ok again after a batch re-check that reopened one", s2, True)
+
+s3 = scoped("rescope-old-pin", ONE)
+
+
+def _old_pin(data):
+    fx = data["review"]["rounds"][0]["fix"]
+    del fx["records"], fx["records_at"]
+    fx["guard"] = dc_review.guard_digest(s3, dc_review.review_of(data))
+    return data
+
+
+dc_project.mutate(s3 / ".agent", _old_pin)
+rv(s3, "resolve", "--id", "r1", "--fixed")
+rescope("a fix pinned with the whole records file is re-pinned the same way", s3, True)
+
+# A later round's ticket for an earlier round's finding: the pin to move is not on f["round"].
+s4 = scoped("rescope-later-round", ONE)
+rv(s4, "resolve", "--id", "r1", "--reopen", "--note", "again")
+rv(s4, "finish", "--round", "R1")
+green(s4)
+rv(s4, "packet", "--milestone", "m1", "--only", "a.py")
+rv(s4, "decide", "--set", "r1=fix")
+rv(s4, "ticket", "--round", "R2", "--id", "r1", "--allow", "a.py", "--file", "-", stdin="TICKET\n")
+(s4 / "a.py").write_text(FIX + "# second try\n", encoding="utf-8")
+rescope("fix-diff round scope ok", s4, True, "R2")
+rv(s4, "resolve", "--id", "r1", "--fixed")
+rescope("scope is ok again for the round that holds the ticket", s4, True, "R2")
+
+s5 = scoped("rescope-hand-flip", ONE)
+hand(s5, lambda r: r["findings"][0].update(status="fixed"))
+rescope("a hand flip to fixed is still a breach", s5, False)
+
+s6 = scoped("rescope-hand-then-resolve", ONE, TWO)
+hand(s6, lambda r: r["findings"][1].update(status="fixed"))
+rv(s6, "resolve", "--id", "r1", "--fixed")
+rescope("a hand edit is still a breach when a resolve follows it", s6, False)
+
+s7 = scoped("rescope-decide", ONE, TWO)
+rv(s7, "decide", "--set", "r2=dismiss:not a defect")
+rv(s7, "resolve", "--id", "r1", "--fixed")
+rescope("a decision made after scope is still a breach when a resolve follows it", s7, False)
+
 # -- verify records: a real run after the fixer is no breach, a forged record is ---------------
 FIX = A_PY.replace("range(len(items) - 1)", "range(len(items))")
 vr = fixing_repo("records-rerun", finding("loop stops one item early", "for i in range(len(items) - 1):"))
