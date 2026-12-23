@@ -560,6 +560,128 @@ check("(1.21.4) a cache named itself is still read", "crate/target/debug/y.py" i
 check("(1.21.4) nothing there is unresolved", got_of("nothing/**") == ([], ["nothing/**"], []), str(got_of("nothing/**")))
 check("(1.21.4) outside stays outside", got_of("../x") == ([], [], ["../x"]) and got_of("../*.py")[1] == ["../*.py"], str(got_of("../x", "../*.py")))
 
+# --- m57: a state write can't break an open fix window -------------------------
+import dc_verify  # noqa: E402
+
+
+def script(root, name, *args, stdin=None):
+    return subprocess.run(
+        [sys.executable, "-B", str(SCRIPTS / name), *args], capture_output=True,
+        text=True, env=TEST_ENV, input=stdin, cwd=root, timeout=60,
+    )
+
+
+def rv(root, *args, stdin=None):
+    return script(root, "dc_review.py", "--root", str(root), *args, stdin=stdin)
+
+
+def fix_window():
+    """A repository with one confirmed finding, ticketed; no fixer registered yet."""
+    d = newrepo()
+    (d / ".gitignore").write_text(".agent/\n", encoding="utf-8")
+    (d / "tool.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8", newline="\n")
+    rows = roadmap(Path(tempfile.mkdtemp(prefix="dcrm-")), [("m1", "add", "tool.py", "active")])
+    run(d, "--set", "ROADMAP", "--file", str(rows))
+    finding = json.dumps({"severity": "high", "category": "correctness", "file": "tool.py",
+                          "line": 2, "symbol": "add", "claim": "add subtracts",
+                          "scenario": "add(1, 2) returns -1", "evidence": "    return a - b",
+                          "confidence": 0.9, "decision": ""})
+    dc_verify.save_record(d / ".agent", dc_verify.TIER_RECORD_PREFIX + "milestone",
+                          dc_verify.verify_digest(d), "pass", "v.log", dc_verify.tree_fingerprint(d))
+    steps = [rv(d, "config", "--mode", "milestone"),
+             rv(d, "packet", "--milestone", "m1", "--depth", "final"),
+             rv(d, "run", "--round", "R1", "--role", "critic-a", "--model", "x"),
+             rv(d, "ingest", "--round", "R1", "--role", "critic-a", "--file", "-", stdin=finding)]
+    found = dc_project.load(d / ".agent")["review"]["findings"]
+    if not found:
+        raise SystemExit("m57 fixture: " + " | ".join(p.stdout + p.stderr for p in steps))
+    fid = found[0]["id"]
+    steps += [rv(d, "run", "--round", "R1", "--role", "refuter", "--model", "x"),
+              rv(d, "adjudicate", "--round", "R1", "--file", "-", stdin=json.dumps(
+                  {"id": fid, "verdict": "CONFIRMED", "note": "tool.py:2 subtracts"})),
+              rv(d, "decide", "--set", f"{fid}=fix"),
+              rv(d, "ticket", "--round", "R1", "--id", fid, "--allow", "tool.py", "--file", "-",
+                 stdin="TICKET\n")]
+    bad = [p.stdout + p.stderr for p in steps if p.returncode != 0]
+    check("(m57) fix window fixture built", not bad, str(bad[:2]))
+    return d
+
+
+def fixer(d):
+    return rv(d, "run", "--round", "R1", "--role", "fixer", "--model", "x")
+
+
+def state_bytes(d):
+    return (d / ".agent" / "drainclamp-state.md").read_bytes()
+
+
+fw = fix_window()
+check("(m57) a write works before the fixer", run(fw, "--append-log", "before").returncode == 0)
+fixer(fw)
+held = state_bytes(fw)
+for name, args in (("--append-log", ["--append-log", "during"]), ("--mark", ["--mark", "m1=pending"]),
+                   ("--set", ["--set", "ARCH", "--file", str(fw / "tool.py")])):
+    w = run(fw, *args)
+    check(f"(m57) {name} refused in the fix window, state unchanged",
+          w.returncode == 2 and state_bytes(fw) == held, f"rc={w.returncode} {w.stderr.strip()}")
+text = run(fw, "--append-log", "during").stderr
+check("(m57) refusal names the round, both ways out and where to save",
+      "R1" in text and "dc_review.py" in text and "finish --round R1" in text
+      and 'abort --round R1 --reason' in text and ".agent/next-steps.md" in text, text)
+
+# DrainClamp's own writes do not go through the state write, so they still run.
+(fw / ".agent" / "next-steps.md").write_text("saved\n", encoding="utf-8")
+own = [run(fw, "--compact-check", "--host", "claude"), run(fw, "--running", "add", "job"),
+       run(fw, "--running", "done", "job"), run(fw, "--pending-question", "set"),
+       run(fw, "--pending-question", "clear"),
+       script(fw, "dc_session.py", "--resume", str(fw), "--host", "claude", "--session", "s1"),
+       script(fw, "dc_install.py", "--compact-hook", stdin=json.dumps({"cwd": str(fw)}))]
+# The hook body is --resume-hook-run; plain --resume-hook would install it into the real home.
+dc_state.mark_resume(fw)
+own.append(script(fw, "dc_install.py", "--resume-hook-run", stdin=json.dumps({"cwd": str(fw)})))
+check("(m57) the resume hook prints its capsule in the fix window",
+      "DrainClamp resume after /clear" in own[-1].stdout, own[-1].stdout + own[-1].stderr)
+# --compact-check answers 2 for "not yet"; that is its verdict, not a failure.
+check("(m57) automatic writes run in the fix window",
+      own[0].returncode in (0, 2) and all(p.returncode == 0 for p in own[1:])
+      and not any("Traceback" in p.stderr for p in own) and state_bytes(fw) == held,
+      str([(p.returncode, p.stderr.strip()[:200]) for p in own]))
+scoped = rv(fw, "scope", "--round", "R1")
+check("(m57) scope is ok after all of that", scoped.returncode == 0, scoped.stdout + scoped.stderr)
+check("(m57) still refused after scope, until the round closes",
+      run(fw, "--append-log", "after scope").returncode == 2)
+ab = rv(fw, "abort", "--round", "R1", "--reason", "test abort")
+w = run(fw, "--append-log", "after abort")
+check("(m57) a write works after abort", "aborted" in ab.stdout and w.returncode == 0,
+      ab.stdout + ab.stderr + w.stderr)
+
+# Shapes the sidecar can take, edited by hand.
+fw = fix_window()
+fixer(fw)
+side = fw / ".agent" / "drainclamp-project.json"
+good = side.read_text(encoding="utf-8")
+
+
+def writes_with(change):
+    data = json.loads(good)
+    change(data["review"]["rounds"][0])
+    side.write_text(json.dumps(data), encoding="utf-8")
+    return run(fw, "--append-log", "shape").returncode
+
+
+check("(m57) a finished round does not block", writes_with(lambda r: r.update(finished="2026-01-01")) == 0)
+check("(m57) a new fix batch with no fixer yet does not block",
+      writes_with(lambda r: r["fix"].update(runs_at=len(r["runs"]))) == 0)
+check("(m57) a ticket with no guard does not block", writes_with(lambda r: r["fix"].pop("guard")) == 0)
+for name, raw in (("garbage", b"{not json"), ("not text", b"\xff\xfe\x00"), ("a list", b"[]"),
+                  ("review a number", b'{"review": 5}'), ("rounds a string", b'{"review": {"rounds": "x"}}'),
+                  ("odd round", b'{"review": {"rounds": [1, {"fix": {"guard": "g", "runs_at": 0}, "runs": [1]}]}}')):
+    side.write_bytes(raw)
+    w = run(fw, "--append-log", "unreadable")
+    check(f"(m57) sidecar {name}: the write is not blocked", w.returncode == 0, w.stderr.strip()[-300:])
+side.unlink()
+check("(m57) no sidecar: the write is not blocked", run(fw, "--append-log", "none").returncode == 0)
+
 print()
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)
