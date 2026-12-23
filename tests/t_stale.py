@@ -103,8 +103,10 @@ check("both agents' work is present after the retry",
       any("component A" in ln and "done" in ln for ln in rows)
       and any("component B" in ln for ln in rows), str(rows))
 
-# The flag is opt-in: without it, last write still wins
+# The flag is opt-in: without it, last write still wins. Losing rows needs its own yes.
 r = write_roadmap(repo, "| z | replaced wholesale | z.py | pending |\n")
+check("without the flag a write that loses rows is still refused", r.returncode == 2 and "a, b" in r.stderr, r.stderr[:200])
+r = write_roadmap(repo, "| z | replaced wholesale | z.py | pending |\n", "--allow-drop", "2")
 check("without the flag the default is unchanged", r.returncode == 0, r.stderr[:60])
 check("last write still wins when no expectation is given",
       any("replaced wholesale" in ln for ln in roadmap_rows(repo)))
