@@ -682,6 +682,100 @@ for name, raw in (("garbage", b"{not json"), ("not text", b"\xff\xfe\x00"), ("a 
 side.unlink()
 check("(m57) no sidecar: the write is not blocked", run(fw, "--append-log", "none").returncode == 0)
 
+# -- m57 c2: --set never drops roadmap rows or decisions silently ------------
+def decisions_file(root, lines):
+    p = root / "dec.md"
+    p.write_bytes("".join(ln + "\n" for ln in lines).encode("utf-8"))
+    return p
+
+
+def set_dec(root, lines, *extra):
+    return run(root, "--set", "DECISIONS", "--file", str(decisions_file(root, lines)), *extra)
+
+
+def refused(name, root, proc, held, *texts):
+    check(name, proc.returncode == 2 and state_bytes(root) == held
+          and all(t in proc.stderr for t in texts), f"rc={proc.returncode} {proc.stdout}{proc.stderr.strip()}")
+
+
+keep = newrepo()
+many = [f"- choice d{n:03d} -> yes (user)" for n in range(1, 110)]
+check("(m57 c2) 109 decisions saved", set_dec(keep, many).returncode == 0)
+held = state_bytes(keep)
+stale = ["- choice from an old session -> no (user)"]
+refused("(m57 c2) a stale file with none of the 109 is refused, state unchanged", keep, set_dec(keep, stale), held,
+        "109", "SHOWING 5/109", "d001", "d005", "stale", "--allow-drop 109")
+check("(m57 c2) the list stops after the first few", "d006" not in set_dec(keep, stale).stderr)
+refused("(m57 c2) a stale file with some of them is refused", keep, set_dec(keep, many[:100]), held,
+        "lose 9 ", "d101", "--allow-drop 9")
+check("(m57 c2) a kept line is not listed as lost", "d100" not in set_dec(keep, many[:100]).stderr)
+for wrong in ("8", "10", "0"):
+    refused(f"(m57 c2) --allow-drop {wrong} when 9 would be lost is refused with the real number", keep,
+            set_dec(keep, many[:100], "--allow-drop", wrong), held, "lose 9 ", "--allow-drop 9")
+edited = ["- choice d001 -> yes, always (user)"] + many[1:]
+refused("(m57 c2) an edited line counts as one dropped", keep, set_dec(keep, edited), held,
+        "lose 1 ", "d001", "edited line counts", "--allow-drop 1")
+refused("(m57 c2) --allow-drop when nothing is lost is refused", keep,
+        set_dec(keep, many, "--allow-drop", "2"), held, "lose 0 ")
+for name, args in (("ARCH", ["--set", "ARCH", "--file", str(keep / "dec.md")]),
+                   ("VERIFY", ["--set", "VERIFY", "--file", str(keep / "dec.md")]),
+                   ("--append-log", ["--append-log", "x"]), ("--mark", ["--mark", "m1=done"]),
+                   ("--supersede", ["--supersede", "1", "--by", "2"]), ("no write", ["--show"])):
+    w = run(keep, *args, "--allow-drop", "1")
+    check(f"(m57 c2) --allow-drop with {name} is an error",
+          w.returncode == 2 and "--allow-drop goes with" in w.stderr and state_bytes(keep) == held, w.stderr.strip())
+w = run(keep, "--supersede", "1", "--by", "2")
+check("(m57 c2) --supersede needs no flag", w.returncode == 0, w.stderr)
+w = set_dec(keep, many + ["- added -> yes (user)"])
+check("(m57 c2) a file from before the --supersede loses that line", w.returncode == 2 and "lose 1 " in w.stderr,
+      w.stderr)
+now = dc_state.State.parse(state_bytes(keep).decode("utf-8")).sections["DECISIONS"].split("\n")
+w = set_dec(keep, now[:100], "--allow-drop", "9")
+check("(m57 c2) the exact number lets it through", w.returncode == 0 and "d101" not in
+      state_bytes(keep).decode("utf-8"), w.stderr)
+w = set_dec(keep, now[:100] + ["- added -> yes (user)"])
+check("(m57 c2) adding lines needs no flag", w.returncode == 0, w.stderr)
+
+twice = newrepo()
+long_line = "- " + "long " * 30 + "tail (user)"
+set_dec(twice, [many[0], many[0], long_line])
+held = state_bytes(twice)
+refused("(m57 c2) a line twice on disk and once in the file is one dropped", twice,
+        set_dec(twice, [many[0], long_line]), held, "lose 1 ", "d001")
+w = set_dec(twice, [many[0], many[0]])
+check("(m57 c2) a long lost line is cut to 80 characters",
+      w.returncode == 2 and long_line[:77] + "..." in w.stderr and "tail" not in w.stderr, w.stderr)
+
+blank = newrepo()
+set_dec(blank, ["no open questions"])
+w = set_dec(blank, many[:2])
+check("(m57 c2) replacing the 'no open questions' line needs no flag", w.returncode == 0, w.stderr)
+
+rows_all = [("m1", "one", "a.py", "done"), ("m2", "two", "b.py", "active"), ("m3", "three", "c.py", "pending")]
+kr = newrepo()
+
+
+def set_rows(rows, *extra):
+    return run(kr, "--set", "ROADMAP", "--file", str(roadmap(kr, rows)), *extra)
+
+
+check("(m57 c2) roadmap saved", set_rows(rows_all).returncode == 0)
+held = state_bytes(kr)
+refused("(m57 c2) a roadmap file with none of the rows is refused", kr,
+        set_rows([("m9", "old", "z.py", "pending")]), held, "lose 3 ", "m1, m2, m3", "stale", "--allow-drop 3")
+refused("(m57 c2) a roadmap file with some of the rows is refused", kr, set_rows(rows_all[:1]), held,
+        "lose 2 ", "m2, m3", "--allow-drop 2")
+refused("(m57 c2) a wrong N for rows is refused with the real number", kr,
+        set_rows(rows_all[:1], "--allow-drop", "3"), held, "lose 2 ", "--allow-drop 2")
+w = set_rows([("m3", "three", "c.py", "pending"), ("m1", "renamed goal", "a.py", "done"), rows_all[1],
+              ("m4", "four", "d.py", "pending")])
+check("(m57 c2) adding, reordering and rewording rows needs no flag", w.returncode == 0, w.stderr)
+check("(m57 c2) --mark and --close need no flag",
+      run(kr, "--mark", "m3=active").returncode == 0 and run(kr, "--close", "m2").returncode == 0)
+w = set_rows(rows_all[:2], "--allow-drop", "2")
+check("(m57 c2) the exact number of rows lets it through",
+      w.returncode == 0 and "| m4 |" not in state_bytes(kr).decode("utf-8"), w.stderr)
+
 print()
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)
