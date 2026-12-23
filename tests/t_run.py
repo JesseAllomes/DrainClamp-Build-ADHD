@@ -446,7 +446,7 @@ for t in threads:
 
 # A venv's python is a launcher that starts the real one, so each counts twice.
 PER_PYTHON = 2 if os.name == "nt" and sys.prefix != sys.base_prefix else 1
-marked: set[int] = set()  # every pid a tree or chain noted; all of them are this suite's own
+marked: dict[int, float] = {}  # every pid a tree or chain noted -> when it wrote its note
 
 
 def alive(pid):
@@ -463,11 +463,18 @@ def alive(pid):
     kernel.OpenProcess.restype = wintypes.HANDLE
     kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    handle = kernel.OpenProcess(0x100000, False, pid)
+    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.c_void_p] * 4
+    handle = kernel.OpenProcess(0x101000, False, pid)
     if not handle:
         return False
     try:
-        return kernel.WaitForSingleObject(handle, 0) == 0x102
+        if kernel.WaitForSingleObject(handle, 0) != 0x102:
+            return False
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if pid not in marked or not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            return True
+        born = (times[0].dwHighDateTime << 32 | times[0].dwLowDateTime) / 1e7 - 11644473600
+        return born <= marked[pid]  # born after the note: another suite's process got the freed id
     finally:
         kernel.CloseHandle(handle)
 
@@ -484,12 +491,13 @@ def noted(marks, name):
 
     def read():  # Windows can refuse a file for a moment after it is renamed into place
         with contextlib.suppress(OSError, ValueError):
+            when = (marks / name).stat().st_mtime
             found.append(int((marks / name).read_text()))
+            marked[found[0]] = when
         return bool(found)
 
     if not until(read):
         return 0
-    marked.add(found[0])
     return found[0]
 
 
@@ -513,6 +521,21 @@ def pids(case, name="t"):
 
 def gone(found, limit=8):
     return all(found) and until(lambda: not any(alive(p) for p in found), limit)
+
+
+def reused_id():
+    """A freed id that now belongs to a younger process is not a leftover; the noted one is."""
+    if os.name != "nt":
+        return
+    proc = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    try:
+        marked[proc.pid] = time.time() + 1
+        own = alive(proc.pid)
+        marked[proc.pid] = time.time() - 60
+        check("only the noted process counts as alive", own and not alive(proc.pid), proc.pid)
+    finally:
+        del marked[proc.pid]
+        proc.communicate(b"\n", timeout=15)
 
 
 def cleanup():
@@ -658,7 +681,7 @@ def two_in_one():
 
 try:
     for part in (basics, settings, turns, two_places, killed_holder, never_a_turn, memory, way_back, waiting,
-                 replaced, cleanup, counting, two_in_one):
+                 replaced, reused_id, cleanup, counting, two_in_one):
         part()
 finally:
     for path in releases:
