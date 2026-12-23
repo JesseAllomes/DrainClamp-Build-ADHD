@@ -895,7 +895,9 @@ def build_packet(root: Path, rid: str, ms: dict, depth: str, base: str | None,
 def tier_record(root: Path, tiers: tuple[str, ...] = ("final", "milestone", "fast")) -> tuple[str | None, str]:
     """("<tier> PASS <tree>", "") when a passing tier record vouches for the current tree,
     else (None, why): "no record", "it failed" or "files changed since the check".
-    A `record_hold` comes first and is the why: no other tier's pass stands in."""
+    A `record_hold` comes first and is the why: no other tier's pass stands in. The strongest
+    tier goes first, and its fail on these files ends it, even after DC:VERIFY changed and even
+    for a caller that asks weaker `tiers` only."""
     hold = dc_verify.record_hold(root)
     if hold:
         return None, hold
@@ -904,11 +906,16 @@ def tier_record(root: Path, tiers: tuple[str, ...] = ("final", "milestone", "fas
     tree = dc_verify.tree_fingerprint(root)
     cfg = dc_verify.verify_digest(root)
     seen: set[str] = set()
-    for tier in tiers:
+    for tier in sorted(dc_verify.TIER_ORDER, key=dc_verify.TIER_ORDER.get, reverse=True):
         rec = records.get(dc_verify.TIER_RECORD_PREFIX + tier)
         if not isinstance(rec, dict):
             continue
-        if not tree or rec.get("tree") != tree:
+        current = bool(tree) and rec.get("tree") == tree
+        if current and rec.get("status") == "fail":
+            return None, "it failed"
+        if tier not in tiers:
+            continue
+        if not current:
             seen.add("changed")
         elif rec.get("digest") != cfg:
             seen.add("config")
@@ -921,6 +928,17 @@ def tier_record(root: Path, tiers: tuple[str, ...] = ("final", "milestone", "fas
     if "changed" in seen:
         return None, "files changed since the check"
     return None, "DC:VERIFY changed since the check" if seen else "no record"
+
+
+def failed_tier(root: Path) -> str:
+    """The strongest tier that failed on the current tree, or ""."""
+    records = dc_verify.load_records(root / _dcio.AGENT_DIR_NAME)
+    tree = dc_verify.tree_fingerprint(root)
+    for tier in sorted(dc_verify.TIER_ORDER, key=dc_verify.TIER_ORDER.get, reverse=True):
+        rec = records.get(dc_verify.TIER_RECORD_PREFIX + tier)
+        if tree and isinstance(rec, dict) and rec.get("tree") == tree and rec.get("status") == "fail":
+            return tier
+    return ""
 
 
 def gate3_status(root: Path) -> str | None:
@@ -2281,6 +2299,11 @@ def main() -> int:
                 hold = dc_verify.record_hold(root)
                 if hold:
                     print(f"REVIEW GATE3-RED: {hold}. Nothing reviewed.")
+                    return _dcio.EXIT_NO_CHECKS
+                red = failed_tier(root)
+                if red in ("milestone", "final"):  # a weaker tier's pass would not clear it
+                    print(f"REVIEW GATE3-RED: the {red} check failed on these files; run "
+                          f"dc_verify.py --tier {red} again until it passes. Nothing reviewed.")
                     return _dcio.EXIT_NO_CHECKS
                 print("REVIEW GATE3-RED: no passing `dc_verify.py --tier milestone` (or final) "
                       "record for the current tree. Nothing reviewed.")

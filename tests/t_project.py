@@ -441,6 +441,49 @@ check("no records file: refused as before, with the usual way out",
 rc, out = commit_under(quiet, "--verified")
 check("no records file: --verified commits as before", out.startswith("COMMITTED:"), out)
 
+# a failed stronger check on these files is not replaced by a weaker tier's pass
+def packet(root):
+    p = subprocess.run([sys.executable, "-B", str(SCRIPTS / "dc_review.py"), "--root", str(root),
+                        "packet", "--milestone", "m1"], capture_output=True, text=True)
+    return p.stdout + p.stderr
+
+
+red = held_repo("redfinal")
+tip = head_of(red)
+failed = "REVIEW GATE3-RED: the final check failed on these files; run dc_verify.py --tier final again"
+records(red, ("final", "fail", 1), ("milestone", "pass", 20))
+out = packet(red)
+check("final fail then milestone pass: the Gate 6 packet refuses and names final", failed in out, out)
+rc, out = commit_under(red)
+check("final fail then milestone pass: the commit refuses",
+      "not verified: it failed" in out and head_of(red) == tip, out)
+check("the commit names the tier that clears it", "run dc_verify.py --tier final, or pass" in out, out)
+data = json.loads((red / ".agent" / "verify-records.json").read_text(encoding="utf-8"))
+data["tier:final"]["digest"] = "another DC:VERIFY"
+records(red, raw=json.dumps(data))
+check("the failed final still counts after DC:VERIFY changed",
+      dc_review.tier_record(red) == (None, "it failed") and failed in packet(red),
+      dc_review.tier_record(red))
+data["tier:final"]["tree"] = "an older tree"
+records(red, raw=json.dumps(data))
+check("a final fail on an old tree lets a current milestone pass through",
+      dc_review.tier_record(red)[0].startswith("milestone PASS") and "GATE3-RED" not in packet(red),
+      dc_review.tier_record(red))
+records(red, ("final", "pass", 30), ("milestone", "fail", 20), ("fast", "fail", 40))
+check("a weaker fail does not undo a final pass",
+      dc_review.tier_record(red)[0].startswith("final PASS"), dc_review.tier_record(red))
+records(red, ("milestone", "fail", 1), ("fast", "pass", 20))
+check("a failed milestone is not replaced by a fast pass",
+      dc_review.tier_record(red) == (None, "it failed"), dc_review.tier_record(red))
+records(red, ("final", "fail", 1), ("fast", "pass", 20))
+check("a failed final counts for a caller that asks a weaker tier only",
+      dc_review.tier_record(red, ("fast",)) == (None, "it failed"), dc_review.tier_record(red, ("fast",)))
+records(red, ("final", "pass", 30), ("milestone", "pass", 20))
+check("a new final pass lets the packet go on", "GATE3-RED" not in packet(red), packet(red))
+rc, out = commit_under(red)
+check("a new final pass lets the commit go on",
+      out.startswith("COMMITTED:") and head_of(red) != tip, out)
+
 print()
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)

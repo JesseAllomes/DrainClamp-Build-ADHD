@@ -251,6 +251,110 @@ check("the repository's own hold reaches a sub-folder project", rc != 0 and verd
 records(repo)
 shutil.rmtree(member)
 
+# 8c. A push publishes the whole branch: every sibling project's hold holds it
+def member_of(rel, marker=True):
+    folder = repo / rel
+    folder.mkdir(parents=True, exist_ok=True)
+    if marker:
+        (folder / ".drainclamp-project").write_text("", encoding="utf-8")
+    (folder / "f.txt").write_text("x\n", encoding="utf-8")
+    return folder
+
+
+def of_sibling(name, root_arg=None):
+    return (f"PUSH: hold (sibling project {name}: NOT RUN: the final check never ran; "
+            f"run dc_verify.py --tier final again with --root {root_arg or name})")
+
+
+before = git(repo, "rev-parse", "HEAD")[1].strip()
+web, api = member_of("apps/web"), member_of("api")
+stated = member_of("stated app \u00e9", marker=False)
+(stated / ".agent").mkdir()
+(stated / ".agent" / "drainclamp-state.md").write_text("state", encoding="utf-8")
+plain = member_of("plain", marker=False)
+git(repo, "add", "-A")
+git(repo, "commit", "-q", "-m", "group")
+
+records(web, ("final", "not-run", 10))
+for label, asked in (("another project", api), ("the top", repo), ("itself", web)):
+    rc, verdict = verdict_of(asked)
+    want = never if asked == web else of_sibling("apps/web")
+    check(f"a sibling's never-ran check holds the push, asked from {label}",
+          rc == _dcio.EXIT_CHECK_FAILED and verdict == want, (rc, verdict))
+records(web, raw="{")
+for label, asked in (("another project", api), ("the top", repo)):
+    rc, verdict = verdict_of(asked)
+    check(f"a sibling's damaged records hold the push and name it, asked from {label}",
+          rc != 0 and verdict.startswith("PUSH: hold (sibling project apps/web: DAMAGED RECORDS:")
+          and verdict.endswith("run the tier again with --root apps/web)"), verdict)
+records(web)
+records(stated, ("final", "not-run", 10))
+rc, verdict = verdict_of()
+check("a project known by its state file holds too, its odd name kept whole",
+      verdict == of_sibling('"stated app \u00e9"'), verdict)
+records(stated)
+for status_of in ("pass", "fail"):
+    records(web, ("final", status_of, 10))
+    rc, verdict = verdict_of()
+    check(f"a sibling's {status_of} does not hold", rc == 0 and verdict == "PUSH: go", verdict)
+records(web)
+records(plain, raw="{")
+rc, verdict = verdict_of()
+check("damaged records in a folder that is no project do not hold",
+      rc == 0 and verdict == "PUSH: go", verdict)
+
+for rel in ("api", "apps/web"):
+    records(repo / rel, ("final", "not-run", 10))
+records(stated, ("final", "not-run", 10))
+rc, verdict = verdict_of()
+check("three held siblings are all named",
+      verdict.startswith('PUSH: hold (sibling projects api, apps/web, "stated app \u00e9"; for api: NOT RUN')
+      and verdict.endswith("again with --root api)"), verdict)
+for rel in ("web2", "web3"):
+    records(member_of(rel), ("final", "not-run", 10))
+git(repo, "add", "-A")
+git(repo, "commit", "-q", "-m", "more")
+rc, verdict = verdict_of()
+check("past three the rest are counted",
+      verdict.startswith('PUSH: hold (sibling projects api, apps/web, "stated app \u00e9" and 2 more; for api:'),
+      verdict)
+records(repo, ("final", "not-run", 10))
+rc, verdict = verdict_of()
+check("the top comes before a sibling", verdict == never, verdict)
+records(repo)
+for rel in ("api", "apps/web", "web2", "web3"):
+    records(repo / rel)
+records(stated)
+
+# left out: a submodule, a nested worktree, an untracked folder
+git(repo, "update-index", "--add", "--cacheinfo", f"160000,{before},sub")
+git(repo, "commit", "-q", "-m", "gitlink")
+records(member_of("sub"), raw="{")
+git(repo, "worktree", "add", "-q", "--detach", str(repo / "nested"), before)
+records(member_of("nested"), raw="{")
+records(member_of("loose"), raw="{")
+rc, verdict = verdict_of()
+check("a submodule, a nested worktree and an untracked folder do not hold",
+      rc == 0 and verdict == "PUSH: go", verdict)
+git(repo, "worktree", "remove", "--force", str(repo / "nested"))
+
+real_run = subprocess.run
+
+
+def no_tree(cmd, *a, **k):
+    if "ls-tree" in cmd:
+        return subprocess.CompletedProcess(cmd, 128, b"", b"broken")
+    return real_run(cmd, *a, **k)
+
+
+with patch.object(dc_pushgate.subprocess, "run", no_tree):
+    rc, lines = dc_pushgate.check(repo, None)
+check("a failed sibling search holds the push", rc != 0
+      and lines[-1] == "PUSH: hold (the check records could not be read: DcError)", lines)
+for rel in ("apps", "api", "stated app \u00e9", "plain", "web2", "web3", "sub", "loose"):
+    shutil.rmtree(repo / rel)
+git(repo, "reset", "-q", "--hard", before)
+
 # 9. uninstall: our hooksPath unset, our files gone, a foreign file kept
 (hooks / "notes.txt").write_text("mine", encoding="utf-8")
 rc, out = gate("uninstall")
