@@ -88,7 +88,7 @@ Each lead is its own Claude Code session in a named Windows Terminal tab. Only t
 | `start --root R --name N --note F --coordinator C [--model opus] [--no-tab] [--with-mcp] [--low-memory-ok]` | starts lead `N` on project `R` from the note |
 | `next --name N --note F` | checks the save, ends the lead, starts a fresh one with the same name |
 | `end --name N --note F` | checks the save and ends the lead, after the last stage |
-| `list` | shows the recorded leads |
+| `list` | shows the recorded leads; those waiting for the user come first, with what they wait for |
 | `note F...` | puts the load line under a note's title |
 | `forget --name N` | drops the record of a lead whose session is not running |
 
@@ -99,9 +99,10 @@ Each lead is its own Claude Code session in a named Windows Terminal tab. Only t
 - **Checks before an end.** The session is not busy and not waiting on a question. `--compact-check`
   says Safe. Nothing is uncommitted or unpushed in any worktree of the project beyond what was there
   at the start. The hand-over note changed since the lead started. With no remote, it says the push
-  was not checked. The session must match the record by id and folder, never by name alone.
+  was not checked. The session must match the record by both of its ids, never by name or folder
+  alone: the listed folder moves when a lead enters a worktree.
 - **Refused.** `start` refuses a bad name, a note without the load line, a second lead for a project
-  and another live session in it. `next` refuses before the stop if the folder differs. `next` and
+  and another live session in it. `next` and
   `end` refuse a session that does not match the record. A failed check stops nothing.
 - **Held-back branch.** For a branch rightly not pushed, `next` and `end` take
   `--accept-unpushed BRANCH` (repeatable). It is printed and kept on the record. Uncommitted files
@@ -113,6 +114,9 @@ Each lead is its own Claude Code session in a named Windows Terminal tab. Only t
 - **No Windows Terminal.** It prints the attach command instead.
 - **Ending.** `claude stop` closes the attached tab and keeps the conversation. `claude rm` is never
   used, because it can delete a worktree.
+- **Worktrees.** A lead stays in its start folder and works in an outside worktree by full path
+  (`git -C <path>`). Entering one with the host's worktree tool can open a permission prompt, and the
+  lead stands still until the user answers it.
 - **A host without `--bg`.** Leads run as before.
 - **Messages.** A coordinator's message is not the user's approval. The lead does not approve, push
   or deploy because of one.
