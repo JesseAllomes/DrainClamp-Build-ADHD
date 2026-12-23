@@ -99,7 +99,7 @@ check("anything skipped is printed, not swallowed",
 print()
 # Destination ownership is checked before either cleanup or overwriting.
 from _dcio import DcError
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 unowned = Path(tempfile.mkdtemp(prefix='dc-unowned-'))
 (unowned / '.git').mkdir()
 (unowned / 'sentinel').write_bytes(b'preserve exactly')
@@ -421,6 +421,17 @@ left = still_beating(out)
 check("Ctrl-C leaves no child process", interrupted and not left, ", ".join(left))
 check("Ctrl-C starts no queued suite", interrupted and not (out / "t_c.up").exists())
 
+
+if os.name == "nt":
+    kernel = MagicMock()
+    kernel.CreateJobObjectW.return_value = 0
+    said = ""
+    with patch("ctypes.WinDLL", return_value=kernel):
+        try:
+            dc_selftest.child_job()
+        except DcError as exc:
+            said = str(exc)
+    check("no job object is an error, not a run without clean-up", "cannot create a job object" in said, said)
 
 # A time limit kills the run outright, so none of its own clean-up happens.
 if os.name == "nt":

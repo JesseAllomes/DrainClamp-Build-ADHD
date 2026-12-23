@@ -2516,6 +2516,11 @@ def main() -> int:
             if not fix or not fix.get("allow"):
                 raise DcError(f"round {args.round} has no fix tickets")
             modified, breach = scope_check(root, fix)
+            judged = fix.get("judged")
+            if isinstance(judged, dict):  # a verdict stands only for the content it was given on
+                now = {p: _hash(root, p) for p in modified}
+                breach = breach + [f"{p} (changed after the re-check)"
+                                   for p in sorted({*judged, *now}) if judged.get(p) != now.get(p) and p not in breach]
             pinned = isinstance(fix.get("records"), dict)
             if fix.get("guard") and guard_digest(root, rv, records=not pinned) != fix["guard"]:
                 breach = breach + [".agent/ (review findings or config, state, charter or verify records)"]
@@ -2626,6 +2631,7 @@ def main() -> int:
             apply_resolve(rv)
             for pin in held:
                 pin["guard"] = digest(pin)
+                pin["judged"] = dict(pin.get("checked_hashes") or {})  # what the verdict was about
         change(repin_resolve)
         if batch:
             fixed = [ln.split()[1] for ln in out]

@@ -1021,9 +1021,16 @@ s1 = passed_scope("rescope-one", ONE)
 before = side(s1)["rounds"][0]["fix"]
 rv(s1, "resolve", "--id", "r1", "--fixed")
 after = side(s1)["rounds"][0]["fix"]
-check("resolve re-pins only the guard: the scope evidence stays as it was",
-      {k: v for k, v in after.items() if k != "guard"} == {k: v for k, v in before.items() if k != "guard"},
-      (before, after))
+check("resolve re-pins the guard and keeps what it judged: the scope evidence stays as it was",
+      {k: v for k, v in after.items() if k not in ("guard", "judged")} == {k: v for k, v in before.items() if k != "guard"}
+      and after.get("judged") == before["checked_hashes"] != {}, (before, after))
+for how, text in (("the old bug put back", A_PY), ("one more edit", FIX + "# late\n")):
+    (s1 / "a.py").write_text(text, encoding="utf-8")
+    rc, out = rv(s1, "scope", "--round", "R1")
+    check(f"{how} after the re-check is a breach", rc == 4 and "a.py (changed after the re-check)" in out, out)
+    rc, out = rv(s1, "finish", "--round", "R1")
+    check(f"{how}: the round can't finish", rc != 0 and "REVIEW-PASS" not in out, out)
+(s1 / "a.py").write_text(FIX, encoding="utf-8")
 rescope("scope is ok again after resolve --fixed", s1, True)
 rc, out = rv(s1, "finish", "--round", "R1")
 check("and the round finishes", rc == 0 and "REVIEW-PASS" in out, out)
