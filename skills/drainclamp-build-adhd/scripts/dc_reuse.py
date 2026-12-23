@@ -33,9 +33,12 @@ SELFTEST = "skills/drainclamp-build-adhd/scripts/dc_selftest.py"
 # Written by a run or a tool and never changes what the run finds.
 CACHES = {_dcio.AGENT_DIR_NAME, "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 # New in every session or run, so a key holding them would never be found again.
-SESSION_ENV = {"DC_SLOT", "CLAUDE_PID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SSE_PORT", "OLDPWD",
-               "SHLVL", "_", "WT_SESSION", "TERM_SESSION_ID", "SSH_AUTH_SOCK", "COLUMNS", "LINES",
-               "WINDOWID", "TMUX_PANE"}
+SESSION_ENV = {"DC_SLOT", "CLAUDE_PID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_BRIDGE_SESSION_ID",
+               "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_SSE_PORT",
+               "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
+               "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_HOST_SHORT_TEMP_DIRS", "CLAUDE_JOB_DIR",
+               "INVOCATION_ID", "OLDPWD", "SHLVL", "_", "WT_SESSION", "TERM_SESSION_ID",
+               "SSH_AUTH_SOCK", "COLUMNS", "LINES", "WINDOWID", "TMUX_PANE"}
 PYTEST_CONFIGS = ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg")
 # Selection that depends on an earlier run, or files a reused pass would not write.
 REFUSED = {"--lf", "--last-failed", "--ff", "--failed-first", "--nf", "--new-first", "--sw",

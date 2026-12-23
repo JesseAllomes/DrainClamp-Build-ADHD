@@ -139,6 +139,30 @@ check("another argument misses", key(argv=ARGV + ["-x"])[0] not in (None, base))
 check("another folder misses", key(cwd=repo / "sub")[0] not in (None, base))
 
 
+def rewrite(path, text):
+    """New text of the same size and the old time: only the content can tell."""
+    info = path.stat()
+    put(path, text)
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+
+put(repo / "new.py", "n = 1\n")
+misses("new text in an untracked file", lambda: rewrite(repo / "new.py", "n = 2\n"),
+       lambda: (repo / "new.py").unlink())
+put(repo / "app.py", "x = 5\n")
+misses("new text in an edited file", lambda: rewrite(repo / "app.py", "x = 6\n"),
+       lambda: put(repo / "app.py", "x = 1\n"))
+
+# two processes with their own environment, as two runs have
+CHILD = ("import sys; sys.path.insert(0, sys.argv[1]); import dc_reuse; "
+         "print(dc_reuse.key(sys.argv[3:], sys.argv[2], sys.argv[2])[0])")
+keys = [subprocess.run([sys.executable, "-B", "-c", CHILD, str(SCRIPTS), str(repo), *ARGV],
+                       capture_output=True, text=True, timeout=60,
+                       env={**ENV, "CLAUDE_CODE_SESSION_ID": run, "CLAUDE_JOB_DIR": run,
+                            "INVOCATION_ID": run}).stdout.strip() for run in ("one", "two")]
+check("two runs in two sessions get the same key", keys[0] == keys[1] and len(keys[0]) == 64, str(keys))
+
+
 # 5. any doubt: no key, and the reason names it
 def doubt(name, word, change=lambda: None, undo=lambda: None, **kw):
     change()
@@ -195,6 +219,20 @@ doubt("submodules", "submodules", lambda: put(repo / ".gitmodules", ""),
 doubt("a changed path that is not a file", "not a regular file",
       lambda: subprocess.run(["git", "init", "-q", str(repo / "nested")], capture_output=True, timeout=60),
       lambda: _dcio._rmtree(repo / "nested"))
+real_read = Path.read_bytes
+
+
+def refused(path):
+    if path.name == "new.py":
+        raise PermissionError("locked")
+    return real_read(path)
+
+
+put(repo / "new.py", "n\n")
+Path.read_bytes = refused
+doubt("a changed file that cannot be read", "cannot be read: new.py")
+Path.read_bytes = real_read
+(repo / "new.py").unlink()
 real_status, _dcio.tree_status = _dcio.tree_status, lambda top: None
 doubt("git not answering", "git")
 _dcio.tree_status = real_status
