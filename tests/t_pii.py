@@ -269,7 +269,7 @@ for rel in listed_files:
         blob = p.read_bytes()
     except OSError:
         continue
-    dc_pii.scan_blob(REPO, hits, {"name_mode": "smart", "terms": [], "allowlist": []}, rules,
+    dc_pii.scan_blob(REPO, hits, {"name_mode": "smart", "terms": [], "allowlist": [], "paths": True}, rules,
                      "WORKTREE", rel, blob)
 check("the repository's own files scan clean", not hits,
       [f"{h['where']}:{h['line']} {h['kind']}" for h in hits[:10]])
@@ -480,6 +480,72 @@ rc, out = prepush()
 check("an unreadable old allow file counts every new rule as added",
       "this push adds 1 allow rule(s)" in out and "Traceback" not in out, out)
 restore_remote()
+
+# local user paths: a finding only for a public destination. Built from pieces; `gh` is never run.
+import contextlib  # noqa: E402
+
+BS, WHO = chr(92), J("zed", "q")
+HOME_DIR = J("Us", "ers")
+paths = [J("C:", BS, HOME_DIR, BS, WHO, BS, "a.log"), J("C:/", HOME_DIR, "/", WHO, "/a.log"),
+         J("C:", BS, BS, HOME_DIR, BS, BS, WHO, BS, BS), J("/c/", HOME_DIR, "/", WHO, "/x"),
+         J('"/', HOME_DIR, "/", WHO, '/x"'), J("/ho", "me/", WHO, "/x"), J("file:///ho", "me/", WHO, "/x"),
+         J("C:", BS, HOME_DIR, BS, WHO), J("C:", BS, HOME_DIR, BS, WHO, " Q", BS, "a"),
+         J("C:", BS, HOME_DIR, BS, "z", chr(233), "d", BS)]
+for text in paths:
+    check(f"user path found, shape {paths.index(text)}",
+          [f["kind"] for f in dc_pii.user_paths(text)] == ["USERPATH"])
+names = ["<name>", "{user}", "%USERNAME%", "$USER", "*", "...", "username", "Public", "Default", "runner", "me"]
+quiet = [J("C:", BS, HOME_DIR, BS, n, BS) for n in names] + [J("/ho", "me/", n, "/") for n in names]
+quiet += [J("https://host/ho", "me/page/x"), J("https://host:80/ho", "me/", WHO, "/"),
+          J("GET /us", "ers/123/posts"), J("src/", HOME_DIR, "/models/a.py"), J("$BASE/ho", "me/", WHO, "/"),
+          J("C:", BS, HOME_DIR, BS), J("the /ho", "me/ folder")]
+got = [t for t in quiet if dc_pii.user_paths(t)]
+check("placeholders, generic names and URLs pass", not got, got)
+check("local commits and scan() leave paths alone", not dc_pii.scan(paths[1]))
+
+base = git("rev-parse", "HEAD")
+leak = commit({"run.txt": J("log at ", paths[1], "\n")}, "a log path")
+ref = f"refs/heads/main {leak} refs/heads/main {base}\n"
+rc, out = pii("prepush", "--remote", "origin", stdin=ref)
+check("a user path holds a push to a remote that can't be checked",
+      rc != 0 and f"{leak[:8]} run.txt:1  USERPATH" in out, out)
+check("the user name is never printed", WHO not in out, out)
+asked = []
+
+
+def pushed(private, refs):
+    real, dc_pii.remote_private = dc_pii.remote_private, lambda root, remote: asked.append(remote) or private
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(out):
+            rc = dc_pii.cmd_prepush(repo, refs, str(home), "origin")
+    finally:
+        dc_pii.remote_private = real
+    return rc, out.getvalue()
+
+
+rc, out = pushed(True, ref)
+check("a private remote may hold it", rc == 0 and asked == ["origin"], (rc, out, asked))
+rc, out = pushed(False, ref)
+check("a public remote may not", rc != 0 and "USERPATH" in out, out)
+del asked[:]
+rc, out = pushed(True, f"refs/heads/main {base} refs/heads/main {base}\n")
+check("with no user path nobody is asked about the remote", rc == 0 and not asked, (out, asked))
+rc, out = pii("allow", "--at", f"{leak}:run.txt:1", "--kind", "USERPATH", "--reason", "a sample")
+check("allow works for a user path, hashed", rc == 0 and WHO not in out
+      and WHO not in (repo / dc_pii.ALLOW_FILE).read_text(encoding="utf-8"), out)
+commit({}, "allow the sample")
+rc, out = prepush()
+check("the allowed path passes", rc == 0, out)
+git("reset", "-q", "--hard", base)
+
+mixed = commit({"m.txt": J("C:/", HOME_DIR, "/", EMAIL, "/f\n")}, "folder named by address")
+rc, out = pushed(True, f"refs/heads/main {mixed} refs/heads/main {base}\n")
+check("an address inside a path is still refused for a private remote",
+      rc != 0 and "m.txt:1  EMAIL" in out and "USERPATH" not in out, out)
+git("reset", "-q", "--hard", base)
+check("a remote that is not on GitHub can't be checked",
+      not dc_pii.remote_private(repo, "origin") and not dc_pii.remote_private(repo, None))
 
 shutil.rmtree(tmp, ignore_errors=True)
 print("FAILURES: " + (", ".join(fails) if fails else "none"))

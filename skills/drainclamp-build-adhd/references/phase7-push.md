@@ -21,6 +21,10 @@ commit messages, added file names, Office text; unreadable binaries refused), pr
 status and any pii-redact drift, and ends with one verdict line. **Push only on `PUSH: go`**
 (exit 0); on `PUSH: hold (<reason>)` tell the user the reason and stop.
 
+A local user path (`C:\Users\<name>\`, `/Users/<name>/`, `/home/<name>/`; kind `USERPATH`) holds a
+push to a public remote only; a remote `gh` can't call private counts as public. Removing it in a later
+commit doesn't clean the history.
+
 ## On a refusal
 
 The report names commit, file, line and kind. It never prints the value, and neither do you: do
