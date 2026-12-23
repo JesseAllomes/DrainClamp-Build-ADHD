@@ -490,7 +490,9 @@ paths = [J("C:", BS, HOME_DIR, BS, WHO, BS, "a.log"), J("C:/", HOME_DIR, "/", WH
          J("C:", BS, BS, HOME_DIR, BS, BS, WHO, BS, BS), J("/c/", HOME_DIR, "/", WHO, "/x"),
          J('"/', HOME_DIR, "/", WHO, '/x"'), J("/ho", "me/", WHO, "/x"), J("file:///ho", "me/", WHO, "/x"),
          J("C:", BS, HOME_DIR, BS, WHO), J("C:", BS, HOME_DIR, BS, WHO, " Q", BS, "a"),
-         J("C:", BS, HOME_DIR, BS, "z", chr(233), "d", BS)]
+         J("C:", BS, HOME_DIR, BS, "z", chr(233), "d", BS),
+         J("C:", BS, HOME_DIR, BS, WHO, ">"), J("PS C:", BS, HOME_DIR, BS, WHO, "> git status"),
+         J("PS C:", BS, HOME_DIR, BS, WHO, "> cd /tmp")]
 for text in paths:
     check(f"user path found, shape {paths.index(text)}",
           [f["kind"] for f in dc_pii.user_paths(text)] == ["USERPATH"])

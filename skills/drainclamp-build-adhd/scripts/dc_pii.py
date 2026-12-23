@@ -593,12 +593,16 @@ def user_paths(text: str, allowlist: list[str] | None = None) -> list[dict]:
     out = []
     for m in _USER_PATH.finditer(text):
         g = 1 if m.group(1) is not None else 2
-        name = m.group(g).rstrip(".)]}")
+        name = m.group(g)
+        if "<" not in name:
+            name = name.split(">")[0]  # a shell prompt: `...\\name> git status`
+        end = m.start(g) + len(name)
+        name = name.rstrip(".)]}")
         if not name or name.casefold() in _ANY_USER or re.search(r"[<>{}%$*?\[^(|+\u2026]", name):
             continue  # a placeholder or a generic name is nobody's
-        value = text[m.start():m.end(g)]
+        value = text[m.start():end]
         if not _allowed(value, "USERPATH", allowlist or []):
-            out.append({"kind": "USERPATH", "value": value, "start": m.start(), "end": m.end(g)})
+            out.append({"kind": "USERPATH", "value": value, "start": m.start(), "end": end})
     return out
 
 
