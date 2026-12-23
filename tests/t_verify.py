@@ -5,6 +5,7 @@ allowlist matches by shape. That keeps the suite deterministic on a machine
 where pytest, go and cargo may or may not be installed, while still exercising
 the real sandbox rather than a mocked one.
 """
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import shutil

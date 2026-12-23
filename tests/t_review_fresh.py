@@ -1,4 +1,5 @@
 """Gate 6 checks for dc_review.py: an edit after the packet or the scope check is STALE."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import sys

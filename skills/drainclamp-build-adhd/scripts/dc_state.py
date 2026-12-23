@@ -451,6 +451,24 @@ def load(state_path: Path) -> State:
     return State.parse(text)
 
 
+def fix_window(agent: Path) -> str | None:
+    """The open Gate 6 round whose current fix has had a fixer run, or None.
+
+    Its scope check holds a hash of the state file, so any state write now reads as a
+    breach. A sidecar that cannot be read, or has an odd shape, blocks nothing.
+    """
+    try:
+        data = json.loads(_dcio.read_text(agent / "drainclamp-project.json") or "{}")
+        for rnd in data["review"]["rounds"]:
+            fix = rnd.get("fix")
+            if (not (rnd.get("finished") or rnd.get("aborted")) and fix and fix.get("guard")
+                    and any(r.get("role") == "fixer" for r in rnd["runs"][fix["runs_at"]:])):
+                return str(rnd["id"])
+    except (OSError, ValueError, LookupError, TypeError, AttributeError):
+        pass
+    return None
+
+
 def mutate(state_path: Path, lock_dir: Path, apply_fn, expect: int | None = None) -> int:
     """Locked read-modify-replace. Returns the committed generation.
 
@@ -468,6 +486,16 @@ def mutate(state_path: Path, lock_dir: Path, apply_fn, expect: int | None = None
     than overwritten.
     """
     with _dcio.FileLock(lock_dir):
+        rid = fix_window(lock_dir)
+        if rid:  # before apply_fn, which may move log lines to the archive
+            review = (f'python "{(Path(__file__).resolve().parent / "dc_review.py").as_posix()}" '
+                      f'--root {_quoted_root(lock_dir.parent)}')
+            raise DcError(
+                f"state not written: Gate 6 round {rid} has an open fix, and a state write now "
+                f"would be a SCOPE-BREACH.\nEither finish the round: {review} finish --round {rid}\n"
+                f'or abort it: {review} abort --round {rid} --reason "<why>"\n'
+                "To save now (usage running out), write it in the next-step note, a plain file "
+                "that is not blocked: .agent/next-steps.md", _dcio.EXIT_CHECK_FAILED)
         text = _dcio.read_text(state_path)
         fresh_file = text is None
         state = State.parse(template_text() if fresh_file else text)

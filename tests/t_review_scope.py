@@ -1,4 +1,5 @@
 """Gate 6 checks for dc_review.py: scope run again, and what a re-check's verdict covers."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import hashlib
 import json
 import os

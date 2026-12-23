@@ -5,6 +5,7 @@ about what it *declines* to remove. The single worst outcome — `rmtree`
 following a junction and emptying the checkout on the far side — is asserted
 directly, by counting the source tree after every destructive path.
 """
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import shutil

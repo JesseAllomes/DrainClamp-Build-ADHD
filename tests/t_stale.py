@@ -11,6 +11,7 @@ caller *reasoned from* rather than the one on disk at write time. These checks
 pin the refusal, the survival of the committed work, the retry path, and the
 unchanged default.
 """
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import os
 import re
 import subprocess

@@ -1,4 +1,5 @@
 """Domain skills (dc_skills.py): sources from config, read from the ref, marked per project."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import shutil

@@ -1,4 +1,5 @@
 """Gate 6 checks for dc_review.py: replies, tickets, re-checks, the fixer guard, packet limits."""
+import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
 import subprocess
