@@ -521,7 +521,11 @@ def main() -> int:
         )
 
     temp = Path(tempfile.mkdtemp(prefix="dcfix-"))
-    results, failed = run_suites(tests, temp, args.only, args.jobs)
+    try:
+        results, failed = run_suites(tests, temp, args.only, args.jobs)
+    finally:
+        if not args.keep:
+            _dcio._rmtree(temp)  # git's read-only objects stop a plain rmtree on Windows
 
     if not results:
         print("NO-CHECKS-RUN: no suite matched")
@@ -533,8 +537,6 @@ def main() -> int:
           f"({len(results) - failed}/{len(results)} suites)")
     if args.keep:
         print(f"fixtures kept: {temp}")
-    else:
-        shutil.rmtree(temp, ignore_errors=True)
     return _dcio.EXIT_CHECK_FAILED if failed else _dcio.EXIT_OK
 
 

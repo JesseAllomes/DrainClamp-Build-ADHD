@@ -322,6 +322,19 @@ check("--only still picks suites",
       code == 0 and "RESULT: PASS (1/1 suites)" in text and "t_a" not in text,
       flat(text))
 
+# Git's objects are read-only, which on Windows stops a plain rmtree halfway.
+tests, root, out = stubs(t_a="pass\n")
+mine = root / "tmp"
+mine.mkdir()
+with patch.object(tempfile, "tempdir", str(mine)):
+    code, text, _err = cli(tests)
+    check("a run leaves no fixtures behind", code == 0 and not list(mine.iterdir()), flat(text))
+    code, text, _err = cli(tests, "--only", "nothing")
+    check("nor does a run that matched no suite",
+          code == dc_selftest._dcio.EXIT_NO_CHECKS and not list(mine.iterdir()), flat(text))
+    code, text, _err = cli(tests, "--keep")
+    check("--keep keeps them", code == 0 and len(list(mine.iterdir())) == 1, flat(text))
+
 # t_z is the largest file, so it takes one of the two first slots.
 tests, root, out = stubs(t_a='wait_for("t_z.up")\n', t_b="",
                          t_z='sys.exit(1 if (out / "t_b.up").exists() else 0)\n'
