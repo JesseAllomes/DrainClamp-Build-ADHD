@@ -15,7 +15,9 @@ dedupe, suppression, agent cap, fixer scope, verdict. Run it, never re-implement
 The mode is enforced, not advisory: `dc_state.py --set ROADMAP` refuses to mark a row `done` while
 findings block it (exit 2), when no finished round covers it (`NOT-RUN`, exit 6), or when its files
 changed after the review (`STALE`, exit 5). Git rewriting the line endings of a tracked file stored
-with LF is not a change; any other file is compared byte for byte. Turning review on is the user's call:
+with LF is not a change, also when the file was untracked plain LF text at review and committed since;
+any other change is compared byte for byte, a CRLF rewrite of a still untracked file included.
+Turning review on is the user's call:
 `dc_review.py config --mode final --depth quick` (one quick review per release) or `--mode milestone`.
 
 **Skipping a small release** is also the user's call, never yours: offer it, and on the user's word run
