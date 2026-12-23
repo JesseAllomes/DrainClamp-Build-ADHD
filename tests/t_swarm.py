@@ -172,6 +172,12 @@ def presence(root):
 OK = f"\x1b[2mbackgrounded\x1b[0m \u00b7 {SID} \u00b7 alpha\n"
 
 
+def by_hand(out):
+    """Whether the text says how to clear a running lead that has no id."""
+    return all(t in out for t in ("claude agents", "check its work is saved", "stop it by hand",
+                                  'then `forget --name "alpha"`'))
+
+
 def good(fake, root, out=OK, name="alpha"):
     fake.launches.append((ran(out), [lambda: row(name=name, cwd=root)]))
 
@@ -398,6 +404,7 @@ entry = lead(root) or {}
 check("listing unreadable: state unknown, no retry, kept on record",
       code != 0 and len(fake.launched()) == 1 and "unknown" in out and "not started" not in out
       and "claude agents" in out and entry.get("id") is None and entry.get("status") == "unknown", out)
+check("an unknown start says how to clear a lead that did start", by_hand(out), out)
 code, out = start(root, note)
 check("an unknown lead blocks another start", code != 0 and len(fake.launched()) == 1, out)
 
@@ -461,6 +468,8 @@ check("forget without claude keeps the entry", code != 0 and lead(root), out)
 install(fake)
 code, out = swarm("forget", "--name", "alpha")
 check("forget refuses a running lead", code != 0 and lead(root) and presence(root), out)
+check("... and one with an id is ended with end, not by hand",
+      'end --name "alpha"' in out and "by hand" not in out and not fake.stops(), out)
 fake.listing_bad = ran("x")
 code, out = swarm("forget", "--name", "alpha")
 check("forget keeps the entry when the listing can't be read", code != 0 and lead(root), out)
@@ -480,8 +489,11 @@ install(fake)
 dc_swarm.mutate(lambda d: d["leads"].update({dc_registry._key(root): {
     "root": str(root), "name": "alpha", "id": None, "status": "unknown"}}))
 fake.rows = [row(OTHER, cwd=root)]
+kept = lead(root)
 code, out = swarm("forget", "--name", "alpha")
 check("an entry with no id is kept while that name runs in that folder", code != 0 and lead(root), out)
+check("... and says to check, stop it by hand, then forget; it stops nothing",
+      by_hand(out) and "end --name" not in out and not fake.stops() and lead(root) == kept, out)
 fake.rows = [row(OTHER, cwd=tmp)]
 code, out = swarm("forget", "--name", "alpha")
 check("... and dropped otherwise", code == 0 and not leads(), out)
@@ -1162,6 +1174,47 @@ check("a stash belongs to the folder it touches",
 git(work, "stash", "drop", "-q")
 code, out = end(hand)
 check("a stash from before the start is allowed", code == 0, out)
+
+# `next` refuses what `end` does, and so does work left in a second worktree
+hand, fake = at_start(lambda: tree("side", "-b", "feature"))
+side = trees / "side"
+fake.launches.append((ran(OK_NEW), [lambda: row(NEW, cwd=work)]))
+spare = tmp / "spare.git"  # the pushes below stay out of `origin`
+shutil.copytree(origin, spare)
+git(work, "remote", "set-url", "origin", str(spare))
+
+
+def next_refused(label, needle):
+    refused(f"next: {label}", fake, lambda: nxt(hand), needle, "nothing was stopped")
+
+
+def both_refused(label, needle):
+    refused(f"end: {label}", fake, lambda: end(hand), needle, "nothing was stopped")
+    next_refused(label, needle)
+
+
+(work / "n.txt").write_text("x")
+next_refused("an uncommitted file", "uncommitted since the start: proj/n.txt")
+git(work, "add", "n.txt")
+git(work, "commit", "-q", "-m", "n")
+next_refused("an unpushed commit", "unpushed since the start: main (1)")
+git(work, "push", "-q", "origin", "main")
+stash("main stash")
+next_refused("a stash", "stashed since the start: 1")
+git(work, "stash", "drop", "-q")
+
+(side / "s.txt").write_text("x")
+both_refused("an uncommitted file in a second worktree", "uncommitted since the start: side/s.txt")
+git(side, "add", "s.txt")
+git(side, "commit", "-q", "-m", "s")
+git(side, "push", "-q", "origin", "feature")
+(side / "a.txt").write_text("side stash")
+git(side, "stash", "push", "-q")
+both_refused("a stash made from a second worktree", "stashed since the start: 1")
+git(side, "stash", "drop", "-q")
+code, out = end(hand)
+check("committed, pushed and the stashes dropped: end succeeds",
+      code == 0 and fake.stops() == [[CLAUDE, "stop", SID]] and not fake.launched() and not leads(), out)
 
 root, hand, fake = setup()
 dc_swarm.git_baseline = lambda r: {"git": True, "errors": ["git status failed: x"], "has_remote": False}
