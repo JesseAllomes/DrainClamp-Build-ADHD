@@ -17,6 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "skills" / "drainclamp-build-adhd" / "scripts"
 os.environ.setdefault("DRAINCLAMP_HOME", tempfile.mkdtemp(prefix="dcreg-"))  # never the real registry
+os.environ["DC_QUEUE_DIR"] = tempfile.mkdtemp(prefix="dcqueue-")  # own queue and passes
+os.environ.pop("DC_SLOT", None)
 sys.path.insert(0, str(SCRIPTS))
 import _dcio  # noqa: E402
 import dc_selftest  # noqa: E402
@@ -356,13 +358,13 @@ local_runner.chmod(0o755)
 for runner in (str(local_runner), './' + local_runner.name):
     with patch.object(dc_verify._dcio, 'run_sandboxed') as execution:
         local_row = dc_verify.run_entry({'id': 'local', 'argv': [runner],
-                                        'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8)
+                                        'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8, classic=True)
     check('repository executable requires approval ' + runner,
           local_row['status'] == dc_verify.APPROVAL and not execution.called)
 with patch.dict(os.environ, {'PATH': '.'}):
     with patch.object(dc_verify._dcio, 'run_sandboxed') as execution:
         local_row = dc_verify.run_entry({'id': 'path-local', 'argv': ['pytest'],
-                                        'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8)
+                                        'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8, classic=True)
     check('relative PATH resolves in execution cwd and refuses local runner',
           local_row['status'] == dc_verify.APPROVAL and not execution.called)
 external_link = Path(tempfile.mkdtemp(prefix='dc-exe-link-')) / local_runner.name
@@ -373,14 +375,14 @@ except (OSError, NotImplementedError):
 else:
     with patch.object(dc_verify._dcio, 'run_sandboxed') as execution:
         link_row = dc_verify.run_entry({'id': 'linked', 'argv': [str(external_link)],
-                                       'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8)
+                                       'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8, classic=True)
     check('external executable symlink into repository refuses',
           link_row['status'] == dc_verify.APPROVAL and not execution.called)
 external_argv = [sys.executable, '-m', 'pytest']
 with patch.object(dc_verify._dcio, 'run_sandboxed',
                   return_value=_dcio.RunResult(external_argv, '.', 0, '', '', 0.1)) as execution:
     external_row = dc_verify.run_entry({'id': 'external', 'argv': external_argv,
-                                       'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8)
+                                       'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8, classic=True)
 check('external interpreter executes pinned path but preserves original argv',
       external_row['status'] == dc_verify.PASS and external_row['argv'] == external_argv
       and execution.call_args.args[0][0] == str(Path(sys.executable).resolve()))
@@ -395,7 +397,7 @@ outside_go.write_text('package main', encoding='utf-8')
 for target in (str(outside_go), '../outside.go'):
     with patch.object(dc_verify._dcio, 'run_sandboxed') as execution:
         format_row = dc_verify.run_entry({'id': 'format', 'argv': [str(formatter), '-l', target],
-                                         'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8)
+                                         'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8, classic=True)
     check('gofmt escaping path refuses ' + target,
           format_row['status'] in (dc_verify.APPROVAL, dc_verify.UNSAFE) and not execution.called)
 escape_go = unicode_repo / 'escape.go'
@@ -406,33 +408,33 @@ except (OSError, NotImplementedError):
 else:
     with patch.object(dc_verify._dcio, 'run_sandboxed') as execution:
         format_row = dc_verify.run_entry({'id': 'format', 'argv': [str(formatter), '-l', 'escape.go'],
-                                         'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8)
+                                         'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8, classic=True)
     check('gofmt symlink escape refuses', format_row['status'] in (dc_verify.APPROVAL, dc_verify.UNSAFE)
           and not execution.called)
 with patch.object(dc_verify._dcio, 'run_sandboxed',
                   return_value=_dcio.RunResult([str(formatter), '-l', '.'], '.', 0, 'bad.go\n', '', 0.1)):
     valid_format = dc_verify.run_entry({'id': 'format', 'argv': [str(formatter), '-l', '.'],
-                                       'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8)
+                                       'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8, classic=True)
 check('valid gofmt remains output sensitive', valid_format['status'] == dc_verify.FAIL)
 
 with patch.dict(os.environ, {'PATH': str(formatter.parent)}):
     with patch.object(dc_verify._dcio, 'run_sandboxed',
                       return_value=_dcio.RunResult(['gofmt', '-l', '.'], '.', 0, '', '', 0.1)) as execution:
         pinned_row = dc_verify.run_entry({'id': 'pinned', 'argv': ['gofmt', '-l', '.'],
-                                         'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8)
+                                         'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8, classic=True)
     check('PATH runner is pinned externally in executed argv', pinned_row['status'] == dc_verify.PASS
           and execution.call_args.args[0][0] == str(formatter.resolve())
           and pinned_row['argv'] == ['gofmt', '-l', '.'])
 with patch.dict(os.environ, {'PATH': ''}):
     with patch.object(dc_verify._dcio, 'run_sandboxed') as execution:
         missing_row = dc_verify.run_entry({'id': 'missing', 'argv': ['cargo', 'test'],
-                                          'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8)
+                                          'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8, classic=True)
     check('missing configured runner retains missing verdict',
           missing_row['status'] == dc_verify.MISSING_REQUIRED and not execution.called)
 for write_flag in ('-w', '-w=true'):
     with patch.object(dc_verify._dcio, 'run_sandboxed') as execution:
         write_row = dc_verify.run_entry({'id': 'write', 'argv': [str(formatter), '-l', write_flag, '.'],
-                                        'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8)
+                                        'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8, classic=True)
     check('gofmt write never executes ' + write_flag,
           write_row['status'] == dc_verify.APPROVAL and not execution.called)
 
@@ -532,7 +534,7 @@ with machine(have):
         with patch.object(dc_verify._dcio, "run_sandboxed",
                           return_value=_dcio.RunResult(["pytest"], ".", rc, "", "", 0.1)):
             row = dc_verify.run_entry({"id": "p", "argv": ["pytest", *SIDE], "cwd": ".",
-                                       "tier": "milestone"}, plain, plain / ".agent")
+                                       "tier": "milestone"}, plain, plain / ".agent", classic=True)
         check(f"its exit code {rc} is read as before", row["status"] == status, row["status"])
 with machine(have, cores=2):
     check("two cores give -n 2", full_argv(plain)["pytest"][1:3] == ["-n", "2"])
@@ -640,12 +642,16 @@ with machine(have), patch.object(dc_verify, "has_xdist", side_effect=RuntimeErro
           full_argv(plain)["pytest"] == ["pytest"] and advice(plain, ["pytest"]) == "")
 
 
+import dc_run  # noqa: E402
+REAL_EXECUTE = dc_run.execute
+
+
 def run_main(root, *args):
     out, err = io.StringIO(), io.StringIO()
     with patch.object(sys, "argv", ["dc_verify.py", "--root", str(root), *args]), \
             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
-            patch.object(dc_verify._dcio, "run_sandboxed",
-                         return_value=_dcio.RunResult(["pytest"], ".", 1, "boom", "", 0.1)):
+            (contextlib.nullcontext() if dc_run.execute is not REAL_EXECUTE else patch.object(
+                dc_run, "execute", return_value=dc_run.Result("FAIL", 1, 0.0, 0.1, 1, "boom"))):
         rc = dc_verify.main()
     return rc, out.getvalue(), err.getvalue()
 
@@ -655,11 +661,17 @@ old = project("old-entry")
 set_verify(old, [{"id": "suite", "argv": ["pytest"], "cwd": ".", "tier": "milestone"}])
 state = old / ".agent" / _dcio.STATE_NAME
 before_state = state.read_bytes()
-with machine(have):
+classic = Path(tempfile.mkdtemp(prefix="dcqueue-"))
+(classic / "run.json").write_text('{"classic": true}', encoding="utf-8")
+with machine(have), patch.dict(os.environ, {"DC_QUEUE_DIR": str(classic)}), \
+        patch.object(dc_verify._dcio, "run_sandboxed",
+                     return_value=_dcio.RunResult(["pytest"], ".", 1, "boom", "", 0.1)) as plain_run:
     rc, out, _ = run_main(old, "--allow-no-state", "--tier", "milestone")
     with patch.object(dc_verify, "xdist_advice", return_value=""):
         silent_rc, silent, _ = run_main(old, "--allow-no-state", "--tier", "milestone")
 advised = [ln for ln in out.splitlines() if ln.startswith("ADVICE:")]
+check("classic adds no -n where xdist is there", plain_run.call_args.args[0][1:] == [],
+      str(plain_run.call_args.args[0]))
 check("a stored old entry gets one advice line beside two notes",
       len(advised) == 1 and out.count("NOTE:") == 2 and json.dumps(["pytest", *SIDE]) in out, str(advised))
 check("same verdict and exit code as without the advice",
@@ -671,6 +683,198 @@ with machine(lack):
     rc, out, err = run_main(plain, "--discover")
 check("--discover stays valid JSON and advises on stderr",
       rc == 0 and json.loads(out)[0]["argv"] == ["pytest"] and err.count("ADVICE:") == 1, err)
+
+# --- m58/c6: verify through the run command ---------------------------------
+import dc_run  # noqa: E402
+import dc_testrepo  # noqa: E402
+
+
+def rows_of(*statuses):
+    return [{"id": f"r{i}", "status": s, "duration": 0.0, "detail": ""} for i, s in enumerate(statuses)]
+
+
+check("PASS plus NOT-RUN is not exit 0",
+      dc_verify.exit_code_for(rows_of("PASS", "NOT-RUN")) == _dcio.EXIT_NO_CHECKS
+      and dc_verify.overall_verdict(rows_of("PASS", "NOT-RUN")) == "NOT-RUN"
+      and dc_verify.overall_verdict(rows_of("NOT-RUN")) == "NOT-RUN")
+check("a real failure beats NOT-RUN", dc_verify.exit_code_for(rows_of("FAIL", "NOT-RUN")) == 2)
+check("an unknown status is not exit 0 and not PASS",
+      all(dc_verify.exit_code_for(rows_of(*r)) != 0 and dc_verify.overall_verdict(rows_of(*r)) != "PASS"
+          for r in (("PASS", "WAT"), ("WAT",), ("SKIP", "WAT"))))
+printed = io.StringIO()
+with contextlib.redirect_stdout(printed):
+    dc_verify.emit("fast", rows_of(*["PASS"] * 8), [], "none", "x", ["NOTE: a", "NOTE: b"])
+check("the RESULT line survives the cap",
+      "RESULT: PASS" in printed.getvalue() and "TRUNCATED" in printed.getvalue()
+      and len(printed.getvalue().splitlines()) <= dc_verify.MAX_OUTPUT_LINES, printed.getvalue())
+
+nr = Path(tempfile.mkdtemp(prefix="dc-notrun-"))
+(nr / ".agent").mkdir()
+
+
+def records(data):
+    raw = data if isinstance(data, bytes) else json.dumps(data).encode("utf-8")
+    (nr / ".agent" / dc_verify.RECORDS_NAME).write_bytes(raw)
+
+
+def tiers(**found):
+    records({f"tier:{k}": {"status": v[0], "when": f"2026-01-01T00:00:0{v[1]}+00:00"}
+             for k, v in found.items()})
+    return dc_verify.open_not_run(nr)
+
+
+check("open_not_run: none without a record", dc_verify.open_not_run(nr) == [])
+check("open_not_run: a not-run tier is open",
+      tiers(milestone=("not-run", 1), fast=("pass", 2)) == ["milestone"])
+check("open_not_run: a later stronger result replaces it",
+      tiers(milestone=("not-run", 1), final=("fail", 2)) == [])
+check("open_not_run: an older or same-second stronger result does not",
+      tiers(milestone=("not-run", 2), final=("pass", 2)) == ["milestone"]
+      and tiers(fast=("not-run", 3), final=("pass", 2)) == ["fast"])
+check("open_not_run: a later not-run is not a result",
+      tiers(milestone=("not-run", 1), final=("not-run", 2)) == ["milestone", "final"])
+
+approve = {"id": "a", "argv": ["custom-check"], "cwd": ".", "tier": "fast"}
+rec = {"digest": dc_verify.digest_for(["custom-check"], "."), "tree": "t", "status": "pass"}
+with patch.object(dc_verify, "tree_fingerprint", return_value="t"):
+    records({"a": rec})
+    check("a sound approval record passes", dc_verify.run_entry(approve, nr, nr / ".agent")["status"] == "PASS")
+    for label, data in (("not JSON", b"{"), ("not UTF-8", b"\xff\xfe\x00"), ("a list", [rec]),
+                        ("a record that is text", {"a": "pass"}),
+                        ("a not-run record", {"a": {**rec, "status": "not-run"}}),
+                        ("an unknown record status", {"a": {**rec, "status": "PASS?"}})):
+        records(data)
+        row = dc_verify.run_entry(approve, nr, nr / ".agent")
+        check(f"{label}: asks for approval, no pass and no fail", row["status"] == dc_verify.APPROVAL
+              and dc_verify.open_not_run(nr) == [], str(row))
+
+# real repositories from here on
+STUB = "import sys\nprint('ARGV', sys.argv[1:])\n"
+SUITE = [sys.executable, "-m", "pytest"]
+
+
+def real_repo(name, entries, body=STUB, **files):
+    root = dc_testrepo.copy(Path(tempfile.mkdtemp(prefix="dc-c6-")) / name,
+                            {"pytest.py": body, **files})
+    set_verify(root, entries)
+    return root
+
+
+def suite(tier="milestone", rid="suite", argv=SUITE):
+    return {"id": rid, "argv": argv, "cwd": ".", "tier": tier}
+
+
+def saved(root, key):
+    return json.loads((root / ".agent" / dc_verify.RECORDS_NAME).read_text(encoding="utf-8")).get(key)
+
+
+@contextlib.contextmanager
+def queue_dir(unusable=False, classic=False):
+    folder = Path(tempfile.mkdtemp(prefix="dcqueue-"))
+    if unusable:
+        (folder / "queue").write_text("a file where the folder goes", encoding="utf-8")
+    if classic:
+        (folder / "run.json").write_text('{"classic": true}', encoding="utf-8")
+        (folder / "passes.json").mkdir()
+    with patch.dict(os.environ, {"DC_QUEUE_DIR": str(folder)}):
+        yield folder
+
+
+one = real_repo("reuse", [suite()])
+first = verify(one, "--tier", "milestone")
+second = verify(one, "--tier", "milestone")
+check("a first run really runs and says what it cost",
+      first.returncode == 0 and "reused" not in first.stdout and "RAN: waited" in first.stdout,
+      first.stdout + first.stderr)
+check("the second identical run is reused",
+      second.returncode == 0 and "reused from" in second.stdout and "RAN:" not in second.stdout,
+      second.stdout + second.stderr)
+final = verify(one, "--tier", "final")
+check("--tier final runs again", final.returncode == 0 and "reused" not in final.stdout,
+      final.stdout + final.stderr)
+
+(one / "new.py").write_text("x = 1\n", encoding="utf-8")
+with queue_dir(unusable=True):
+    out = verify(one, "--tier", "milestone")
+rec = saved(one, "tier:milestone")
+check("NOT-RUN exits 6 and is not green",
+      out.returncode == 6 and "RESULT: NOT-RUN" in out.stdout, out.stdout + out.stderr)
+check("an older PASS does not survive a later NOT-RUN",
+      rec["status"] == "not-run" and rec["tree"] is None
+      and dc_verify.open_not_run(one) == ["milestone"], str(rec))
+streaks = one / ".agent" / dc_verify.STREAKS_NAME
+check("NOT-RUN starts no streak", json.loads(streaks.read_text(encoding="utf-8")) == {})
+
+with queue_dir(classic=True, unusable=True):
+    outs = [verify(one, "--tier", "milestone") for _ in range(2)]
+log = (one / ".agent" / "verify.log").read_text(encoding="utf-8")
+check("classic: no queue, no reuse, no added -n, even with the queue folder unusable",
+      all(o.returncode == 0 and "reused" not in o.stdout and "RAN:" not in o.stdout
+          and "DCRUN" not in o.stdout + o.stderr for o in outs) and "ARGV []" in log,
+      outs[1].stdout + outs[1].stderr + log)
+
+ran, programs = [], []
+
+
+def fake_execute(argv, cwd=None, **kwargs):
+    ran.append(argv[1:])
+    programs.append(argv[0])
+    return dc_run.Result("FAIL" if "bad" in argv else "PASS", 0, 0.0, 1.0, 1, "")
+
+
+side = project("side", **{"tests/test_a.py": ""})
+set_verify(side, [suite(argv=["pytest"])])
+with machine(have), patch.object(dc_run, "execute", fake_execute):
+    rc, out, _ = run_main(side, "--allow-no-state", "--tier", "milestone")
+check("a stored full suite runs side by side, the entry stays",
+      rc == 0 and ran == [SIDE] and "ADVICE" not in out
+      and dc_verify.stored_entries(side)[0]["argv"] == ["pytest"], f"{ran} {out}")
+check("the queued run starts the pinned program", os.path.isabs(programs[0]), str(programs))
+ran.clear()
+with machine(have), patch.object(dc_run, "execute", fake_execute), \
+        patch.dict(os.environ, {"PYTEST_ADDOPTS": "-n 0"}):
+    run_main(side, "--allow-no-state", "--tier", "milestone")
+check("-n in PYTEST_ADDOPTS: none is added", ran == [[]], str(ran))
+
+fixing = real_repo("fix", [suite(rid="one", argv=[*SUITE, "bad"]), suite(rid="two")],
+                   "import sys\nprint('ARGV', sys.argv[1:])\nraise SystemExit('bad' in sys.argv)\n")
+dc_verify.save_record(fixing / ".agent", "tier:milestone", "d", "pass", "", "t")
+kept = (fixing / ".agent" / dc_verify.RECORDS_NAME).read_bytes()
+with queue_dir() as folder:
+    out = verify(fixing, "--tier", "milestone", "--fix")
+    passes = (folder / "passes.json").read_text(encoding="utf-8") if (folder / "passes.json").exists() else ""
+log = (fixing / ".agent" / "verify.log").read_text(encoding="utf-8")
+check("--fix adds --ff -x and stops at the first failing entry",
+      out.returncode == 2 and "['bad', '--ff', '-x']" in log and "== two" not in log, out.stdout + log)
+check("--fix leaves records untouched and saves no pass",
+      (fixing / ".agent" / dc_verify.RECORDS_NAME).read_bytes() == kept and '"ok": true' not in passes, passes)
+
+
+def dc_run_record(root, entry, *extra):
+    return subprocess.run(
+        [sys.executable, "-B", str(SCRIPTS / "dc_run.py"), "run", *extra, "--record", entry["id"],
+         "--digest", dc_verify.digest_for(entry["argv"], "."), "--", *entry["argv"]],
+        cwd=root, capture_output=True, text=True)
+
+
+custom = suite(rid="custom", argv=[sys.executable, "check.py"])
+hand = real_repo("approval", [custom], **{"check.py": "print('ok')\n"})
+made = dc_run_record(hand, custom)
+outs = [verify(hand, "--tier", "milestone") for _ in range(2)]
+check("a pass saved by dc_run --record reads as PASS twice, .agent not ignored",
+      made.returncode == 0 and all(o.returncode == 0 and "host-approved record" in o.stdout for o in outs)
+      and "?? .agent/" in subprocess.run(["git", "status", "--porcelain"], cwd=hand,
+                                         capture_output=True, text=True).stdout,
+      made.stdout + made.stderr + outs[1].stdout)
+out = verify(hand, "--tier", "final")
+check("an approval record without --final is refused at final",
+      out.returncode == 4 and "run --final --record" in out.stdout, out.stdout)
+dc_run_record(hand, custom, "--final")
+outs = [verify(hand, "--tier", "final") for _ in range(2)]
+check("a --final record counts at final once",
+      outs[0].returncode == 0 and outs[1].returncode == 4, outs[0].stdout + outs[1].stdout)
+check("the used record keeps its result for the other tiers",
+      saved(hand, "custom")["status"] == "pass" and verify(hand, "--tier", "milestone").returncode == 0)
 
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)
