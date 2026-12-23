@@ -529,7 +529,8 @@ def log_failure(path: Path) -> str:
 
 
 def save_record(agent: Path, entry_id: str, digest: str, status: str,
-                log: str | None, tree: str | None = None, fail: str = "") -> None:
+                log: str | None, tree: str | None = None, fail: str = "",
+                final: bool = False) -> None:
     with _dcio.FileLock(agent):
         records = load_records(agent)
         records[entry_id] = {
@@ -539,6 +540,7 @@ def save_record(agent: Path, entry_id: str, digest: str, status: str,
             "when": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
             "log": log or "",
             **({"fail": fail} if fail else {}),
+            **({"final": True} if final else {}),
         }
         # Every record, so that paths stored by older releases go too.
         records = {k: clean_record(agent.parent, r) for k, r in records.items()}
