@@ -68,7 +68,8 @@ coordinator then runs `dc_swarm.py next`.
 The script prints both PURGE lines (`--purge-check`, `--close`, and `chunk done` at a chunk boundary);
 relay them as printed. `--host <h>` picks the second line; Claude Code is detected from its shell.
 Claude Code gets `/clear`, not `/compact`: compacting reads the whole context to summarise it,
-clearing costs nothing, and the resume reads disk, not a summary. The prompt after `paste:` names
+clearing costs nothing, and the resume reads disk, not a summary. The prompt after `paste:` loads
+the skill first. It names
 this checkout's `dc_session.py` by absolute path, so a cleared session never runs an older cached
 copy, and it skips the Gate S menu. A Claude Code PURGE line (and a `Clear: Safe - Recommended`
 line) also writes the one-shot marker `.agent/drainclamp-resume.json` the resume hook reads.

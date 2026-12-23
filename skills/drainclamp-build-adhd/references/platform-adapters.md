@@ -34,8 +34,7 @@ a hardcoded "Claude only" rule ages badly.
 > subagent with a nested copy of the host's own CLI — that spends more than it saves and adds a
 > failure mode nobody is watching.
 
-A swarm lead is not that. It stands in for no subagent: it is a whole session that the user can see,
-open and stop.
+A swarm lead is not that. It stands in for no subagent: it is a whole session that the user can watch.
 
 **Codex as a named external agent.** When `codex` is on PATH, every Gate 6 round adds a read-only
 Codex critic (`dc_review.py codex`, which runs `codex exec -C <root> -s read-only -o <file>` through
@@ -101,12 +100,13 @@ Each lead is its own Claude Code session in a named Windows Terminal tab. Only t
   says Safe. Nothing is uncommitted or unpushed in any worktree of the project beyond what was there
   at the start. The hand-over note changed since the lead started. With no remote, it says the push
   was not checked. The session must match the record by id and folder, never by name alone.
-- **Refused.** A failed check stops nothing. So does a second lead for a project, or another live
-  session in it.
+- **Refused.** `start` refuses a bad name, a note without the load line, a second lead for a project
+  and another live session in it. `next` refuses before the stop if the folder differs. `next` and
+  `end` refuse a session that does not match the record. A failed check stops nothing.
 - **Held-back branch.** For a branch rightly not pushed, `next` and `end` take
   `--accept-unpushed BRANCH` (repeatable). It is printed and kept on the record. Uncommitted files
   are always refused.
-- **Low memory.** Under 1.5 GB free it prints the figure and does not start. `--low-memory-ok`
+- **Low memory.** Under 1.5 GB it prints the figure and does not start. `--low-memory-ok`
   overrides.
 - **Untrusted folder.** It names the folder and prints the command that opens a tab there. The user
   accepts trust. The script never sets it.
