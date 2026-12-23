@@ -755,7 +755,7 @@ for label, rows in (("not listed", []), ("listed without a process", None)):
 
 # 3: not working
 for label, more, needle in (
-        ("busy", {"status": "busy"}, "still working"), ("working", {"state": "working"}, "still working"),
+        ("busy", {"status": "busy"}, "still working"), ("starting up", {"status": None, "state": "working"}, "still working"),
         ("blocked", {"state": "blocked"}, "waiting for: an answer"),
         ("blocked without a process", {"pid": None, "state": "blocked"}, "waiting for: an answer"),
         ("waiting", {"status": "waiting", "waitingFor": "permission\nprompt"},
@@ -771,6 +771,19 @@ root, hand, fake = setup()
 fake.rows = [idle(root, state="failed")]
 code, out = end(hand)
 check("a failed session is left to the save checks", code == 0 and fake.stops(), out)
+# measured: `status` stays busy while a helper runs; an idle lead can keep the label `working`
+root, hand, fake = setup()
+fake.rows = [idle(root, state="working")]
+code, out = end(hand)
+check("idle with the label working: looked at again after a wait, then ended",
+      code == 0 and fake.stops() and dc_swarm.SETTLE_WAIT in fake.slept, (out, fake.slept))
+root, hand, fake = setup()
+fake.rows = [idle(root, state="working")]
+fake.on_listing[2] = lambda: fake.rows[0].update(status="busy")
+refused("idle with the label working, then busy", fake, lambda: end(hand), "still working")
+root, hand, fake = setup()
+code, out = end(hand)
+check("idle and done: no extra wait", code == 0 and dc_swarm.SETTLE_WAIT not in fake.slept, fake.slept)
 root, hand, fake = setup()
 fake.on_listing[2] = lambda: fake.rows[0].update(status="busy")
 refused("busy between the first and the second listing", fake, lambda: end(hand), "still working")

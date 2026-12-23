@@ -47,6 +47,7 @@ UPDATE_WAIT = 5.0    # Claude Code updating itself
 LISTING_WAIT = 5.0   # a new session showing up in the listing
 LISTING_POLL = 0.5
 STOP_WAIT = 15.0     # a stopped session leaving the listing
+SETTLE_WAIT = 4.0    # a second look at a session that says idle but is labelled working
 CLAIM_WAIT = 1.5     # another next, end or forget on the same lead
 ENDED_KEPT = 50
 NO_HOST = "SWARM: this host can't start leads as sessions; leads run as before."
@@ -700,17 +701,24 @@ def waiting_for(row: dict) -> str | None:
     return _dcio.collapse(str(row.get("waitingFor") or "an answer"), 67)  # 80 with the cut mark
 
 
+def unsettled(row: dict) -> bool:
+    """Idle, yet labelled working: just starting, or finished with a label that never changed."""
+    return bool(row.get("pid")) and row.get("status") == "idle" and row.get("state") == "working"
+
+
 def working_problem(row: dict) -> str | None:
+    """Why this session must not be stopped now. `status` decides: measured, it stays busy
+    while a turn or a background helper runs. `state` is only the host's guess at progress."""
     why = waiting_for(row)
     if why is not None:
         return f"waiting for: {why}"
     if not row.get("pid"):
         return None
     status, state = row.get("status"), row.get("state")
-    if status == "busy" or state == "working":
+    if status == "busy" or (status is None and state == "working"):
         return "the lead is still working"
     if (status, state) == (None, None) or status not in (None, "idle") \
-            or state not in (None, "done", "failed"):
+            or state not in (None, "done", "failed", "working"):
         return _dcio.collapse(f"unknown session state: status {status}, state {state}", 100)
     return None
 
@@ -935,9 +943,11 @@ def close_lead(args, name: str, fresh: bool) -> int:
         return refuse([NO_HOST if fresh else "claude not found, so the lead can't be checked"])
     root = Path(str(entry.get("root", "")))
     try:
-        found = row_problems(entry, listing(claude), root)[0]
+        rows = listing(claude)
+        found = row_problems(entry, rows, root)[0]
+        settle = any(unsettled(r) for r in rows if r.get("id") == entry["id"])
     except DcError as exc:
-        found = [str(exc)]
+        found, settle = [str(exc)], False
     found += save_problems(root)
     more, accepted = git_problems(root, entry.get("baseline") or {}, args.accept_unpushed)
     note_found, note, note_sha = note_problems(entry, args.note)
@@ -950,6 +960,8 @@ def close_lead(args, name: str, fresh: bool) -> int:
         return refuse(found)
 
     # the stop is last, and only on a listing that still passes
+    if settle:
+        _sleep(SETTLE_WAIT)
     try:
         late, running = row_problems(entry, listing(claude), root)
     except DcError as exc:
