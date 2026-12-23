@@ -50,7 +50,7 @@ def gate(*args, root=None):
 def says_where(line):
     """A differing copy is replaced from the installed plugin, never from an ahead checkout."""
     return all(part in line for part in (
-        "differs from this plugin", "install from the installed plugin",
+        "differs from this plugin", "run dc_pushgate.py install from the installed plugin",
         "source checkout ahead of the release", "don't install from it",
         "installed plugin's dc_pushgate.py --root <repo> check"))
 

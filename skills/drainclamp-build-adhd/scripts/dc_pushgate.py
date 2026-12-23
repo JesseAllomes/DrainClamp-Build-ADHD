@@ -162,7 +162,7 @@ def uninstall(home: str | None) -> list[str]:
 
 # The check also runs from a source checkout, whose scripts may be ahead of the release: installing
 # from there would put unreleased code in front of every repository's push.
-WHERE_TO_INSTALL = ("install from the installed plugin. From a source checkout ahead of the release, "
+WHERE_TO_INSTALL = ("run dc_pushgate.py install from the installed plugin. From a source checkout ahead of the release, "
                     "don't install from it: run the installed plugin's "
                     "dc_pushgate.py --root <repo> check instead")
 
