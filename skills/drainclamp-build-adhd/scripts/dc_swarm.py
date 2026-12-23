@@ -598,7 +598,9 @@ def start_lead(claude: str, root: Path, *, name: str, coordinator: str, model: s
             print(line)
         print(f"state unknown: {name} may or may not be running "
               "(the start timed out, or the session list can't be read).")
-        print(f"Look with: claude agents. Then `forget --name \"{name}\"` if it isn't there.")
+        print(f"Look with: claude agents. If it isn't there, `forget --name \"{name}\"`.")
+        print("If it is running, open it there, check its work is saved, stop it by hand, "
+              f"then `forget --name \"{name}\"`.")
         return _dcio.EXIT_CHECK_FAILED
     try:
         save_lead(root, entry)  # before the tab: a lead is never running unrecorded
@@ -736,7 +738,13 @@ def forget_lead(name: str) -> int:
         raise DcError("claude not found, so it can't be checked that the lead isn't running; kept",
                       _dcio.EXIT_CHECK_FAILED)
     if is_running(entry, listing(claude)):
-        print(f"SWARM: {entry['name']} is running; kept. forget never stops a session.")
+        who = entry["name"]
+        print(f"SWARM: {who} is running; kept. forget never stops a session.")
+        if entry.get("status") or not entry.get("id"):  # `end` refuses these
+            print("The record has no id for it: open it (claude agents shows it), check its work "
+                  f"is saved, stop it by hand, then `forget --name \"{who}\"`.")
+        else:
+            print(f"End it with `end --name \"{who}\" --note F`.")
         return _dcio.EXIT_CHECK_FAILED
 
     def apply(data: dict) -> None:
