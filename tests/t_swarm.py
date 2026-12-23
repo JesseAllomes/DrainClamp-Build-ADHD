@@ -1175,6 +1175,47 @@ git(work, "stash", "drop", "-q")
 code, out = end(hand)
 check("a stash from before the start is allowed", code == 0, out)
 
+# `next` refuses what `end` does, and so does work left in a second worktree
+hand, fake = at_start(lambda: tree("side", "-b", "feature"))
+side = trees / "side"
+fake.launches.append((ran(OK_NEW), [lambda: row(NEW, cwd=work)]))
+spare = tmp / "spare.git"  # the pushes below stay out of `origin`
+shutil.copytree(origin, spare)
+git(work, "remote", "set-url", "origin", str(spare))
+
+
+def next_refused(label, needle):
+    refused(f"next: {label}", fake, lambda: nxt(hand), needle, "nothing was stopped")
+
+
+def both_refused(label, needle):
+    refused(f"end: {label}", fake, lambda: end(hand), needle, "nothing was stopped")
+    next_refused(label, needle)
+
+
+(work / "n.txt").write_text("x")
+next_refused("an uncommitted file", "uncommitted since the start: proj/n.txt")
+git(work, "add", "n.txt")
+git(work, "commit", "-q", "-m", "n")
+next_refused("an unpushed commit", "unpushed since the start: main (1)")
+git(work, "push", "-q", "origin", "main")
+stash("main stash")
+next_refused("a stash", "stashed since the start: 1")
+git(work, "stash", "drop", "-q")
+
+(side / "s.txt").write_text("x")
+both_refused("an uncommitted file in a second worktree", "uncommitted since the start: side/s.txt")
+git(side, "add", "s.txt")
+git(side, "commit", "-q", "-m", "s")
+git(side, "push", "-q", "origin", "feature")
+(side / "a.txt").write_text("side stash")
+git(side, "stash", "push", "-q")
+both_refused("a stash made from a second worktree", "stashed since the start: 1")
+git(side, "stash", "drop", "-q")
+code, out = end(hand)
+check("committed, pushed and the stashes dropped: end succeeds",
+      code == 0 and fake.stops() == [[CLAUDE, "stop", SID]] and not fake.launched() and not leads(), out)
+
 root, hand, fake = setup()
 dc_swarm.git_baseline = lambda r: {"git": True, "errors": ["git status failed: x"], "has_remote": False}
 refused("a git read error is a failed check", fake, lambda: end(hand), "git status failed", "no remote")
