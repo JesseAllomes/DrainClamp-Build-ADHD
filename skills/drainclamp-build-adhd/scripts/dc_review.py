@@ -184,15 +184,20 @@ def _filtered(root: Path, rels: list[str]) -> set:
 
 
 def _git_stamps(root: Path, paths: list[str]) -> dict:
-    """`git:<object id>` for each path whose index version is LF text; others are left out."""
-    listing = _git(root, "ls-files", "--eol", "-z") or ""
+    """`git:<object id>` for each path whose index version is LF text, or that is untracked and
+    holds plain LF text; others, ignored files among them, are left out.
+    """
+    listing = _git(root, "ls-files", "--eol", "-z", "--cached", "--others", "--exclude-standard") or ""
     eols: dict = {}
     for record in listing.split("\0"):
         info, tab, rel = record.partition("\t")
         if tab:
-            eols.setdefault(rel, set()).add((info.split() or [""])[0])
+            words = info.split()
+            # An untracked file has no index end of line ("i/"): git's reading of the working
+            # file stands in. "w/lf" is at least one LF and no CR or NUL.
+            eols.setdefault(rel, set()).add(words[1] if words[0] == "i/" else words[0])
     # One missing file aborts the whole batch, and a newline or leading quote changes how it is read.
-    eligible = [p for p in paths if eols.get(p) == {"i/lf"} and "\n" not in p and not p.startswith('"')
+    eligible = [p for p in paths if eols.get(p) in ({"i/lf"}, {"w/lf"}) and "\n" not in p and not p.startswith('"')
                 and (root / p).is_file() and not (root / p).is_symlink()]
     if eligible:
         filtered = _filtered(root, eligible)

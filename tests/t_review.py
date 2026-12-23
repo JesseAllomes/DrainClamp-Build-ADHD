@@ -991,7 +991,7 @@ rc, out = rv(gd, "scope", "--round", "R1")
 check("a fixer edit to the review store is a SCOPE-BREACH (exit 4)", rc == 4 and ".agent/" in out, out)
 
 # -- resolve's own write is no breach: scope can be run again after it ----------------------------
-def scoped(name, *batch):
+def passed_scope(name, *batch):
     """R1 with every finding ticketed, the fix applied to a.py and a passing scope check."""
     root = fixing_repo(name, *batch)
     for f in side(root)["findings"]:
@@ -1017,7 +1017,7 @@ FIX = A_PY.replace("range(len(items) - 1)", "range(len(items))")
 ONE = finding("loop stops one item early", "for i in range(len(items) - 1):")
 TWO = finding("sum ignores its list", "total += items[i]", line=4)
 
-s1 = scoped("rescope-one", ONE)
+s1 = passed_scope("rescope-one", ONE)
 before = side(s1)["rounds"][0]["fix"]
 rv(s1, "resolve", "--id", "r1", "--fixed")
 after = side(s1)["rounds"][0]["fix"]
@@ -1028,13 +1028,13 @@ rescope("scope is ok again after resolve --fixed", s1, True)
 rc, out = rv(s1, "finish", "--round", "R1")
 check("and the round finishes", rc == 0 and "REVIEW-PASS" in out, out)
 
-s2 = scoped("rescope-batch", ONE, TWO)
+s2 = passed_scope("rescope-batch", ONE, TWO)
 rv(s2, "resolve", "--round", "R1", "--file", "-",
    stdin="\n".join([json.dumps({"id": "r1", "verdict": "RESOLVED", "note": "ok"}),
                     json.dumps({"id": "r2", "verdict": "NOT-RESOLVED", "note": "still skips"})]))
 rescope("scope is ok again after a batch re-check that reopened one", s2, True)
 
-s3 = scoped("rescope-old-pin", ONE)
+s3 = passed_scope("rescope-old-pin", ONE)
 
 
 def _old_pin(data):
@@ -1049,7 +1049,7 @@ rv(s3, "resolve", "--id", "r1", "--fixed")
 rescope("a fix pinned with the whole records file is re-pinned the same way", s3, True)
 
 # A later round's ticket for an earlier round's finding: the pin to move is not on f["round"].
-s4 = scoped("rescope-later-round", ONE)
+s4 = passed_scope("rescope-later-round", ONE)
 rv(s4, "resolve", "--id", "r1", "--reopen", "--note", "again")
 rv(s4, "finish", "--round", "R1")
 green(s4)
@@ -1061,22 +1061,21 @@ rescope("fix-diff round scope ok", s4, True, "R2")
 rv(s4, "resolve", "--id", "r1", "--fixed")
 rescope("scope is ok again for the round that holds the ticket", s4, True, "R2")
 
-s5 = scoped("rescope-hand-flip", ONE)
+s5 = passed_scope("rescope-hand-flip", ONE)
 hand(s5, lambda r: r["findings"][0].update(status="fixed"))
 rescope("a hand flip to fixed is still a breach", s5, False)
 
-s6 = scoped("rescope-hand-then-resolve", ONE, TWO)
+s6 = passed_scope("rescope-hand-then-resolve", ONE, TWO)
 hand(s6, lambda r: r["findings"][1].update(status="fixed"))
 rv(s6, "resolve", "--id", "r1", "--fixed")
 rescope("a hand edit is still a breach when a resolve follows it", s6, False)
 
-s7 = scoped("rescope-decide", ONE, TWO)
+s7 = passed_scope("rescope-decide", ONE, TWO)
 rv(s7, "decide", "--set", "r2=dismiss:not a defect")
 rv(s7, "resolve", "--id", "r1", "--fixed")
 rescope("a decision made after scope is still a breach when a resolve follows it", s7, False)
 
 # -- verify records: a real run after the fixer is no breach, a forged record is ---------------
-FIX = A_PY.replace("range(len(items) - 1)", "range(len(items))")
 vr = fixing_repo("records-rerun", finding("loop stops one item early", "for i in range(len(items) - 1):"))
 dc_verify.save_record(vr / ".agent", "selftest", "sha256:abc", "pass", "s.log", dc_verify.tree_fingerprint(vr))
 rv(vr, "ticket", "--round", "R1", "--id", "r1", "--allow", "a.py", "--file", "-", stdin="TICKET r1\n")
@@ -1582,8 +1581,9 @@ for label, sub in (("eol-top", ""), ("eol-sub", "p")):
 mixed = eol_repo("eol-mixed", files={"bin.dat": b"\0one\r\ntwo\n", "win.py": b"A = 1\r\nB = 2\r\n",
                                      "loose.py": b"C = 3\n"}, add=("bin.dat", "win.py"))
 stamp = reviewed(mixed)
-check("binary, CRLF-stored and untracked files keep raw stamps",
-      all(stamp[p] == dc_review._hash(mixed, p) for p in ("bin.dat", "win.py", "loose.py", "a.py")), stamp)
+check("binary and CRLF-stored files keep raw stamps, untracked LF files are stamped by git",
+      all(stamp[p] == dc_review._hash(mixed, p) for p in ("bin.dat", "win.py"))
+      and all(stamp[p].startswith("git:") for p in ("loose.py", "a.py")), stamp)
 for label, rel, data in (("a changed CR byte in a binary file", "bin.dat", b"\0one\ntwo\n"),
                          ("a line-ending change in an untracked file", "loose.py", b"C = 3\r\n"),
                          ("a CRLF-stored file rewritten to LF", "win.py", b"A = 1\nB = 2\n")):
@@ -1596,6 +1596,37 @@ git(mixed, "add", "a.py", "loose.py")
 git(mixed, "commit", "-qm", "committed unchanged")
 verdict_is("a file untracked at review and committed unchanged still passes", mixed, True)
 
+# A file untracked at review can be committed and then rewritten by git before the next check.
+for label, sub in (("eol-new", ""), ("eol-new-sub", "p")):
+    nf = eol_repo(label, sub)
+    stamp = reviewed(nf)
+    check(label + ": an untracked LF file is stamped by git object id", stamp["a.py"].startswith("git:"), stamp)
+    for how, data in (("a CRLF rewrite while untracked", CRLF),
+                      ("one changed character while untracked", LF.replace(b"total = 0", b"total = 1"))):
+        (nf / "a.py").write_bytes(data)
+        verdict_is(f"{label}: {how} is STALE", nf, False)
+    (nf / "a.py").unlink()
+    verdict_rc, out = rv(nf, "check", "--milestone", "m1")
+    check(label + ": a deleted untracked file is STALE", verdict_rc == 5, out)
+    (nf / "a.py").write_bytes(LF)
+    git(nf, "add", "a.py")
+    git(nf, "commit", "-qm", "parser")
+    verdict_is(label + ": committed unchanged passes", nf, True)
+    rewritten_by_git(nf)
+    verdict_is(label + ": committed, then rewritten to CRLF by git, passes", nf, True)
+    (nf / "a.py").write_bytes(CRLF.replace(b"total = 0", b"total = 1"))
+    verdict_is(label + ": committed with one character changed is STALE", nf, False)
+
+plain = eol_repo("eol-plain", files={".gitignore": b"ig.py\n", "ig.py": b"A = 1\n", "cr.py": b"A = 1\n\r",
+                                     "nul.py": b"A = 1\n\0", "one.py": b"A = 1", "ok.py": b"A = 1\n"})
+names = ["ig.py", "cr.py", "nul.py", "one.py", "ok.py"]
+stamp = dc_review._stamps(plain, names)
+check("only plain LF text is stamped by git: not ignored, lone CR, NUL or unterminated files",
+      [p for p in names if stamp[p].startswith("git:")] == ["ok.py"], stamp)
+with patch.object(dc_review, "_git", lambda *a: None):
+    check("a failed listing is not 'untracked': raw stamps",
+          dc_review._stamps(plain, ["ok.py"]) == {"ok.py": dc_review._hash(plain, "ok.py")})
+
 clean = eol_repo("eol-filter", files={".gitattributes": b"a.py filter=strip\n", "b.py": b"B = 1\n"},
                  add=(".gitattributes", "a.py", "b.py"))
 git(clean, "config", "filter.strip.clean", "sed -e /local/d")
@@ -1606,6 +1637,26 @@ check("a file with a clean filter of its own keeps a raw stamp, others don't",
 check("an edit the filter would hide counts as moved", dc_review._moved(clean, stamp) == ["a.py"])
 with patch.object(dc_review.subprocess, "run", side_effect=OSError("no git")):
     check("git can't say: every path counts as filtered", dc_review._filtered(clean, ["b.py"]) == {"b.py"})
+
+filtered = eol_repo("eol-new-filter", files={".gitattributes": b"a.py filter=strip\n"})
+git(filtered, "config", "filter.strip.clean", "sed -e /local/d")
+check("an untracked file with a filter of its own keeps a raw stamp",
+      dc_review._stamps(filtered, ["a.py"]) == {"a.py": dc_review._hash(filtered, "a.py")})
+
+older = eol_repo("eol-old-untracked")
+reviewed(older)
+raw_new = dc_review._hash(older, "a.py")
+
+
+def _old_untracked(data):
+    data["review"]["rounds"][0]["stamp"]["a.py"] = raw_new
+    return data
+
+
+dc_project.mutate(older / ".agent", _old_untracked)
+verdict_is("an old raw stamp on an untracked file passes on unchanged bytes", older, True)
+(older / "a.py").write_bytes(CRLF)
+verdict_is("and still reads a line-ending rewrite as STALE", older, False)
 
 old = eol_repo("eol-old-stamp", add=("a.py",))
 reviewed(old)
