@@ -7,8 +7,8 @@ Two jobs:
    JavaScript, an unsupported extension, malformed supported source, paths with
    spaces, Unicode filenames, CRLF, a directory link, a git repository with an
    untracked file, an empty roadmap, and duplicate symbol names.
-2. With no arguments it materialises into a temporary directory and runs every
-   `tests/t_*.py` suite, aggregating their results.
+2. With no arguments it runs every `tests/t_*.py` suite, `--jobs` at a time,
+   each with its own fixtures in a temporary directory, aggregating the results.
 
 Fixtures are generated, never hand-edited: a suite that needs a new shape adds
 it here so every suite sees the same tree. Anything the platform refuses to
@@ -26,6 +26,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 import _dcio
@@ -34,6 +36,7 @@ from _dcio import DcError
 
 FIXTURE_SCHEMA = 1
 MANIFEST_NAME = "MANIFEST.txt"
+MAX_JOBS = 8
 
 # --------------------------------------------------------------------------
 # Fixture bodies
@@ -355,33 +358,48 @@ def suite_dir() -> Path | None:
     return candidate if candidate.is_dir() else None
 
 
-def run_suites(tests: Path, fixtures: Path, only: str | None) -> tuple[list[tuple[str, int, str]], int]:
-    """Run each `t_*.py`. Returns ([(name, rc, tail)], failed count)."""
+def run_suites(tests: Path, root: Path, only: str | None,
+               jobs: int) -> tuple[list[tuple[str, int, str]], int]:
+    """Run each `t_*.py`, `jobs` at a time. Returns ([(name, rc, tail)], failed count).
+
+    Each suite gets `root/<name>/`: its own fixtures and registry, since two
+    suites writing into one fixture repository break each other.
+    """
     env = dict(os.environ)
-    env["DC_FIXTURES"] = str(fixtures)
     # The fixtures include a Unicode filename, and a suite that prints it must
     # not die on a console codepage. Bytes in, UTF-8 with replacement out — the
     # same discipline the sandbox uses.
     env["PYTHONIOENCODING"] = "utf-8"
-    # Every state write registers its repository, and the suites write state in
-    # dozens of throwaway fixtures. Without an override those land in the real
-    # `~/.drainclamp/projects.json` and the next session menu opens 60 temp
-    # directories deep. The registry follows the fixtures into the sandbox.
-    registry_home = fixtures.parent / "registry-home"
-    registry_home.mkdir(parents=True, exist_ok=True)
-    env["DRAINCLAMP_HOME"] = str(registry_home)
     env.pop("CLAUDE_PID", None)  # suites never write a resume marker for this session
-    results: list[tuple[str, int, str]] = []
-    failed = 0
-    for script in sorted(tests.glob("t_*.py")):
-        if only and only not in script.stem:
-            continue
-        done = subprocess.run(
-            [sys.executable, "-B", str(script)],
-            capture_output=True, env=env, cwd=str(tests.parent),
-        )
-        stdout = (done.stdout or b"").decode("utf-8", errors="replace")
-        stderr = (done.stderr or b"").decode("utf-8", errors="replace")
+    scripts = sorted(s for s in tests.glob("t_*.py") if not only or only in s.stem)
+
+    lock = threading.Lock()
+    live: set[subprocess.Popen] = set()
+    stopped = False
+
+    def run_one(script: Path) -> tuple[str, int, str]:
+        home = root / script.stem / "registry-home"
+        fixtures = root / script.stem / "fixtures"
+        materialise(fixtures)
+        # Every state write registers its repository, and the suites write state
+        # in dozens of throwaway fixtures. Without an override those land in the
+        # real `~/.drainclamp/projects.json` and the next session menu opens 60
+        # temp directories deep. The registry follows the fixtures into the sandbox.
+        home.mkdir(parents=True, exist_ok=True)
+        with lock:  # spawn and register as one step, or a stop can miss a child
+            if stopped:
+                return script.stem, 1, "stopped"
+            proc = subprocess.Popen(
+                [sys.executable, "-B", str(script)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(tests.parent),
+                env={**env, "DC_FIXTURES": str(fixtures), "DRAINCLAMP_HOME": str(home)},
+            )
+            live.add(proc)
+        out, err = proc.communicate()
+        with lock:
+            live.discard(proc)
+        stdout = out.decode("utf-8", errors="replace")
+        stderr = err.decode("utf-8", errors="replace")
         tail = ""
         for line in reversed(_dcio.normalise_output(stdout).splitlines()):
             if line.startswith("FAILURES:"):
@@ -389,10 +407,34 @@ def run_suites(tests: Path, fixtures: Path, only: str | None) -> tuple[list[tupl
                 break
         if not tail:
             tail = _dcio.first_failure_line(f"{stdout}\n{stderr}")
-        if done.returncode != 0:
-            failed += 1
-        results.append((script.stem, done.returncode, _dcio.collapse(tail, 120)))
-    return results, failed
+        return script.stem, proc.returncode, _dcio.collapse(tail, 120)
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        # Largest first side by side, so a long suite does not start late.
+        order = scripts if jobs == 1 else sorted(scripts, key=lambda s: -s.stat().st_size)
+        futures = {script: pool.submit(run_one, script) for script in order}
+        try:
+            pending = set(futures.values())
+            while pending:  # a timed wait, so Ctrl-C is seen on Windows
+                done, pending = wait(pending, timeout=0.2)
+                for future in done:
+                    future.result()  # a broken run stops now, not after the rest
+        except BaseException:
+            with lock:
+                stopped = True
+                running = list(live)
+            for future in futures.values():
+                future.cancel()
+            for proc in running:
+                # The tree kill is for Windows. On POSIX a suite shares our
+                # process group, so killing its group would kill this run.
+                if os.name == "nt":
+                    _dcio._terminate_tree(proc)
+                else:
+                    proc.kill()
+            raise
+    results = [futures[script].result() for script in scripts]
+    return results, sum(1 for _name, code, _tail in results if code != 0)
 
 
 def main() -> int:
@@ -402,6 +444,9 @@ def main() -> int:
     parser.add_argument("--dest", default=None,
                         help="fixture directory (default: <repo>/tests/fixtures)")
     parser.add_argument("--only", help="run only suites whose name contains this")
+    parser.add_argument("--jobs", type=int, choices=range(1, MAX_JOBS + 1),
+                        default=min(MAX_JOBS, os.cpu_count() or 1),
+                        help="suites to run at once, 1 is serial (default: %(default)s)")
     parser.add_argument("--keep", action="store_true",
                         help="keep the temporary fixture tree after a run")
     args = parser.parse_args()
@@ -432,8 +477,7 @@ def main() -> int:
         )
 
     temp = Path(tempfile.mkdtemp(prefix="dcfix-"))
-    materialise(temp)
-    results, failed = run_suites(tests, temp, args.only)
+    results, failed = run_suites(tests, temp, args.only, args.jobs)
 
     if not results:
         print("NO-CHECKS-RUN: no suite matched")
