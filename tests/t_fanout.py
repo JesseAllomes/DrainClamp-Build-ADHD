@@ -159,7 +159,7 @@ side.write_text(json.dumps(data), encoding="utf-8")
 rc, out = proj(r7, "merge-order", "--milestone", "m1", "--chunks", "c1,c2")
 check("cycle is an error", rc != 0 and "cycle" in out, out)
 
-# r43: the default Verify line falls back to a pointer when DC:VERIFY has no usable milestone runner
+# r43: the default Verify line falls back to a pointer when DC:VERIFY has no usable fast runner
 EMPTY_VERIFY = "```json\n[]\n```"
 
 
@@ -174,12 +174,12 @@ def verify_line(root):
     return rc, next((ln for ln in out.splitlines() if ln.startswith("Verify:")), out)
 
 
-NO_RUNNER = "Verify: (no DC:VERIFY milestone runner: ask the conductor)"
+NO_RUNNER = "Verify: (no DC:VERIFY fast runner: ask the conductor)"
 v1 = make_repo("verify-none")
 add(v1, "one", "--targets", "a.py")
-set_verify(v1, [{"id": "quick", "argv": ["pytest", "-q"], "cwd": ".", "tier": "fast"}])
+set_verify(v1, [{"id": "quick", "argv": ["pytest", "-q"], "cwd": ".", "tier": "milestone"}])
 rc, line = verify_line(v1)
-check("brief falls back when DC:VERIFY has no milestone entry", rc == 0 and line == NO_RUNNER, line)
+check("brief falls back when DC:VERIFY has no fast entry", rc == 0 and line == NO_RUNNER, line)
 v2 = make_repo("verify-bad")
 add(v2, "one", "--targets", "a.py")
 set_verify(v2, [{"id": "broken"}])
@@ -187,9 +187,9 @@ rc, line = verify_line(v2)
 check("brief falls back when DC:VERIFY is malformed", rc == 0 and line == NO_RUNNER, line)
 v3 = make_repo("verify-ok")
 add(v3, "one", "--targets", "a.py")
-set_verify(v3, [{"id": "unit", "argv": ["python", "-m", "pytest", "-q"], "cwd": ".", "tier": "milestone"}])
+set_verify(v3, [{"id": "unit", "argv": ["python", "-m", "pytest", "-q"], "cwd": ".", "tier": "fast"}])
 rc, line = verify_line(v3)
-check("brief uses the milestone runner's argv", rc == 0 and line == "Verify: python -m pytest -q", line)
+check("brief uses the fast runner's argv", rc == 0 and line == "Verify: python -m pytest -q", line)
 
 # r46: one open chunk is not a fan-out
 r9 = make_repo("single-chunk")
@@ -258,6 +258,7 @@ check("x/y and x-y get different builder branches",
 # m57/c8: every brief carries the test rules, the largest and the smallest one
 RULES = ("pytest side by side", "run it alone", "keep -n", "changed tests only", "last failures first",
          "full suite once", "joined code", "One full run at a time", "git-heavy suite",
+         'dc_run.py" run -- ', "dc_run.py wait", "one queue", "no sleep loops",
          "background task's own notice", "sleep-and-grep", "outlive")
 
 

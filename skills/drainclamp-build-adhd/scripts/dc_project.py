@@ -668,17 +668,11 @@ def fanout(data: dict, root: Path, mid: str, no_subagents: bool = False,
 
 
 def default_verify(root: Path) -> str:
-    """The milestone-tier DC:VERIFY runner as a command line, or a pointer to the conductor."""
-    text = _dcio.read_text(root / _dcio.AGENT_DIR_NAME / _dcio.STATE_NAME)
-    try:
-        entries = dc_state.validate_verify_block(
-            dc_state.State.parse(text).sections["VERIFY"]) if text else []
-    except DcError:
-        entries = []
-    for e in entries:
-        if e["tier"] == "milestone":
-            return " ".join(e["argv"])
-    return "(no DC:VERIFY milestone runner: ask the conductor)"
+    """The first fast-tier DC:VERIFY command as a line, or a pointer to the conductor."""
+    argv, cwd = _fast_verify_argv(root)
+    if not argv:
+        return "(no DC:VERIFY fast runner: ask the conductor)"
+    return " ".join(argv) + ("" if cwd == "." else f" (in {cwd})")
 
 
 def brief(data: dict, root: Path, mid: str, cid: str, budget: int = 40000,
@@ -707,7 +701,9 @@ def brief(data: dict, root: Path, mid: str, cid: str, budget: int = 40000,
         rel = dc_plan.plan_path(root, mid).relative_to(root).as_posix()
         lines += [f"Plan: {rel} (read ## Interfaces and ### {cid})",
                   f"Test to write or pass: {_clip(planned[0].split(': ', 1)[1])}"]
+    run = (Path(__file__).resolve().parent / "dc_run.py").as_posix()
     lines += [f"Verify: {verify or default_verify(root)}",
+              f'Run every check as: python "{run}" run -- <command>',
               f"Branch: {branch}",
               f"Worktree: {tree}",
               f"Token budget: {budget}",
@@ -715,8 +711,9 @@ def brief(data: dict, root: Path, mid: str, cid: str, budget: int = 40000,
               "Commits stay local on the dc/* branch; never push.",
               "Tests: pytest side by side (-n). Fails only side by side: run it alone, fix what it shares, keep -n.",
               "While working: changed tests only, last failures first; the full suite once, on the joined code.",
-              "One full run at a time per PC, and one git-heavy suite at a time.",
-              "Wait by the background task's own notice, never a sleep-and-grep loop; nothing may outlive the run.",
+              "One full run at a time per PC, and one git-heavy suite at a time: the one queue holds this.",
+              "Wait by the background task's own notice (or dc_run.py wait <log>): no sleep loops, "
+              "never a sleep-and-grep loop; nothing may outlive the run.",
               "Report: commit hashes, verify result, anything left."]
     return lines[:30]
 
