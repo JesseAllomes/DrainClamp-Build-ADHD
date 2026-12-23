@@ -344,6 +344,28 @@ def claim_presence(root: Path | str, host: str, session: str, force: bool = Fals
     return seen.get("line")
 
 
+def release_presence(root: Path | str, session: str) -> bool:
+    """Clear the presence entry, only when `session` holds it. True when cleared."""
+    import dc_project
+    session = _clean_name(session, "session")
+    agent = Path(root) / _dcio.AGENT_DIR_NAME
+    if not dc_project.sidecar_path(agent).is_file():
+        return False
+    seen: dict = {}
+
+    def apply(data: dict) -> dict:
+        entry = data.get(PRESENCE_KEY)
+        if isinstance(entry, dict) and entry.get("session") == session:
+            del data[PRESENCE_KEY]
+            seen["cleared"] = True
+        else:
+            data["rev"] -= 1  # nothing changed; mutate adds one back
+        return data
+
+    dc_project.mutate(agent, apply)
+    return bool(seen)
+
+
 def heartbeat(agent: Path | str) -> None:
     """Refresh an existing presence entry. Best effort: never raises."""
     try:
