@@ -161,7 +161,7 @@ def settings():
         path.unlink(missing_ok=True)
         if text is not None:
             path.write_text(text, encoding="utf-8")
-        code, out = c.run([sys.executable, "-c", "pass"])
+        code, out = c.run([sys.executable, "-c", "pass"], "--max-wait", "1")
         check(f"run.json {label}: the defaults, and it says so",
               dc_run.settings() == defaults and "default" in out, (dc_run.settings(), code, out))
     os.environ.pop("DC_QUEUE_DIR")
