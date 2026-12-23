@@ -1245,7 +1245,8 @@ def guard_digest(root: Path, rv: dict, records: bool = True) -> str:
     """What a fixer must never change: review decisions and config, state, charter, verify records.
 
     The change set leaves out .agent/, so these are pinned at the first ticket and compared
-    at scope. Ticket text is left out: storing a ticket is the orchestrator's own write.
+    at scope; `resolve` moves a pin that still matched over its own write. Ticket text is left
+    out: storing a ticket is the orchestrator's own write.
     Verify records are pinned per entry (record_pins) for tickets stored since 1.9.0;
     `records` keeps the whole-file pin for a fix begun before that.
     """
@@ -2607,7 +2608,20 @@ def main() -> int:
                     fix(rv, f, note)
                 else:
                     reopen(f, note, "")  # the re-checker's own words, verbatim
-        change(apply_resolve)
+
+        def repin_resolve(rv: dict) -> None:
+            # Resolve changes status and resolved_at, which the guard covers. Re-pin only the
+            # guards that match before that write, so anyone else's edit stays a breach.
+            def digest(pin: dict) -> str:
+                return guard_digest(root, rv, records=not isinstance(pin.get("records"), dict))
+
+            held = [pin for r in rv["rounds"] if not (r.get("finished") or r.get("aborted"))
+                    for pin in [r.get("fix") or {}]
+                    if pin.get("scope") == "ok" and pin.get("guard") and digest(pin) == pin["guard"]]
+            apply_resolve(rv)
+            for pin in held:
+                pin["guard"] = digest(pin)
+        change(repin_resolve)
         if batch:
             fixed = [ln.split()[1] for ln in out]
             print(f"REVIEW {args.round} re-check: {len(fixed)} fixed, {len(reopened)} reopened"

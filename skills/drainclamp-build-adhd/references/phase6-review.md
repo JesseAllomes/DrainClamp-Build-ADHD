@@ -127,7 +127,8 @@ it is `STALE`, and it refuses while findings block or a round is open.
     user the stray files. Never revert them yourself, because they may hold the user's own work. Then
     `dc_verify.py --tier fast`. Scope also watches gitignored files (build and test caches excepted)
     and each verify record; a record a real `dc_verify.py` run wrote for the current tree passes, so
-    scope can be re-run after the tests.
+    scope can be re-run after the tests, and after `resolve`. Between ticket and finish, write nothing
+    else to `.agent/`: a decision or state change after the fixer is a `SCOPE-BREACH`.
 12. **Re-check.** Register `recheck`, spawn `dca-refuter` with
     `Re-check mode. Tickets: .agent/review/R1/tickets.md. Ids: r1 r3.` Then feed its JSON lines in
     as they are: `dc_review.py resolve --round R1 --from-transcript <agent id>` (or `--file -`).
