@@ -3,7 +3,8 @@
 
 A false "same as before" is worse than a rerun, so `key` answers only when it can account for
 what the run would see, and otherwise says in plain words why the command has to run. Only
-pytest and the DrainClamp selftest get a key. Nothing is started but git. The store holds key
+the DrainClamp selftest gets a key; pytest is switched off (`PYTEST_REUSE`). Nothing is started
+but git. The store holds key
 hashes and times, never paths, file contents or environment values, and lives outside the
 repository so that a repository cannot forge a pass.
 """
@@ -38,6 +39,11 @@ SESSION_ENV = {"DC_SLOT", "CLAUDE_PID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_B
                "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_HOST_SHORT_TEMP_DIRS", "CLAUDE_JOB_DIR",
                "INVOCATION_ID", "OLDPWD", "SHLVL", "_", "WT_SESSION", "TERM_SESSION_ID",
                "SSH_AUTH_SOCK", "COLUMNS", "LINES", "WINDOWID", "TMUX_PANE"}
+# Off: pytest finds settings in more places than are checked here (`pytest sub` reads
+# sub/pytest.ini), so every pytest command runs. Not a setting on purpose: a repository or an
+# environment value must not switch it on. Before it goes on, only arguments, settings and
+# variables on a short known list may give a key.
+PYTEST_REUSE = False
 PYTEST_CONFIGS = ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg")
 # Selection that depends on an earlier run, or files a reused pass would not write.
 REFUSED = {"--lf", "--last-failed", "--ff", "--failed-first", "--nf", "--new-first", "--sw",
@@ -177,7 +183,11 @@ def _check_settings(cwd: Path, root: Path, env: dict) -> None:
                     raise _Doubt(f"{name} asks for {flag}, which writes files or reads an earlier run")
     addopts = _getenv(env, "PYTEST_ADDOPTS")
     if addopts:
-        _check_args(shlex.split(addopts, posix=os.name != "nt"), cwd, root)
+        try:
+            words = shlex.split(addopts)  # as pytest does, on Windows too
+        except ValueError:  # an open quote, or a backslash at the end
+            raise _Doubt("PYTEST_ADDOPTS can't be split into arguments") from None
+        _check_args(words, cwd, root)
 
 
 def _check_env(cwd: Path, root: Path, env: dict) -> None:
@@ -423,6 +433,8 @@ def key(argv: list[str], cwd: str | Path, root: str | Path,
         if not _dcio.is_within(cwd, root):
             raise _Doubt("the working folder is outside the root")
         runner, python, pytest_args = _command(list(argv), cwd, root, env)
+        if pytest_args is not None and not PYTEST_REUSE:
+            raise _Doubt("passes of pytest are not reused in this version, so it runs")
         _check_env(cwd, root, env)
         if pytest_args is not None:
             _check_args(pytest_args, cwd, root)

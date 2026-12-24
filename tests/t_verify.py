@@ -825,16 +825,33 @@ def queue_dir(unusable=False, classic=False):
         yield folder
 
 
+# pytest passes are switched off as shipped; these runs switch them on, to keep the path tested
+REUSING = ("import sys; sys.path.insert(0, sys.argv[1]); import dc_reuse; "
+           "dc_reuse.PYTEST_REUSE = True; sys.argv = ['dc_verify.py', *sys.argv[2:]]; "
+           "import dc_verify; sys.exit(dc_verify.main())")
+
+
+def reusing(root, *args):
+    return subprocess.run([sys.executable, "-B", "-c", REUSING, str(SCRIPTS), "--root", str(root),
+                           "--allow-no-state", *args], capture_output=True, text=True)
+
+
+shipped = real_repo("shipped", [suite()])
+outs = [verify(shipped, "--tier", "milestone") for _ in range(2)]
+check("as shipped a second identical pytest run really runs",
+      all(o.returncode == 0 and "reused" not in o.stdout and "RAN: waited" in o.stdout for o in outs),
+      outs[1].stdout + outs[1].stderr)
+
 one = real_repo("reuse", [suite()])
-first = verify(one, "--tier", "milestone")
-second = verify(one, "--tier", "milestone")
+first = reusing(one, "--tier", "milestone")
+second = reusing(one, "--tier", "milestone")
 check("a first run really runs and says what it cost",
       first.returncode == 0 and "reused" not in first.stdout and "RAN: waited" in first.stdout,
       first.stdout + first.stderr)
 check("the second identical run is reused",
       second.returncode == 0 and "reused from" in second.stdout and "RAN:" not in second.stdout,
       second.stdout + second.stderr)
-final = verify(one, "--tier", "final")
+final = reusing(one, "--tier", "final")
 check("--tier final runs again", final.returncode == 0 and "reused" not in final.stdout,
       final.stdout + final.stderr)
 
@@ -860,9 +877,9 @@ check("classic: no queue, no reuse, no added -n, even with the queue folder unus
 
 again = real_repo("classic-reuse", [suite()])
 with queue_dir() as folder:
-    outs = [verify(again, "--tier", "milestone") for _ in range(2)]
+    outs = [reusing(again, "--tier", "milestone") for _ in range(2)]
     (folder / "run.json").write_text('{"classic": true}', encoding="utf-8")
-    outs.append(verify(again, "--tier", "milestone"))
+    outs.append(reusing(again, "--tier", "milestone"))
 check("classic reuses no pass that the queue would reuse",
       "reused from" in outs[1].stdout and outs[2].returncode == 0
       and "reused" not in outs[2].stdout and "RAN:" not in outs[2].stdout,
@@ -1079,9 +1096,9 @@ with queue_dir():
 # --- inside another queued run nothing is reused -------------------------------
 with queue_dir():
     nest = real_repo("nested", [suite()])
-    verify(nest, "--tier", "milestone")
+    reusing(nest, "--tier", "milestone")
     with patch.dict(os.environ, {"DC_SLOT": "outer"}):
-        out = verify(nest, "--tier", "milestone")
+        out = reusing(nest, "--tier", "milestone")
     check("a run inside a queued run reuses no pass",
           out.returncode == 0 and "reused" not in out.stdout, out.stdout + out.stderr)
 

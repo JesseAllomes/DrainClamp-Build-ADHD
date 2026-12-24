@@ -16,6 +16,9 @@ sys.path.insert(0, str(SCRIPTS))
 import _dcio  # noqa: E402
 import dc_reuse  # noqa: E402
 
+# pytest passes are switched off as shipped: section 7 checks that, the rest checks what is kept for later.
+SHIPPED, dc_reuse.PYTEST_REUSE = dc_reuse.PYTEST_REUSE, True
+
 fails = []
 
 
@@ -160,7 +163,7 @@ misses("new text in an edited file", lambda: rewrite(repo / "app.py", "x = 6\n")
 
 # two processes with their own environment, as two runs have
 CHILD = ("import sys; sys.path.insert(0, sys.argv[1]); import dc_reuse; "
-         "print(dc_reuse.key(sys.argv[3:], sys.argv[2], sys.argv[2])[0])")
+         "dc_reuse.PYTEST_REUSE = True; print(dc_reuse.key(sys.argv[3:], sys.argv[2], sys.argv[2])[0])")
 keys = [subprocess.run([sys.executable, "-B", "-c", CHILD, str(SCRIPTS), str(repo), *ARGV],
                        capture_output=True, text=True, timeout=60,
                        env={**ENV, "CLAUDE_CODE_SESSION_ID": run, "CLAUDE_JOB_DIR": run,
@@ -195,6 +198,16 @@ why = doubt("PYTHONPATH outside the root", "PYTHONPATH", env={**ENV, "PYTHONPATH
 check("and does not print its value", str(tmp) not in why, why)
 check("PYTHONPATH inside the root is fine", bool(key(env={**ENV, "PYTHONPATH": str(repo / "sub")})[0]))
 doubt("PYTEST_ADDOPTS naming a report", "--junitxml", env={**ENV, "PYTEST_ADDOPTS": "--junitxml=r"})
+# pytest splits the variable the POSIX way on every system, quotes and backslashes included
+far = (tmp / "far tests").as_posix()
+for label, text, word in (("a quoted path outside", f'"{far}"', "outside"), ("a quoted -c", '"-c" x.ini', "-c picks"),
+                          ("a quoted flag", "'--lf'", "--lf"), ("an escaped flag", "\\--lf", "--lf"),
+                          ("a value with quotes", f'--rootdir="{far}"', "outside"),
+                          ("an open quote", '-q "sub', "be split"), ("a backslash at the end", "-q sub\\", "be split")):
+    doubt(f"PYTEST_ADDOPTS with {label}", word, env={**ENV, "PYTEST_ADDOPTS": text})
+for text in ("-q -k 'one or two'", '"sub"'):
+    got, why = key(env={**ENV, "PYTEST_ADDOPTS": text})
+    check(f"PYTEST_ADDOPTS {text} keeps a key", bool(got), why)
 doubt("settings pointing outside", "outside",
       lambda: put(repo / "pytest.ini", "[pytest]\npythonpath = ../lib\n"),
       lambda: (repo / "pytest.ini").unlink())
@@ -255,6 +268,23 @@ put(repo / selftest, "pass\n")
 got, why = key(argv=[str(python), "-B", selftest, "--only", "x", "--jobs", "1"])
 check("the selftest has a key", bool(got), why)
 doubt("materialising fixtures", "--materialise", argv=[str(python), selftest, "--materialise"])
+
+# as shipped no pytest command has a key, wherever its settings are; the selftest keeps its own
+launcher = python.with_name("pytest.exe" if os.name == "nt" else "pytest")
+put(launcher, f"#!{python}\n")
+launcher.chmod(0o755)
+put(repo / "sub" / "pytest.ini", f"[pytest]\npythonpath = {(tmp / 'far').as_posix()}\n")
+dc_reuse.PYTEST_REUSE = SHIPPED
+for label, argv in (("python -m pytest", ARGV), ("the pytest launcher", [str(launcher)]),
+                    ("a folder with its own settings", ARGV + ["sub"])):
+    doubt(f"as shipped, {label}", "not reused in this version", argv=argv)
+doubt("as shipped, a variable does not switch it on", "not reused in this version",
+      env={**ENV, "PYTEST_REUSE": "1", "PYTEST_ADDOPTS": "sub"})
+got, why = key(argv=[str(python), "-B", selftest])
+check("as shipped, the selftest has a key", bool(got), why)
+dc_reuse.PYTEST_REUSE = True
+(repo / "sub" / "pytest.ini").unlink()
+launcher.unlink()
 shutil.rmtree(repo / "skills")
 
 # what only the size and time of a file can show: changed during a run, then put back
@@ -281,7 +311,7 @@ def link_out():
     put(repo / "link.py", "x\n")
     git("add", "link.py")
     (repo / "link.py").unlink()
-    os.symlink(tmp / "outer" / "elsewhere.py", repo / "link.py")  # no right to make links: fails here
+    os.symlink(tmp / "outer" / "elsewhere.py", repo / "link.py")
 
 
 def unlink_out():
@@ -289,8 +319,17 @@ def unlink_out():
     git("rm", "-q", "--cached", "link.py")
 
 
-doubt("a tracked link out of the repository", "a tracked link points outside the repository: link.py",
-      link_out, unlink_out)
+try:  # tried outside the repository first, so a refusal leaves nothing to undo
+    os.symlink(tmp / "outer" / "elsewhere.py", tmp / "probe-link")
+    (tmp / "probe-link").unlink()
+    no_links = ""
+except (OSError, NotImplementedError) as exc:
+    no_links = f"this computer can't make links ({type(exc).__name__})"
+if no_links:
+    print(f"SKIP  a tracked link out of the repository: {no_links}")
+else:
+    doubt("a tracked link out of the repository", "a tracked link points outside the repository: link.py",
+          link_out, unlink_out)
 
 # settings that reach outside by a full path, or pick another settings file
 ini = repo / "pytest.ini"
