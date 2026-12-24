@@ -273,8 +273,11 @@ rc, out = proj(gate, "chunk", "done", "--milestone", "m2", "--id", "c1")
 check("chunk boundary gives the same Gate 6 close line",
       "all chunks done: Gate 3 milestone tier, then Gate 6" in out and "--purge-check" in out, out)
 import dc_review
+(gate / "b.py").write_text("x = 1\n", encoding="utf-8")
+seen = dc_review._changed(gate)
 out = gate_capsule({"config": {"mode": "final"}, "rounds": [
-    {"id": "R1", "milestone": "m2", "finished": True, "stamp": {}, "coverage": "full",
+    {"id": "R1", "milestone": "m2", "finished": True, "stamp": dc_review._stamps(gate, seen),
+     "base_sha": dc_review._base_sha(gate, None), "changed": len(seen), "coverage": "full",
      "inventory": dc_review._inventory(gate)}]})
 check("a passed review says so instead of asking for Gate 6 again",
       "Gate 6 REVIEW-PASS; close the milestone" in out and "Gate 3 milestone tier" not in out, out)

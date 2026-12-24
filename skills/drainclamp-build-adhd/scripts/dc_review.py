@@ -582,8 +582,142 @@ def _checked_fixes(root: Path, rv: dict, rnd: dict) -> dict:
     return {p: h for p, (h, _owned) in latest.items()}
 
 
-def verdict(root: Path, data: dict, milestone: str) -> tuple[str, int, list[str]]:
-    """(name, exit code, detail lines) for one milestone."""
+# Where main may be, most trusted first.
+MAIN_REFS = ("refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master",
+             "refs/heads/main", "refs/heads/master")
+UNREVIEWED = "not reviewed, changed since the review base: "
+
+
+def _names(paths: list[str], cap: int = 10) -> str:
+    return ", ".join(paths[:cap]) + (f" (+{len(paths) - cap})" if len(paths) > cap else "")
+
+
+def _base_sha(root: Path, base: str | None) -> str | None:
+    """The commit a round pins: --base, else HEAD, else (no commit yet) git's empty tree."""
+    ref = dc_verify.git_ref(base) if base else "HEAD"
+    found = (_git(root, "rev-parse", "--verify", "--quiet", ref + "^{commit}") or "").strip()
+    if found or base:
+        return found or None
+    try:
+        done = subprocess.run(["git", "hash-object", "-t", "tree", "--stdin"], cwd=str(root),
+                              input=b"", capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout.decode("ascii", errors="replace").strip() or None
+
+
+def _pin(rnd: dict) -> str | None:
+    pinned = rnd.get("base_sha") if isinstance(rnd.get("base_sha"), str) else rnd.get("base")
+    return pinned if isinstance(pinned, str) and pinned else None
+
+
+def _fork(root: Path) -> tuple[str | None, str]:
+    """(merge base with main while HEAD is not in main, else None; why it cannot be told)."""
+    head = (_git(root, "rev-parse", "--verify", "--quiet", "HEAD") or "").strip()
+    found = set((_git(root, "for-each-ref", "--format=%(refname)", *MAIN_REFS) or "").split())
+    main = next((r for r in MAIN_REFS if r in found), None)
+    if not head or not main:
+        return None, ""
+    base = (_git(root, "merge-base", main, "HEAD") or "").strip()
+    if not base:
+        return None, f"no merge base of HEAD and {main}, so the committed changes are unknown"
+    return (None if base == head else base), ""
+
+
+def _change_set(root: Path, rounds: list[dict]) -> tuple[set, str | None, tuple | None]:
+    """(committed and uncommitted changed paths, the merge base used, a problem as a verdict).
+
+    Committed: since the merge base while HEAD is ahead of main; on main, merged, or with no
+    main, since each round's pinned base, so an empty diff against main is never a pass.
+    """
+    fork, why = _fork(root)
+    problem = ("NOT-RUN", _dcio.EXIT_NO_CHECKS, [why]) if why else None
+    bases: dict = {None: "the working tree"}
+    if fork:
+        bases[fork] = "the merge base"
+    else:
+        for r in rounds:
+            if _pin(r):
+                bases.setdefault(_pin(r), f"round {r.get('id')}")
+    names: set = set()
+    for base, who in bases.items():
+        try:
+            found, how = dc_verify.changed_files(root, base)
+        except DcError:
+            found, how = [], "unavailable"
+        if how == "unavailable":
+            problem = ("STALE", _dcio.EXIT_TIMEOUT,
+                       [f"git cannot read the change set of {who}; review again"])
+        names.update(found)
+    return names, fork, problem
+
+
+def _counted(root: Path, names) -> tuple[set, list[str]]:
+    """(paths a review must cover, the .agent and untracked cache paths left out)."""
+    tracked = _tracked(root)
+    out = {p for p in names if p == ".agent" or p.startswith(".agent/")
+           or (_is_cache(p) and p not in tracked)}
+    return set(names) - out, sorted(out)
+
+
+def _same_as(root: Path, ref: str, paths) -> set:
+    """The paths whose working content is what `ref` holds (absent in both counts)."""
+    listing = _git(root, "ls-tree", "-r", "-z", ref) if paths else None
+    if listing is None:
+        return set()
+    tree = {rel: info.split()[2] for info, _, rel in
+            (record.partition("\t") for record in listing.split("\0")) if rel}
+    present = [p for p in paths if p in tree and (root / p).is_file()
+               and "\n" not in p and not p.startswith('"')]
+    ids = dict(zip(present, _object_ids(root, present) or [])) if present else {}
+    return {p for p in paths
+            if (ids.get(p) == tree[p] if p in tree else not os.path.lexists(root / p))}
+
+
+def _coverage(root: Path, rv: dict, milestone: str) -> dict:
+    """What the milestone changed that no valid stamp covers. Never raises.
+
+    problem: a verdict when the change set cannot be told; unreviewed: the paths; skip: the
+    skip round that alone covers some path; not_counted: .agent and cache paths.
+    """
+    finished = [r for r in rv["rounds"] if r.get("finished") and not r.get("aborted")]
+    own = [r for r in finished if r.get("milestone") == milestone]
+    names, fork, problem = _change_set(root, own)
+    required, not_counted = _counted(root, names)
+    # What a packet left out stays required until stamped, or put back as the round's base had it.
+    revertable: dict = {}
+    for r in own:
+        narrowed = set(r.get("narrowed") or [])
+        fixed = narrowed if not _pin(r) else narrowed & set(r.get("narrowed_unchanged") or [])
+        required |= fixed
+        if narrowed - fixed:
+            revertable.setdefault(_pin(r), set()).update(narrowed - fixed)
+    for pin, paths in revertable.items():
+        required |= paths - _same_as(root, pin, sorted(paths))
+    if not problem and not fork and own and not any(r.get("base") or r.get("changed") for r in own):
+        problem = ("NOT-RUN", _dcio.EXIT_NO_CHECKS,
+                   ["the change set is unknown: run the packet with --base <commit>"])
+    rest = set(required)
+
+    def cover(rnd: dict) -> bool:
+        stamp = {p: h for p, h in (rnd.get("stamp") or {}).items() if p in rest}
+        good = set(stamp) - set(_moved(root, stamp)) if stamp else set()
+        rest.difference_update(good)
+        return bool(good)
+
+    for r in reversed(finished):
+        if rest and not r.get("skipped"):
+            cover(r)
+    skip = None
+    for r in reversed(own):
+        if rest and r.get("skipped") and cover(r):
+            skip = skip or r
+    return {"problem": problem, "unreviewed": sorted(rest), "skip": skip, "not_counted": not_counted}
+
+
+def verdict(root: Path, data: dict, milestone: str,
+            cover: dict | None = None) -> tuple[str, int, list[str]]:
+    """(name, exit code, detail lines) for one milestone; `cover` when the caller already has it."""
     rv = review_of(data)
     block = blocking(rv["findings"], milestone)
     if block:
@@ -626,9 +760,15 @@ def verdict(root: Path, data: dict, milestone: str) -> tuple[str, int, list[str]
         return "NOT-RUN", _dcio.EXIT_NO_CHECKS, ["not reviewed, left out at the packet cap: "
                                                  + ", ".join(unseen[:5])
                                                  + (f" (+{len(unseen) - 5})" if len(unseen) > 5 else "")]
-    if last.get("skipped"):
+    cover = cover or _coverage(root, rv, milestone)
+    if cover["problem"]:
+        return cover["problem"]
+    if cover["unreviewed"]:
+        return "NOT-RUN", _dcio.EXIT_NO_CHECKS, [UNREVIEWED + _names(cover["unreviewed"])]
+    skip = last if last.get("skipped") else cover["skip"]
+    if skip:
         # The user's call, recorded with its reason: never shown as a pass.
-        return "REVIEW-SKIPPED", _dcio.EXIT_OK, [f"round {last['id']} skipped by the user: {last['skipped']}"]
+        return "REVIEW-SKIPPED", _dcio.EXIT_OK, [f"round {skip['id']} skipped by the user: {skip['skipped']}"]
     tag = "" if last.get("coverage") == "full" else f" COVERAGE: {last.get('coverage')}"
     return "REVIEW-PASS", _dcio.EXIT_OK, [f"round {last['id']}{tag}"]
 
@@ -2316,9 +2456,20 @@ def main() -> int:
                 return _dcio.EXIT_NO_CHECKS
             gate3 = f"skipped: {_clip(args.no_gate3, 120)}"
         files = _changed(root, args.base)
+        changed = len(_counted(root, files)[0])
+        names, fork, _ = _change_set(root, [r for r in rv["rounds"] if r.get("milestone") == ms["id"]
+                                            and r.get("finished") and not r.get("aborted")])
+        whole = _counted(root, names | set(files))[0]
+        if fork:  # what main already holds came from main, not from this work
+            whole -= _same_as(root, fork, sorted(whole))
+        changed = max(changed, len(whole))  # committed files count: after a merge they are still known
         if args.only:
             only = {_rel(root, p) for p in args.only.split(";") if p.strip()}
             files = [p for p in files if p in only] + sorted(only - set(files))
+        # With or without --only: whatever the packet does not hold must not be forgotten.
+        narrowed = sorted(whole - set(files))
+        pinned = _base_sha(root, args.base)
+        unchanged = sorted(_same_as(root, pinned, narrowed)) if pinned else []
         if not files:
             print(f"REVIEW NOT-RUN: no changed files to review for {ms['id']}.")
             return _dcio.EXIT_NO_CHECKS
@@ -2341,8 +2492,8 @@ def main() -> int:
         def apply_round(rv2: dict) -> None:
             rv2["rounds"].append({
                 "id": rid, "milestone": ms["id"], "depth": depth, "base": args.base,
-                "base_sha": (_git(root, "rev-parse", "--verify", "--quiet",
-                                  (dc_verify.git_ref(args.base) if args.base else "HEAD") + "^{commit}") or "").strip() or None,
+                "base_sha": pinned, "changed": changed,
+                "narrowed": narrowed, "narrowed_unchanged": unchanged,
                 "at": _now(), "gate3": gate3, "files": files, "runs": [],
                 "coverage": meta["coverage"], "packet_lines": meta["lines"],
                 "left_out": meta["left_out"], "inventory": inventory, "packet_stamp": packet_stamp,
@@ -2352,7 +2503,8 @@ def main() -> int:
         rel = (folder / "packet.md").relative_to(root).as_posix()
         print(f"REVIEW {rid} {ms['id']} depth {depth}: packet {rel} | {meta['lines']} lines | "
               f"SHOWING {meta['files_shown']}/{len(files)} files | symbols {meta['symbols']} | "
-              f"callers {meta['callers']} | COVERAGE: {meta['coverage']}")
+              f"callers {meta['callers']} | COVERAGE: {meta['coverage']}"
+              + (f" | --only left out {len(narrowed)} files" if args.only else ""))
         print(f"roles: {' '.join(DEPTH_ROLES[depth])} (register each: dc_review.py run "
               f"--round {rid} --role <r> --model <m>)")
         print(f"codex: dc_review.py codex --round {rid} (run it alongside the finders)"
@@ -2790,11 +2942,14 @@ def main() -> int:
             rnd["stamp"] = _stamps(root, files)
             rnd["finished"] = _now()
             still = blocking(mine)
+            cover = _coverage(root, rv, rnd["milestone"])
             rnd["verdict"] = (f"FINDINGS {len(still)}" if still else
-                              "NOT-RUN" if missing else "REVIEW-PASS")
-            result["rnd"] = rnd
+                              cover["problem"][0] if cover["problem"] else
+                              "NOT-RUN" if missing or cover["unreviewed"] else
+                              "SKIPPED" if cover["skip"] else "REVIEW-PASS")
+            result["rnd"], result["cover"] = rnd, cover
         data = change(apply_finish)
-        name, rc, detail = verdict(root, data, result["rnd"]["milestone"])
+        name, rc, detail = verdict(root, data, result["rnd"]["milestone"], result["cover"])
         print(f"REVIEW {args.round} finished: {name} ({'; '.join(detail)})")
         if not result["rnd"].get("codex") and dc_codex.executable():
             print(f"NOTE: Codex was on PATH but not run in {args.round} "
@@ -3053,6 +3208,7 @@ def main() -> int:
                 "id": rid, "milestone": ms["id"], "depth": "skipped", "base": args.base, "at": now,
                 "gate3": gate3, "files": files, "runs": [], "coverage": "skipped", "packet_lines": 0,
                 "removed": {}, "fix": None, "finished": now, "stamp": _stamps(root, files),
+                "base_sha": _base_sha(root, args.base), "changed": len(_counted(root, files)[0]),
                 "inventory": inventory,
                 "verdict": "SKIPPED", "skipped": _clip(args.reason, TEXT_CAP["reason"]),
                 "decided_by": "user"})
@@ -3066,11 +3222,17 @@ def main() -> int:
         data = dc_project.load(agent)
         rv = review_of(data)
         ms = _milestone(root, args.milestone)
-        name, rc, detail = verdict(root, data, ms["id"])
+        cover = _coverage(root, rv, ms["id"])
+        name, rc, detail = verdict(root, data, ms["id"], cover)
         cfg = rv["config"]
         mine = [f for f in rv["findings"] if args.all or f.get("milestone") == ms["id"]]
+        # Also beside STALE or FINDINGS: the next round's --only needs these names.
+        reviewed = any(r.get("milestone") == ms["id"] and r.get("finished") and not r.get("aborted")
+                       for r in rv["rounds"])
+        unreviewed = cover["unreviewed"] if reviewed else []
         if args.json:
             print(json.dumps({"milestone": ms["id"], "verdict": name, "mode": cfg["mode"],
+                              "unreviewed": unreviewed, "not_counted": cover["not_counted"],
                               "detail": detail, "findings": mine, "precision": precision(rv),
                               "tokens": round_tokens(rv, None if args.all else ms["id"])},
                              indent=2, sort_keys=True))
@@ -3079,6 +3241,12 @@ def main() -> int:
                   for s in ("candidate", "open", "fixing", "fixed", "waived", "dismissed", "refuted", "withdrawn")}
         tally = " ".join(f"{k} {v}" for k, v in counts.items() if v) or "no findings"
         print(f"REVIEW {ms['id']}: {name} | mode {cfg['mode']} | {tally} | {'; '.join(detail)}")
+        if unreviewed:
+            print(f"UNREVIEWED: SHOWING {len(unreviewed[:60])}/{len(unreviewed)}: {';'.join(unreviewed[:60])}")
+        if cover["not_counted"]:
+            dropped = cover["not_counted"]
+            print(f"NOT COUNTED (cache or .agent): SHOWING {len(dropped[:10])}/{len(dropped)}: "
+                  + ", ".join(dropped[:10]))
         shown = mine if args.all else blocking(mine)
         print("\n".join(table(shown)))
         prec = precision(rv)

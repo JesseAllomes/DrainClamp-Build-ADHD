@@ -538,7 +538,7 @@ def eol_repo(name, sub="", files=None, add=()):
     git(root, "config", "core.safecrlf", "warn")  # git warns on stderr; that must not matter
     for rel, data in (files or {}).items():
         (root / rel).write_bytes(data)
-    for rel in add:
+    for rel in (*add, *([".drainclamp-project"] if sub else [])):  # an untracked marker is unreviewed
         git(root, "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "add", rel)
     return root
 

@@ -149,6 +149,10 @@ it is `STALE`, and it refuses while findings block or a round is open.
 **Cap reached mid-round** (the fix loop needs a 7th run): finish what can be finished, then say
 `Round cap reached. Reply go for a fix-diff round.` On go:
 `dc_review.py packet --only "<fixed files>"` starts a small round over just those files.
+With `--only` rounds, `finish` and `check` stay `NOT-RUN` and name the files until every changed file has a
+valid stamp; that is not a failed round. Changed means since the merge base with main (on or merged into main:
+since each round's pinned base), plus uncommitted edits and what `--only` left out. A file a merge from main
+brought in is named only if it differs from main's (a resolved conflict, say).
 
 ## Advisor (after a pass, never blocking)
 

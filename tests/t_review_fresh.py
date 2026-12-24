@@ -269,5 +269,269 @@ check("a batch resolve with no registered re-check run is refused",
       and [f["status"] for f in side(nr)["findings"]] == ["fixing"], out)
 
 
+# -- an unreviewed file is never a pass --------------------------------------------------------
+def put(root, rel, text):
+    (root / rel).write_text(text, encoding="utf-8", newline="\n")
+
+
+def commit(root, note="work"):
+    git(root, "add", "-A", "--", ".", ":(exclude).agent")
+    git(root, "commit", "-q", "-m", note)
+
+
+def sha(root):
+    return dc_review._git(root, "rev-parse", "HEAD").strip()
+
+
+def fresh_repo(name):
+    """a.py, b.py and c.py committed on main."""
+    root = make_repo(name)
+    put(root, "c.py", "C = 1\n")
+    commit(root, "start")
+    git(root, "branch", "-M", "main")
+    rv(root, "config", "--mode", "milestone")
+    return root
+
+
+def review(root, *args, mid="m1"):
+    green(root)
+    code, out = rv(root, "packet", "--milestone", mid, *args)
+    if code:
+        return code, out
+    rid = side(root)["rounds"][-1]["id"]
+    rv(root, "run", "--round", rid, "--role", "critic-a", "--model", "sonnet")
+    rv(root, "ingest", "--round", rid, "--role", "critic-a", "--file", "-", stdin="NO FINDINGS\n")
+    code, done = rv(root, "finish", "--round", rid)
+    return code, out + done
+
+
+def state(root, mid="m1"):
+    code, out = rv(root, "check", "--milestone", mid)
+    return code, out
+
+
+def listed(root, key="unreviewed"):
+    out = rv(root, "check", "--milestone", "m1", "--json")[1]
+    try:
+        return json.loads(out).get(key)
+    except ValueError:
+        return out
+
+
+def held(name, root, *files):
+    code, out = rv(root, "check", "--milestone", "m1", "--json")
+    try:
+        got = json.loads(out)
+    except ValueError:
+        got = {}
+    check(name, code == 6 and got.get("verdict") == "NOT-RUN" and got.get("unreviewed") == sorted(files),
+          f"{got.get('verdict')} {got.get('detail')} {got.get('unreviewed')}")
+
+
+def passed(name, root):
+    code, out = state(root)
+    check(name, code == 0 and "REVIEW-PASS" in out, out)
+
+
+# a committed edit dropped by --only
+u = fresh_repo("u-committed")
+base = sha(u)
+put(u, "a.py", A_PY + "# one\n")
+put(u, "c.py", "C = 2\n")
+commit(u)
+code, out = review(u, "--base", base, "--only", "a.py")
+check("finish with a dropped file is not a pass", code == 6 and "REVIEW-PASS" not in out, out)
+check("the packet line counts what --only left out", "--only left out 1" in out, out)
+held("check names the committed file --only dropped", u, "c.py")
+check("the stored verdict agrees with check", side(u)["rounds"][-1]["verdict"] == "NOT-RUN", side(u)["rounds"][-1])
+check("check prints the pasteable line", "UNREVIEWED: SHOWING 1/1: c.py" in state(u)[1], state(u)[1])
+check("status prints it too", "UNREVIEWED: SHOWING 1/1: c.py" in rv(u, "status", "--milestone", "m1")[1])
+review(u, "--base", base, "--only", "c.py")
+passed("a later --only round on it passes", u)
+
+# the same with uncommitted edits, then a later edit to a file no round had
+u = fresh_repo("u-open")
+put(u, "a.py", A_PY + "# one\n")
+put(u, "c.py", "C = 2\n")
+review(u, "--only", "a.py")
+held("an uncommitted edit --only dropped is named", u, "c.py")
+review(u, "--only", "c.py")
+passed("a later round on the uncommitted edit passes", u)
+put(u, "b.py", "X = 2\n")
+held("an edit after the rounds to a file none had is named", u, "b.py")
+
+# a narrowed edit that is put back stops being required
+u = fresh_repo("u-reverted")
+put(u, "a.py", A_PY + "# one\n")
+put(u, "c.py", "C = 2\n")
+review(u, "--only", "a.py")
+put(u, "c.py", "C = 1\n")
+passed("a dropped edit that was reverted no longer blocks", u)
+
+# deleted and renamed
+for label, git_args, gone in (("delete", ("rm", "-q", "c.py"), "c.py"), ("rename", ("mv", "c.py", "d.py"), "d.py")):
+    u = fresh_repo("u-" + label)
+    base = sha(u)
+    put(u, "a.py", A_PY + "# one\n")
+    git(u, *git_args)
+    commit(u)
+    review(u, "--base", base, "--only", "a.py")
+    held(label + ": named while unreviewed", u, gone)
+    review(u, "--base", base, "--only", gone)
+    passed(label + ": cleared by a round that holds it", u)
+
+# not counted files are said, never named as unreviewed
+u = fresh_repo("u-cache")
+put(u, "a.py", A_PY + "# one\n")
+(u / "__pycache__").mkdir()
+(u / "__pycache__" / "a.cpython-312.pyc").write_bytes(b"cache")
+review(u, "--only", "a.py")
+passed("caches and .agent never block", u)
+out = state(u)[1]
+check("the not-counted line names them", "NOT COUNTED (cache or .agent): SHOWING " in out
+      and "__pycache__/a.cpython-312.pyc" in out, out)
+check("--json has not_counted", "__pycache__/a.cpython-312.pyc" in (listed(u, "not_counted") or []), listed(u, "not_counted"))
+
+# skip
+u = fresh_repo("u-skip")
+put(u, "a.py", A_PY + "# one\n")
+put(u, "c.py", "C = 2\n")
+green(u)
+rv(u, "skip", "--milestone", "m1", "--reason", "docs only")
+code, out = state(u)
+check("a plain skip is REVIEW-SKIPPED", code == 0 and "REVIEW-SKIPPED" in out, out)
+skipped = side(u)["rounds"][-1]
+check("skip saves base_sha and changed", skipped.get("base_sha") and skipped.get("changed"), skipped)
+review(u, "--only", "a.py")
+code, out = state(u)
+check("a skip then a small round stays REVIEW-SKIPPED", code == 0 and "REVIEW-SKIPPED" in out and "R1" in out, out)
+
+# another milestone's rounds
+u = fresh_repo("u-other-review")
+put(u, "a.py", A_PY + "# one\n")
+put(u, "c.py", "C = 2\n")
+review(u, mid="m2")
+review(u, "--only", "a.py")
+passed("another milestone's review of the same content covers", u)
+put(u, "c.py", "C = 3\n")
+review(u, "--only", "a.py")
+held("an edit after the other milestone's review is not covered", u, "c.py")
+u = fresh_repo("u-other-skip")
+put(u, "a.py", A_PY + "# one\n")
+put(u, "c.py", "C = 2\n")
+rv(u, "skip", "--milestone", "m2", "--reason", "docs only")
+review(u, "--only", "a.py")
+held("another milestone's skip does not cover", u, "c.py")
+
+# unknown base, unknown change set
+u = fresh_repo("u-gone")
+put(u, "a.py", A_PY + "# one\n")
+review(u)
+path = u / ".agent" / "drainclamp-project.json"
+data = json.loads(path.read_text(encoding="utf-8"))
+data["review"]["rounds"][0]["base_sha"] = "1" * 40
+path.write_text(json.dumps(data), encoding="utf-8")
+code, out = state(u)
+check("a pinned base git cannot read is STALE", code == 5 and "STALE" in out and "R1" in out, out)
+u = fresh_repo("u-nothing")
+code, out = review(u, "--only", "a.py")
+code, out = state(u)
+check("nothing changed and no --base is NOT-RUN", code == 6 and "--base" in out, out)
+
+# a repository with no commit yet
+u = make_repo("u-unborn")
+git(u, "branch", "-M", "trunk")  # the seed's commit must not stand as an unrelated main
+git(u, "checkout", "-q", "--orphan", "new")
+git(u, "add", "b.py")
+rv(u, "config", "--mode", "milestone")
+review(u, "--only", "a.py")
+empty = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+check("an unborn HEAD pins the empty tree", side(u)["rounds"][0].get("base_sha") == empty, side(u)["rounds"][0])
+commit(u)
+held("the first commit cannot hide a dropped file", u, "b.py")
+
+# branches: what main brought in, and what merging into main must not forget
+u = fresh_repo("u-merge-in")
+base = sha(u)
+git(u, "checkout", "-q", "-b", "feat")
+put(u, "a.py", A_PY + "# one\n")
+commit(u)
+git(u, "checkout", "-q", "main")
+put(u, "b.py", "X = 2\n")
+commit(u, "main work")
+git(u, "checkout", "-q", "feat")
+git(u, "merge", "-q", "--no-edit", "main")
+review(u, "--base", base, "--only", "a.py")
+passed("a file a merge from main brought in unchanged is not named", u)
+
+u = fresh_repo("u-conflict")
+git(u, "checkout", "-q", "-b", "feat")
+put(u, "a.py", A_PY + "# one\n")
+put(u, "b.py", "X = 2\n")
+commit(u)
+git(u, "checkout", "-q", "main")
+put(u, "b.py", "X = 3\n")
+commit(u, "main work")
+git(u, "checkout", "-q", "feat")
+try:
+    git(u, "merge", "-q", "--no-edit", "main")
+except Exception:
+    put(u, "b.py", "X = 4\n")
+    commit(u, "resolve")
+review(u, "--only", "a.py")
+held("a conflict resolved differently is named", u, "b.py")
+
+for label, how in (("ff", "--ff-only"), ("merge commit", "--no-ff")):
+    for with_base in (False, True):
+        tag = f"{label}{' --base' if with_base else ''}"
+        u = fresh_repo("u-merged-" + tag.replace(" ", ""))
+        base = sha(u)
+        git(u, "checkout", "-q", "-b", "feat")
+        put(u, "a.py", A_PY + "# one\n")
+        put(u, "c.py", "C = 2\n")
+        commit(u)
+        review(u, *(["--base", base] if with_base else []), "--only", "a.py")
+        held(tag + ": on the branch the dropped file is named", u, "c.py")
+        git(u, "checkout", "-q", "main")
+        git(u, "merge", "-q", how, "--no-edit", "feat")
+        held(tag + ": still named after merging into main", u, "c.py")
+
+# a plain packet (no --only, no --base) on a branch does not hold the committed file either
+u = fresh_repo("u-plain")
+git(u, "checkout", "-q", "-b", "feat")
+put(u, "c.py", "C = 2\n")
+commit(u)
+put(u, "a.py", A_PY + "# one\n")
+review(u)
+held("plain packet: the committed file is named on the branch", u, "c.py")
+commit(u)
+git(u, "checkout", "-q", "main")
+git(u, "merge", "-q", "--ff-only", "feat")
+held("plain packet: still named after merging into main", u, "c.py")
+
+u = fresh_repo("u-no-main")
+git(u, "branch", "-M", "trunk")
+put(u, "a.py", A_PY + "# one\n")
+review(u, "--only", "a.py")
+put(u, "c.py", "C = 2\n")
+commit(u)
+held("no main branch: the pinned base finds a later commit", u, "c.py")
+
+u = fresh_repo("u-on-main")
+put(u, "a.py", A_PY + "# one\n")
+review(u, "--only", "a.py")
+put(u, "c.py", "C = 2\n")
+commit(u)
+held("on main itself the pinned base finds a later commit", u, "c.py")
+
+u = fresh_repo("u-unrelated")
+git(u, "checkout", "-q", "--orphan", "lone")
+commit(u, "lone")
+put(u, "a.py", A_PY + "# one\n")
+review(u)
+code, out = state(u)
+check("no merge base with main is NOT-RUN with the reason", code == 6 and "merge base" in out, out)
+
+
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)
