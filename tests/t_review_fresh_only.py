@@ -1,5 +1,6 @@
 """Gate 6 checks for dc_review.py: a changed file no round reviewed is never a pass."""
 import home_guard  # noqa: F401  first: a throwaway home, never the real one
+import io
 import json
 import os
 import subprocess
@@ -296,6 +297,204 @@ check("a fail saved while git could not say holds until a pass", UNSURE in hold,
 record(u, "pass")
 verify(u, "--tier", "milestone")
 check("and a later pass of that tier lifts it", dc_review.check_hold(u) == "", dc_review.check_hold(u))
+
+
+# a nested repository: no commit yet is a state, a HEAD git cannot read is not
+(u / "nested").mkdir()
+git(u / "nested", "init", "-q")
+put(u / "nested", "f", "x\n")
+check("a nested repository with no commit yet has a known content",
+      dc_verify.content_fingerprint(u) is not None)
+git(u / "nested", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "x")
+ref = u / "nested" / ".git" / dc_review._git(u / "nested", "symbolic-ref", "HEAD").strip()
+kept = ref.read_text()
+ref.write_text("garbage\n")
+check("a nested HEAD git cannot read makes the content unknown", dc_verify.content_fingerprint(u) is None)
+ref.write_text(kept)
+git(u / "nested", "checkout", "-q", "--orphan", "other")
+check("a branch with no commit beside committed ones is known too", dc_verify.content_fingerprint(u) is not None)
+
+
+# a tier keeps its fails for other files until it passes
+def fail_on(root, text):
+    put(root, "n.py", text)
+    record(root, "fail")
+    verify(root, "--tier", "milestone")
+
+
+def kept_in(root):
+    data = json.loads((root / ".agent" / "verify-records.json").read_text(encoding="utf-8"))
+    return data["tier:milestone"].get("earlier", [])
+
+
+u = failing("h-two")
+fail_on(u, "N = 2\n")
+put(u, "n.py", "N = 1\n")
+check("files that failed before the newest fail still hold",
+      dc_review.check_hold(u).startswith("FAILED: the milestone") and dc_review.tier_record(u)[0] is None,
+      dc_review.check_hold(u))
+fail_on(u, "N = 1\n")
+fail_on(u, "N = 1\n")
+check("the same files are kept once", len(kept_in(u)) == 1, kept_in(u))
+put(u, "n.py", "N = 3\n")
+verify(u, "--tier", "milestone")  # no record for these files: not run
+put(u, "n.py", "N = 1\n")
+check("a check that did not run keeps the fail", dc_review.failed_tier(u) == "milestone", kept_in(u))
+put(u, "n.py", "N = 2\n")
+check("and the older one too", dc_review.failed_tier(u) == "milestone", kept_in(u))
+put(u, "n.py", "N = 4\n")
+record(u, "pass")
+verify(u, "--tier", "milestone")
+lifted = []
+for text in ("N = 1\n", "N = 2\n"):
+    put(u, "n.py", text)
+    lifted.append(dc_review.failed_tier(u))
+check("a later pass lifts every kept fail", lifted == ["", ""] and not kept_in(u), (lifted, kept_in(u)))
+
+agent = u / ".agent"
+for unknown in (True, True, False):  # the last names no files at all
+    dc_verify.save_record(agent, "tier:fast", "d", "fail", "", None, unknown=unknown)
+dc_verify.save_record(agent, "tier:fast", "d", "not-run", "")
+left = dc_verify.load_records(agent)["tier:fast"].get("earlier", [])
+check("one unknown fail is kept, and a fail that names no files is not",
+      [f.get("unknown") for f in left] == [True], left)
+
+
+# one command reads the content once for each state of the files
+def counted():
+    return patch.object(dc_verify, "content_fingerprint", wraps=dc_verify.content_fingerprint)
+
+
+u = failing("h-once")
+commit(u)  # the tree moved, so only the content can match
+with counted() as seen:
+    hold = dc_review.check_hold(u)
+check("check_hold reads the content once", hold.startswith("FAILED:") and seen.call_count == 1,
+      (hold, seen.call_count))
+
+
+def stored(root, entries):
+    block = root / ".agent" / "verify.json"
+    block.write_text(json.dumps(entries), encoding="utf-8")
+    st(root, "--set", "VERIFY", "--file", str(block))
+    for e in entries:
+        if not dc_verify.classify(e["argv"]):
+            verify(root, "--record", e["id"], "--digest", dc_verify.digest_for(e["argv"], "."), "--status", "fail")
+
+
+def in_process(root, ran=None):
+    argv = ["dc_verify.py", "--root", str(root), "--allow-no-state", "--tier", "milestone"]
+    with patch.object(sys, "argv", argv), counted() as seen, patch.object(dc_verify, "run_queued", ran), \
+            patch("sys.stdout", new_callable=io.StringIO) as out:
+        dc_verify.main()
+    return seen.call_count, out.getvalue()
+
+
+TWO = [ENTRY, {**ENTRY, "id": "two"}]
+stored(u, TWO)
+put(u, "c.txt", "c\n")
+commit(u, "moved")
+(u / "c.txt").unlink()
+commit(u, "back")  # the same content again, under another HEAD
+count, out = in_process(u)
+check("two recorded fails and the tier record read the content once", count == 1, (count, out))
+
+
+def writes(*args, **kwargs):
+    put(u, "made.txt", "made\n")
+    return {"status": dc_verify.PASS, "duration": 0.0, "output": ""}
+
+
+stored(u, [ENTRY, {"id": "w", "argv": ["python", "-m", "pytest"], "cwd": ".", "tier": "milestone"},
+           {**ENTRY, "id": "two"}])
+put(u, "c.txt", "c\n")
+commit(u, "moved again")
+(u / "c.txt").unlink()
+commit(u, "back again")
+count, out = in_process(u, writes)
+check("a check that changed a file means the content is read again", count == 2 and "two" in out, (count, out))
+
+
+# an `earlier` no run wrote holds like an unknown fail until that tier passes
+u = fresh_repo("h-odd")
+agent = u / ".agent"
+
+
+def odd(earlier, status="fail"):
+    """A milestone record whose own fail has lapsed, with `earlier` as given."""
+    rec = {"digest": "d", "tree": "0" * 40, "status": status, "when": "2999-01-01T00:00:00+00:00",
+           "earlier": earlier}
+    (agent / "verify-records.json").write_text(json.dumps({"tier:milestone": rec}), encoding="utf-8")
+
+
+for value, status in (("x", "fail"), ([], "fail"), ([5], "fail"), ([{}], "fail"), ([{"content": 5}], "fail"),
+                      ("x", "pass")):
+    odd(value, status)
+    check(f"a damaged `earlier` holds: {value!r} on a {status}",
+          dc_review.check_hold(u).startswith("FAILED: the milestone"), dc_review.check_hold(u))
+now_tree = dc_verify.tree_fingerprint(u)
+odd("x")
+dc_verify.save_record(agent, "tier:final", dc_verify.verify_digest(u), "pass", "", now_tree)
+with patch.object(dc_pushgate, "status", lambda root, home: (True, [])):
+    rc, lines = dc_pushgate.check(u, None)
+code, out = closes(u)
+check("an older final pass does not lift it, for the push or the close",
+      dc_review.tier_record(u)[0] is None and rc != 0 and code != 0, (lines, out))
+dc_verify.save_record(agent, "tier:milestone", "d", "not-run", "")
+check("the next save carries it as an unknown fail",
+      [f.get("unknown") for f in dc_verify.load_records(agent)["tier:milestone"].get("earlier", [])].count(True) == 1
+      and dc_review.failed_tier(u) == "milestone", dc_verify.load_records(agent))
+dc_verify.save_record(agent, "tier:milestone", "d", "pass", "", now_tree)
+check("a pass of that tier lifts it", dc_review.failed_tier(u) == "", dc_verify.load_records(agent))
+
+# during a fix window, only a run changes the kept fails
+held_fail = {"tree": "1" * 40, "when": "2026-01-01T00:00:00+00:00"}
+pinned = {"digest": "d", "tree": now_tree, "status": "fail", "when": "2026-01-02T00:00:00+00:00",
+          "earlier": [held_fail]}
+
+
+def breach(change=None, run=None):
+    """What a scope check says after `change` by hand, or a real save of `run`."""
+    path = agent / "verify-records.json"
+    path.write_text(json.dumps({"tier:milestone": pinned}), encoding="utf-8")
+    fix = {"records": dc_review.record_pins(u), "records_at": dc_verify.load_records(agent)}
+    dc_verify.slim_fix(u, fix)
+    dc_verify.slim_fix(u, fix)  # the scope check cuts it again
+    if change:
+        rec = {k: v for k, v in {**pinned, **change}.items() if v != "drop"}
+        path.write_text(json.dumps({"tier:milestone": rec}), encoding="utf-8")
+    if run:
+        dc_verify.save_record(agent, "tier:milestone", "d", run, "", None if run == "not-run" else now_tree)
+    return dc_review.record_breach(u, fix["records"], fix["records_at"])
+
+
+for label, change in (("removed", {"earlier": "drop"}), ("added to", {"earlier": [held_fail, {"unknown": True}]}),
+                      ("damaged", {"earlier": [held_fail, 5]}),
+                      ("removed under a not-run", {"earlier": "drop", "status": "not-run", "tree": None,
+                                                   "when": "2999-01-01T00:00:00+00:00"})):
+    got = breach(change)
+    check(f"kept fails {label} by hand are a breach", got == ["tier:milestone"], got)
+pinned["tree"] = "2" * 40  # the fixer moved the files since the pin
+for run in ("fail", "not-run", "pass"):
+    got = breach(run=run)
+    check(f"a real {run} in the window passes scope", got == [], got)
+
+
+# a file one milestone left out counts once another's review stamped what is there now
+u = fresh_repo("l-other")
+put(u, "a.py", A_PY + "# one\n")
+review(u, "--only", "a.py;c.py")
+put(u, "c.py", "C = 2\n")
+review(u, "--only", "c.py", mid="m2")
+passed("another milestone's review of a left-out file counts", u)
+put(u, "c.py", "C = 3\n")
+code, out = state(u)
+check("a stamp of older content does not", code != 0 and "left out at the packet cap" in out, out)
+
+# files git cannot hash are never taken as put back
+with patch.object(dc_review, "_object_ids", lambda root, rels: None):
+    got = dc_review._same_as(u, "HEAD", ["a.py", "b.py"])
+check("with no object ids, no present file is the same as the pin", got == set(), got)
 
 
 # the caller's GIT_DIR and the like never reach a suite or its children

@@ -238,6 +238,36 @@ check("a skip with --base never removes it", labelled() == LIMIT, labelled())
 review(u, "--base", start)
 code, out = state(u)
 check("a --base round that covers the files removes it", code == 0 and "REVIEW-PASS" in out and LIMIT not in out, out)
+# the limit goes only for a base from before the commit the first round saw
+u = fresh_repo("h-pin")
+start = sha(u)
+put(u, "a.py", A_PY + "# one\n")
+commit(u)  # no round ever shows this
+put(u, "c.py", "C = 2\n")
+review(u)
+pin = sha(u)  # the commit the first round saw
+put(u, "c.py", "C = 3\n")
+commit(u)  # --base shows commits only: without one no second round is made
+review(u, "--base", pin)
+check("a base equal to that commit keeps the limit", len(side(u)["rounds"]) == 2 and labelled() == LIMIT, labelled())
+put(u, "c.py", "C = 4\n")
+review(u, "--base", "HEAD", "--only", "c.py")
+check("so does --base HEAD --only", len(side(u)["rounds"]) == 3 and labelled() == LIMIT, labelled())
+review(u, "--base", start)
+check("an earlier commit as base removes it", labelled() == "REVIEW-PASS", labelled())
+u = fresh_repo("h-nar")
+start = sha(u)
+put(u, "a.py", A_PY + "# one\n")
+put(u, "c.py", "C = 2\n")
+commit(u)
+put(u, "b.py", "X = 2\n")
+review(u)
+review(u, "--base", start, "--only", "a.py;b.py")
+put(u, "c.py", "C = 3\n")
+review(u, "--base", "HEAD", "--only", "c.py")
+check("a late base never answers for what the early one was narrowed away from",
+      labelled() == LIMIT, labelled())
+
 for label, branch, args in (("on a branch with a fork point", "topic", ()), ("with --base", "", ("--base", "HEAD"))):
     u = fresh_repo("h-" + label[:2] + label[-2:])
     if branch:

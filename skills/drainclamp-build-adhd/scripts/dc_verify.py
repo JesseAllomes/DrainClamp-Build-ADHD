@@ -285,6 +285,25 @@ def _object_ids(root: Path, rels: list[str]) -> list[str] | None:
     return ids if done.returncode == 0 and len(ids) == len(rels) else None
 
 
+def _nested_head(path: Path) -> list[str] | None:
+    """The HEAD of a repository inside this one, or None while it has no commit. OSError when
+    git cannot say: a fail must keep holding, and any value here would let it lapse."""
+    got = git_lines(path, "rev-parse", "--show-prefix", "HEAD")
+    if got and len(got) == 2 and not got[0]:  # a prefix: git answered for the repository around it
+        return got[1:]
+    # No commit yet: git reads this repository, HEAD names a branch, and no ref has that name.
+    ref = git_lines(path, "symbolic-ref", "-q", "HEAD")
+    if ref and git_lines(path, "rev-parse", "--show-prefix") == [""]:
+        try:
+            done = subprocess.run(["git", "show-ref"], cwd=str(path), capture_output=True, timeout=60)
+        except subprocess.SubprocessError:
+            done = None
+        # 1 is "no refs at all"; a ref git cannot read makes it fail otherwise.
+        if done and done.returncode in (0, 1) and ref[0].encode("utf-8") not in done.stdout.split():
+            return None
+    raise OSError("git cannot say the HEAD of a nested repository")
+
+
 def content_fingerprint(root: Path) -> str | None:
     """The content of every tracked and new unignored file outside `.agent/`, as git would
     store it: the same before and after a commit of it. Only a fail is matched on this; a
@@ -303,7 +322,7 @@ def content_fingerprint(root: Path) -> str | None:
             if path.is_symlink():
                 files[rel] = "link " + os.readlink(path)
             elif path.is_dir():  # a repository inside this one: its commit is its content
-                files[rel] = git_lines(path, "rev-parse", "HEAD") if (path / ".git").exists() else None
+                files[rel] = _nested_head(path) if (path / ".git").exists() else None
             elif not path.is_file():
                 continue  # deleted, committed or not
             elif "\n" in rel or rel.startswith('"'):  # git would not read the name from a list
@@ -335,6 +354,74 @@ def fail_stands(root: Path, rec: dict, tree: str | None, content=None) -> str:
         return ""
     now = content() if content else content_fingerprint(root)
     return "unknown" if now is None else "same" if now == stored else ""
+
+
+def _as_saved(item) -> bool:
+    """Whether `item` is what `_earlier_fails` writes."""
+    return (isinstance(item, dict) and set(item) <= {"tree", "content", "unknown", "when"}
+            and item.get("unknown", True) is True
+            and all(isinstance(item[k], str) for k in ("content", "when") if k in item)
+            and isinstance(item.get("tree"), (str, type(None)))
+            and _files_of(item) is not None)
+
+
+def _odd_earlier(rec: dict) -> bool:
+    """Whether the record holds an `earlier` that `save_record` did not write."""
+    if "earlier" not in rec:
+        return False
+    earlier = rec["earlier"]
+    return not (rec.get("status") != "pass" and isinstance(earlier, list) and earlier
+                and all(map(_as_saved, earlier)))
+
+
+def kept_fails(rec: dict) -> list[dict]:
+    """The fails a record holds, newest first: itself when it is one, then the earlier ones
+    for other files, which a tier record carries until it passes. An `earlier` that cannot be
+    read holds like an unknown fail, so that damage never lifts a hold."""
+    earlier = rec.get("earlier")
+    out = [rec] if rec.get("status") == "fail" else []
+    out += [f for f in earlier if _as_saved(f)] if isinstance(earlier, list) else []
+    if _odd_earlier(rec):  # no time to go by: no final pass counts as newer
+        when = rec.get("when")
+        out.append({"unknown": True, "when": when if isinstance(when, str) else "9999"})
+    return out
+
+
+def earlier_forged(was: dict, new: dict) -> bool:
+    """Whether the kept fails of a tier record changed as no run changes them: `was` as
+    `slim_fix` pinned it (one cut before it held `kept` cannot tell)."""
+    if "earlier" in new and _odd_earlier(new):
+        return True
+    if not isinstance(was.get("kept"), list):
+        return False
+    old = {tuple(f) for f in was["kept"]}
+    now = {_files_of(f) for f in kept_fails(new)}
+    if all(was.get(k) == new.get(k) for k in ("tree", "status", "when")):
+        return old != now  # no run since the pin
+    return new.get("status") != "pass" and not old <= now
+
+
+def _files_of(rec: dict) -> tuple | None:
+    """Which files a fail names, as `fail_stands` reads it; None when it names none."""
+    if rec.get("unknown"):
+        return ("unknown",)
+    for key in ("content", "tree"):
+        if rec.get(key):
+            return (key, str(rec[key]))
+    return None
+
+
+def _earlier_fails(old, new: dict) -> list[dict]:
+    """What `new` carries over from `old`: each set of failed files once, with its latest time.
+    No cap, since a dropped fail would lift a hold."""
+    seen = {_files_of(new)} if new["status"] == "fail" else set()
+    out = []
+    for rec in kept_fails(old) if isinstance(old, dict) else []:
+        files = _files_of(rec)
+        if files and files not in seen:
+            seen.add(files)
+            out.append({k: rec[k] for k in ("tree", "content", "unknown", "when") if k in rec})
+    return out
 
 
 def _tree_moved(before: dict | None, after: dict | None) -> bool:
@@ -668,7 +755,8 @@ def record_pin(root: Path, rec) -> str:
 
 
 def slim_fix(root: Path, fix: dict) -> None:
-    """Cut a fix's `records_at` to what the forgery check reads: tree, status and when.
+    """Cut a fix's `records_at` to what the forgery check reads: tree, status, when, and for
+    a tier record `kept`, the files of the fails it holds (hashes only).
 
     Older sidecars hold whole records, log paths included, and may pin over them: such a
     pin is moved to the cleaned record.
@@ -682,8 +770,12 @@ def slim_fix(root: Path, fix: dict) -> None:
             if isinstance(pins, dict) and pins.get(rid) == _pin_hash(rec):
                 pins[rid] = record_pin(root, rec)
             when = rec.get("when")  # a pin cut before `when` was kept stays as it is
+            kept = rec.get("kept")
+            if str(rid).startswith(TIER_RECORD_PREFIX) and "digest" in rec:  # a whole record
+                kept = [list(f) for f in map(_files_of, kept_fails(rec)) if f]
             rec = {"tree": rec.get("tree"), "status": rec.get("status"),
-                   **({"when": when} if isinstance(when, str) else {})}
+                   **({"when": when} if isinstance(when, str) else {}),
+                   **({"kept": kept} if isinstance(kept, list) else {})}
         slim[rid] = rec
     fix["records_at"] = slim
 
@@ -708,6 +800,7 @@ def save_record(agent: Path, entry_id: str, digest: str, status: str,
     with _dcio.FileLock(agent):
         refuse_damaged(agent, "Nothing was recorded.")
         records = load_records(agent)
+        old = records.get(entry_id)
         records[entry_id] = {
             "digest": digest,
             "tree": tree,
@@ -720,6 +813,10 @@ def save_record(agent: Path, entry_id: str, digest: str, status: str,
             **({"content": content} if content else {}),
             **({"unknown": True} if unknown else {}),
         }
+        if entry_id.startswith(TIER_RECORD_PREFIX) and status != "pass":  # a pass lifts them all
+            earlier = _earlier_fails(old, records[entry_id])
+            if earlier:
+                records[entry_id]["earlier"] = earlier
         # Every record, so that paths stored by older releases go too.
         records = {k: clean_record(agent.parent, r) for k, r in records.items()}
         _dcio.atomic_write(records_path(agent), json.dumps(records, indent=2) + "\n")
@@ -895,9 +992,18 @@ def run_queued(argv: list[str], run_argv: list[str], root: Path, cwd: str, rule:
     return {**found, "status": status}
 
 
+def _content(root: Path, memo: dict | None) -> str | None:
+    """`content_fingerprint`, read once for as long as `memo` lasts."""
+    memo = {} if memo is None else memo
+    if "content" not in memo:
+        memo["content"] = content_fingerprint(root)
+    return memo["content"]
+
+
 def run_entry(entry: dict, root: Path, agent: Path, final: bool = False,
-              fix: bool = False, classic: bool | None = None) -> dict:
-    """Execute or refuse one entry. Never raises for an entry's own failure."""
+              fix: bool = False, classic: bool | None = None, memo: dict | None = None) -> dict:
+    """Execute or refuse one entry. Never raises for an entry's own failure. `memo` holds the
+    `content_fingerprint` of the files as they are; running a check empties it."""
     if classic is None:
         classic = dc_run.settings()["classic"]
     argv, cwd = entry["argv"], entry.get("cwd", ".")
@@ -939,7 +1045,8 @@ def run_entry(entry: dict, root: Path, agent: Path, final: bool = False,
         digest = digest_for(argv, cwd)
         if isinstance(record, dict) and record.get("digest") == digest:
             tree = tree_fingerprint(root)
-            stands = fail_stands(root, record, tree) if record.get("status") == "fail" else ""
+            stands = fail_stands(root, record, tree, lambda: _content(root, memo)) \
+                if record.get("status") == "fail" else ""
             if record.get("status") not in ("pass", "fail"):
                 row["stale"] = f"record from {record.get('when', '?')} holds no result: it was not run"
             elif final and not classic and not record.get("final"):
@@ -970,6 +1077,8 @@ def run_entry(entry: dict, root: Path, agent: Path, final: bool = False,
                    detail=f"{argv[0]} is configured but not installed", output="")
         return row
     timeout = int(entry.get("timeout_s") or _dcio.DEFAULT_TIMEOUT_SECONDS)
+    if memo is not None:
+        memo.clear()  # the check may change files
     try:
         if classic:
             result = _dcio.run_sandboxed(executed_argv, root, cwd, timeout=timeout)
@@ -1328,6 +1437,7 @@ def main() -> int:
     records_tier = not args.fix and args.base is None
     before = _tree_parts(root) if records_tier else None
     rows: list[dict] = []
+    memo: dict = {}
     for entry in entries:
         if idle and source == "discovery":
             rows.append({"id": entry["id"], "argv": entry["argv"],
@@ -1335,7 +1445,7 @@ def main() -> int:
                          "status": SKIP, "duration": 0.0,
                          "detail": "no changed files to scope this check to"})
             continue
-        rows.append(run_entry(entry, root, agent, final, args.fix, classic))
+        rows.append(run_entry(entry, root, agent, final, args.fix, classic, memo))
         if args.fix and rows[-1]["status"] in (FAIL, TIMEOUT, NOT_RUN):
             break
 
@@ -1376,7 +1486,7 @@ def main() -> int:
         status = "pass" if rc == _dcio.EXIT_OK else \
             "not-run" if never_ran and not failed else "fail"
         stamp = None if moved or status == "not-run" else tree
-        content = content_fingerprint(root) if stamp else None
+        content = _content(root, memo) if stamp else None
         unknown = status == "fail" and (before is None or after is None or bool(stamp) and not content)
         save_record(agent, TIER_RECORD_PREFIX + args.tier, verify_digest(root), status,
                     "verify.log", stamp, never_ran=never_ran and status == "fail",

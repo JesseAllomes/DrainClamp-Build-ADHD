@@ -739,19 +739,27 @@ def verdict(root: Path, data: dict, milestone: str,
     for r in done:
         stamp.update(r.get("stamp") or {})
     moved = _moved(root, {p: h for p, h in stamp.items() if not (_is_cache(p) and p not in tracked)})
-    for r in rv["rounds"]:  # another milestone's review of what is there now counts, as in _coverage
-        if (moved and r.get("milestone") != milestone and r.get("finished")
-                and not r.get("aborted") and not r.get("skipped")):
-            theirs = {p: h for p, h in (r.get("stamp") or {}).items() if p in moved}
-            good = set(theirs) - set(_moved(root, theirs))
-            moved = [p for p in moved if p not in good]
+
+    def elsewhere(paths) -> set:
+        """The paths another milestone's review stamped as they are now, as in _coverage."""
+        rest = set(paths)
+        for r in rv["rounds"]:
+            if (rest and r.get("milestone") != milestone and r.get("finished")
+                    and not r.get("aborted") and not r.get("skipped")):
+                theirs = {p: h for p, h in (r.get("stamp") or {}).items() if p in rest}
+                rest -= set(theirs) - set(_moved(root, theirs))
+        return set(paths) - rest
+
+    seen_elsewhere = elsewhere(moved)
+    moved = [p for p in moved if p not in seen_elsewhere]
     if moved:
         return "STALE", _dcio.EXIT_TIMEOUT, ["changed since review: " + ", ".join(moved[:5])
                                              + (f" (+{len(moved) - 5})" if len(moved) > 5 else "")]
     # Files a packet left out at its line cap were never read by any agent. They stay
     # unreviewed until a later round's stamp covers them (packet --only <files>).
     seen = {p for r in done for p in (r.get("stamp") or {})}
-    unseen = sorted({p for r in done for p in (r.get("left_out") or [])} - seen)
+    unseen = {p for r in done for p in (r.get("left_out") or [])} - seen
+    unseen = sorted(unseen - elsewhere(unseen))
     if unseen:
         return "NOT-RUN", _dcio.EXIT_NO_CHECKS, ["not reviewed, left out at the packet cap, with no diff or with no usable base (the packet says which --base): "
                                                  + ", ".join(unseen[:5])
@@ -881,13 +889,20 @@ HEAD_ONLY_NOTE = ("compared with HEAD only, commits made before this round are n
 
 def pass_label(root: Path, rv: dict, milestone: str, name: str) -> str:
     """The verdict as printed: a pass says on the same line when its first round saw HEAD only,
-    until a real --base round has covered what that round showed."""
+    until a real --base round, from before the commit it saw, has covered what it showed."""
     if name != "REVIEW-PASS":
         return name
     own = [r for r in rv["rounds"] if r.get("milestone") == milestone and r.get("finished")
            and not r.get("aborted") and not r.get("skipped")]
     for i, r in enumerate(own):
-        if r.get("head_only") and (not any(x.get("base") for x in own[i + 1:]) or _base_missed(root, own, i)):
+        if not r.get("head_only"):
+            continue
+        pin = r.get("base_sha")
+        # A base at that commit or after it shows nothing committed before; one git cannot judge, too.
+        earlier = [x for x in own[i + 1:] if x.get("base") and isinstance(x.get("base_sha"), str)
+                   and x["base_sha"] != pin
+                   and _git(root, "merge-base", "--is-ancestor", x["base_sha"], str(pin)) is not None]
+        if not earlier or _base_missed(root, earlier):
             return name + HEAD_ONLY
     return name
 
@@ -1259,10 +1274,14 @@ def tier_record(root: Path, tiers: tuple[str, ...] = ("final", "milestone", "fas
 
 def failed_tier(root: Path) -> str:
     """The strongest tier with a fail that still counts, or ""."""
+    return next(iter(_fails_now(root)), "")
+
+
+def _fails_now(root: Path) -> dict[str, str]:
     records = dc_verify.load_records(root / _dcio.AGENT_DIR_NAME)
-    if not any(isinstance(r, dict) and r.get("status") == "fail" for r in records.values()):
-        return ""   # nothing failed: no need to fingerprint the tree
-    return next(iter(_standing_fails(root, records, dc_verify.tree_fingerprint(root))), "")
+    if not any(isinstance(r, dict) and dc_verify.kept_fails(r) for r in records.values()):
+        return {}   # nothing failed: no need to fingerprint the tree
+    return _standing_fails(root, records, dc_verify.tree_fingerprint(root))
 
 
 def _standing_fails(root: Path, records: dict, tree: str | None) -> dict[str, str]:
@@ -1274,15 +1293,18 @@ def _standing_fails(root: Path, records: dict, tree: str | None) -> dict[str, st
     out = {}
     for tier in sorted(dc_verify.TIER_ORDER, key=dc_verify.TIER_ORDER.get, reverse=True):
         rec = records.get(dc_verify.TIER_RECORD_PREFIX + tier)
-        if not isinstance(rec, dict) or rec.get("status") != "fail":
+        if not isinstance(rec, dict):
             continue
-        how = dc_verify.fail_stands(root, rec, tree, content)
-        if not how or (tier == "milestone" and final.get("status") == "pass"
-                       and str(final.get("when", "")) > str(rec.get("when", ""))
-                       and (bool(tree) and final.get("tree") == tree
-                            or bool(rec.get("content")) and final.get("content") == rec["content"])):
-            continue
-        out[tier] = how
+        for fail in dc_verify.kept_fails(rec):  # any one of them holds the tier
+            how = dc_verify.fail_stands(root, fail, tree, content)
+            if not how or (tier == "milestone" and final.get("status") == "pass"
+                           and str(final.get("when", "")) > str(fail.get("when", ""))
+                           and (bool(tree) and final.get("tree") == tree
+                                or bool(fail.get("content")) and final.get("content") == fail["content"])):
+                continue
+            out[tier] = how
+            if how == "same":
+                break
     return out
 
 
@@ -1292,11 +1314,11 @@ def check_hold(root: Path) -> str:
     hold = dc_verify.record_hold(root)
     if hold:
         return hold
-    red = failed_tier(root)
+    standing = _fails_now(root)
+    red = next(iter(standing), "")
     if red not in ("milestone", "final"):
         return ""
-    records = dc_verify.load_records(root / _dcio.AGENT_DIR_NAME)
-    how = _standing_fails(root, records, dc_verify.tree_fingerprint(root)).get(red)
+    how = standing[red]
     what = (", and git could not tell whether the files changed" if how == "unknown"
             else " on these files")
     return f"FAILED: the {red} check failed{what}; run dc_verify.py --tier {red} until it passes"
@@ -1658,6 +1680,10 @@ def record_breach(root: Path, pins: dict, old: dict) -> list[str]:
         if pins.get(rid) == now.get(rid):
             continue
         new, was = records.get(rid), old.get(rid)
+        if (rid.startswith(dc_verify.TIER_RECORD_PREFIX) and isinstance(new, dict)
+                and dc_verify.earlier_forged(was if isinstance(was, dict) else {}, new)):
+            out.append(rid)
+            continue
         if (isinstance(new, dict) and "tree" in new and new["tree"] is None
                 and (new.get("status") == "not-run"
                      or new.get("status") == "fail" and new.get("never_ran") is True)
