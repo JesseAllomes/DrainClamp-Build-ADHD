@@ -1073,6 +1073,30 @@ out = verify(idle, "--tier", "fast")
 check("a run that only skipped does not lift a hold",
       "no changed files" in out.stdout and held(idle).startswith(NOT_RUN_LINE), out.stdout + held(idle))
 
+# --- --base names where committed work starts: what is not committed still counts
+(idle / "committed.py").write_text("x = 1\n", encoding="utf-8")
+for step in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                             "commit", "-qm", "more"]):
+    subprocess.run(["git", *step], cwd=idle, capture_output=True, check=True)
+(idle / "pytest.py").write_text(STUB + "# edited\n", encoding="utf-8")
+(idle / "untracked.py").write_text("x = 1\n", encoding="utf-8")
+out = verify(idle, "--discover", "--base", "HEAD")
+check("--base HEAD scopes the tracked edit and the untracked file",
+      all(n in out.stdout for n in ("pytest.py", "untracked.py")) and "committed.py" not in out.stdout,
+      out.stdout + out.stderr)
+kept = saved(idle, "tier:fast")
+out = verify(idle, "--tier", "fast", "--base", "HEAD~1")
+check("--base scopes committed and uncommitted work, and says so",
+      "CHANGED: 3 file(s) (base HEAD~1 + working tree)" in out.stdout, out.stdout + out.stderr)
+check("a --base run still writes no tier record",
+      saved(idle, "tier:fast") == kept and held(idle).startswith(NOT_RUN_LINE), held(idle))
+for half in ("base", "working tree"):
+    with patch.object(dc_verify, "changed_files", side_effect=lambda root, base, half=half:
+                      ([], "unavailable") if bool(base) == (half == "base") else (["a.py"], "x")):
+        rc, text, _ = run_main(idle, "--allow-no-state", "--tier", "fast", "--base", "HEAD")
+    check(f"--base with an unreadable {half} half is unavailable, not the other half alone",
+          "no usable change set" in text and "CHANGED: 0 file(s) (unavailable)" in text, text)
+
 # --- files that change while the checks run ------------------------------------
 MOVED = "files changed while the checks ran"
 EDITS = "import sys\nopen('data.txt', 'a').write('x')\nraise SystemExit('bad' in sys.argv)\n"

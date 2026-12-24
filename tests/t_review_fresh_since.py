@@ -168,6 +168,15 @@ put(u, "n.py", "N = 1\n")
 code, out = review(u, "--base", "HEAD")
 check("a --base round takes the uncommitted and untracked files",
       code == 0 and added(u, "# two") and added(u, "N = 1"), out)
+# and so does a skip
+with (u / ".git" / "info" / "exclude").open("a", encoding="utf-8") as f:
+    f.write("ignored.py\n")
+put(u, "ignored.py", "I = 1\n")
+code, out = rv(u, "skip", "--milestone", "m1", "--reason", "later", "--base", "HEAD")
+got = side(u)["rounds"][-1]
+check("a skip with --base stamps the uncommitted and untracked files, not the ignored one",
+      code == 0 and got["verdict"] == "SKIPPED" and {"a.py", "n.py"} <= set(got["stamp"])
+      and "ignored.py" not in got["stamp"] and got["changed"] == len(got["files"]), out)
 
 
 # a skip is no review: with --base it answers for nothing an earlier round could not tell

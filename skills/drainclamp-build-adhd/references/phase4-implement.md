@@ -134,7 +134,7 @@ dc_verify.py --tier fast --fix  # repair loop
 pass. `dc_selftest.py --fix` does the same for the suite matrix.
 
 The changed-file set is staged + unstaged + renamed + untracked, respecting ignore rules;
-`--base REF` makes it branch-relative. When no usable change set exists, configured checks run
+`--base REF` adds what was committed since REF. When no usable change set exists, configured checks run
 unscoped rather than an empty set being reported as a pass.
 
 | Verdict | Meaning | Exit |

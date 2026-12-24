@@ -1328,7 +1328,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog="dc_verify.py", description=__doc__)
     parser.add_argument("--root", default=None)
     parser.add_argument("--tier", choices=sorted(TIER_ORDER))
-    parser.add_argument("--base", help="verify relative to this ref instead of the work tree")
+    parser.add_argument("--base", help="also verify what was committed since this ref; such a run records no tier")
     parser.add_argument("--discover", action="store_true",
                         help="print discovered checks as a DC:VERIFY array and exit")
     parser.add_argument("--record", dest="record_id",
@@ -1373,6 +1373,12 @@ def main() -> int:
         return _dcio.EXIT_OK
 
     changed, origin = changed_files(root, args.base)
+    if args.base:  # --base compares commits only: what is not committed yet is this run's too
+        local, how = changed_files(root, None)
+        if "unavailable" in (origin, how):  # one half alone would miss changes without a word
+            changed, origin = [], "unavailable"
+        else:
+            changed, origin = sorted(set(changed) | set(local)), f"{origin} + {how}"
     discovered = discover(root, changed)
 
     if args.discover:
