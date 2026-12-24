@@ -73,7 +73,9 @@ def _at_exit() -> None:
 before = look()
 HOME = Path(tempfile.mkdtemp(prefix="dchome-"))
 (HOME / ".claude").mkdir()
-(HOME / ".gitconfig").write_bytes(b"[user]\n\tname = t\n\temail = t@example.com\n")
+# no `git maintenance` program after every test commit
+(HOME / ".gitconfig").write_bytes(b"[user]\n\tname = t\n\temail = t@example.com\n"
+                                  b"[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
 os.environ.update(DC_REAL_HOME=str(REAL), HOME=str(HOME), USERPROFILE=str(HOME))
 for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME", "CLAUDE_PID"):
     os.environ.pop(name, None)

@@ -57,7 +57,8 @@ def seed(sub) -> Path:
         config = top / ".git" / "config"
         # no autocrlf line: the system's line endings apply, as after `git init`
         config.write_text(config.read_text(encoding="utf-8").replace(
-            dc_testrepo.CONFIG, "[user]\n\temail = t@example.com\n\tname = t\n"), encoding="utf-8", newline="\n")
+            dc_testrepo.CONFIG, "[user]\n\temail = t@example.com\n\tname = t\n"
+            "[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n"), encoding="utf-8", newline="\n")
         (top / ".git" / "hooks").mkdir()
         (top / ".git" / "info").mkdir()
         (top / sub).mkdir(parents=True, exist_ok=True)
@@ -82,6 +83,18 @@ def make_repo(name, sub="") -> Path:
     (root / ".agent" / "drainclamp-state.md").write_text(text, encoding="utf-8")
     (root / "a.py").write_text(A_PY, encoding="utf-8", newline="\n")
     return root
+
+
+built = {}
+
+
+def ready(key, name, build, start=None):
+    """A copy of the repository `build` made, built once per `key`. The built one is never handed out or changed."""
+    if key not in built:
+        root = (start or make_repo)("ready-" + name)
+        built[key] = (root, build(root))
+    shutil.copytree(built[key][0], tmp / name)
+    return tmp / name
 
 
 def rv(root, *args, stdin=None):
@@ -122,18 +135,97 @@ FIX = A_PY.replace("range(len(items) - 1)", "range(len(items))")
 
 def fixing_repo(name, *batch):
     """A repo whose round R1 holds critic-a's findings, confirmed and decided `fix`."""
-    root = make_repo(name)
-    rv(root, "config", "--mode", "milestone")
-    green(root)
-    rv(root, "packet", "--milestone", "m1")
-    rv(root, "run", "--round", "R1", "--role", "critic-a", "--model", "sonnet")
-    rv(root, "run", "--round", "R1", "--role", "refuter", "--model", "sonnet")
-    rv(root, "ingest", "--round", "R1", "--role", "critic-a", "--file", "-", stdin="\n".join(batch))
-    ids = [f["id"] for f in side(root)["findings"]]
-    rv(root, "adjudicate", "--round", "R1", "--file", "-",
-       stdin="\n".join(json.dumps({"id": i, "verdict": "CONFIRMED", "note": "fixture"}) for i in ids))
-    rv(root, "decide", *[a for i in ids for a in ("--set", f"{i}=fix")])
+    def build(root):
+        rv(root, "config", "--mode", "milestone")
+        green(root)
+        rv(root, "packet", "--milestone", "m1")
+        rv(root, "run", "--round", "R1", "--role", "critic-a", "--model", "sonnet")
+        rv(root, "run", "--round", "R1", "--role", "refuter", "--model", "sonnet")
+        rv(root, "ingest", "--round", "R1", "--role", "critic-a", "--file", "-", stdin="\n".join(batch))
+        ids = [f["id"] for f in side(root)["findings"]]
+        rv(root, "adjudicate", "--round", "R1", "--file", "-",
+           stdin="\n".join(json.dumps({"id": i, "verdict": "CONFIRMED", "note": "fixture"}) for i in ids))
+        rv(root, "decide", *[a for i in ids for a in ("--set", f"{i}=fix")])
+    return ready(("fixing", *batch), name, build)
+
+
+def clean_round(name):
+    """A repo whose round R1 has one critic run without findings and is not finished."""
+    def build(root):
+        rv(root, "config", "--mode", "milestone")
+        green(root)
+        packet = rv(root, "packet", "--milestone", "m1")
+        rv(root, "run", "--round", "R1", "--role", "critic-a", "--model", "test")
+        rv(root, "ingest", "--round", "R1", "--role", "critic-a", "--file", "-", stdin="NO FINDINGS\n")
+        return packet
+    root = ready("clean", name, build)
+    rc, out = built["clean"][1]
+    check(name + " packet created", rc == 0 and [r["id"] for r in side(root)["rounds"]] == ["R1"], out)
     return root
+
+
+def put(root, rel, text):
+    (root / rel).write_text(text, encoding="utf-8", newline="\n")
+
+
+def commit(root, note="work"):
+    git(root, "add", "-A", "--", ".", ":(exclude).agent")
+    git(root, "commit", "-q", "-m", note)
+
+
+def sha(root):
+    return dc_review._git(root, "rev-parse", "HEAD").strip()
+
+
+def fresh_repo(name):
+    """a.py, b.py and c.py committed on main."""
+    def build(root):
+        put(root, "c.py", "C = 1\n")
+        commit(root, "start")
+        git(root, "branch", "-M", "main")
+        rv(root, "config", "--mode", "milestone")
+    return ready("fresh", name, build)
+
+
+def review(root, *args, mid="m1"):
+    green(root)
+    code, out = rv(root, "packet", "--milestone", mid, *args)
+    if code:
+        return code, out
+    rid = side(root)["rounds"][-1]["id"]
+    rv(root, "run", "--round", rid, "--role", "critic-a", "--model", "sonnet")
+    rv(root, "ingest", "--round", rid, "--role", "critic-a", "--file", "-", stdin="NO FINDINGS\n")
+    code, done = rv(root, "finish", "--round", rid)
+    return code, out + done
+
+
+def state(root, mid="m1"):
+    code, out = rv(root, "check", "--milestone", mid)
+    return code, out
+
+
+def listed(root, key="unreviewed"):
+    out = rv(root, "check", "--milestone", "m1", "--json")[1]
+    try:
+        return json.loads(out).get(key)
+    except ValueError:
+        return out
+
+
+def held(name, root, *files):
+    code, out = rv(root, "check", "--milestone", "m1", "--json")
+    try:
+        got = json.loads(out)
+    except ValueError:
+        got = {}
+    check(name, code == 6 and got.get("verdict") == "NOT-RUN" and got.get("unreviewed") == sorted(files),
+          f"{got.get('verdict')} {got.get('detail')} {got.get('unreviewed')}")
+
+
+def passed(name, root):
+    code, out = state(root)
+    check(name, code == 0 and "REVIEW-PASS" in out, out)
+    return out
 
 
 def transcript(name, agent_type, *messages, folder=None, usage=None):
