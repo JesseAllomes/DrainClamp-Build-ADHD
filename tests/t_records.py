@@ -244,6 +244,10 @@ for label, now in (("a fail with no tree", {"status": "fail", "tree": None}),
     check(f"{label} is a breach", got == [ms], got)
 got = breach_after(passed, status="not-run", tree=None, when="2000-01-01T00:00:00+00:00")
 check("a not-run record older than the pin is a breach", got == [ms], got)
+got = breach_after(passed, status="fail", tree=None, never_ran=True)
+check("a fail with no tree from a run where a check never ran is no breach", got == [], got)
+got = breach_after(passed, status="fail", tree=None, never_ran=True, when="2000-01-01T00:00:00+00:00")
+check("the same fail older than the pin is a breach", got == [ms], got)
 
 records_file.unlink()
 old_files()

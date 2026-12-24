@@ -218,23 +218,29 @@ def sibling_dirs(top: Path) -> list[str]:
     return found
 
 
+def _plain(rel: str) -> bool:
+    """Whether a shell and dc_pushgate.py both read this folder name as just a name."""
+    return not rel.startswith("-") and all(c.isalnum() or c in "_./- " for c in rel)
+
+
 def _shown(rel: str) -> str:
     """A folder name is repository data: one short printable line, quoted when it has spaces."""
     name = _dcio.collapse(rel.encode("utf-8", "replace").decode("utf-8"), 120)
     return f'"{name}"' if " " in name else name
 
 
-def sibling_hold(top: Path, record_hold) -> str:
+def sibling_hold(top: Path, check_hold) -> str:
     """The hold of the other projects a push of this branch publishes, "" when none holds."""
-    held = [(rel, hold) for rel in sibling_dirs(top) if (hold := record_hold(top / rel))]
+    held = [(rel, hold) for rel in sibling_dirs(top) if (hold := check_hold(top / rel))]
     if not held:
         return ""
     first, why = _shown(held[0][0]), held[0][1]
+    target = first if _plain(held[0][0]) else "set to that folder"
     if len(held) == 1:
-        return f"sibling project {first}: {why} with --root {first}"
+        return f"sibling project {first}: {why} with --root {target}"
     names = ", ".join(_shown(rel) for rel, _ in held[:3])
     more = f" and {len(held) - 3} more" if len(held) > 3 else ""
-    return f"sibling projects {names}{more}; for {first}: {why} with --root {first}"
+    return f"sibling projects {names}{more}; for {first}: {why} with --root {target}"
 
 
 def check(root: Path, home: str | None, project: Path | None = None) -> tuple[int, list[str]]:
@@ -269,9 +275,9 @@ def check(root: Path, home: str | None, project: Path | None = None) -> tuple[in
     if drift.returncode is None:
         out.append(f"WARN: the drift check timed out after {DRIFT_TIMEOUT}s")
     try:
-        import dc_verify  # here only: the git hook's copy of these scripts has no dc_verify
-        hold = (dc_verify.record_hold(project or root) or dc_verify.record_hold(root)
-                or sibling_hold(root, dc_verify.record_hold))
+        import dc_review  # here only: the git hook's copy of these scripts has no dc_review
+        hold = (dc_review.check_hold(project or root) or dc_review.check_hold(root)
+                or sibling_hold(root, dc_review.check_hold))
     except Exception as exc:  # no answer is not a yes
         hold = f"the check records could not be read: {type(exc).__name__}"
     verdict = push_verdict(scan_rc, gate_lines, hold)

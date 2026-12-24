@@ -134,5 +134,60 @@ commit(u)
 held("the first commit cannot hide a dropped file", u, "b.py")
 
 
+# content reviewed under another milestone is not stale
+u = fresh_repo("s-cross")
+put(u, "a.py", A_PY + "# one\n")
+review(u)
+put(u, "a.py", A_PY + "# two\n")
+review(u, mid="m2")
+passed("content another milestone reviewed is not stale", u)
+put(u, "a.py", A_PY + "# three\n")
+code, out = state(u)
+check("content no round stamped is stale", code == 5 and "STALE" in out, out)
+rv(u, "skip", "--milestone", "m2", "--reason", "user said so")
+code, out = state(u)
+check("a skip never clears a stale file", code == 5 and "STALE" in out, out)
+
+
+def packet_of(root):
+    return (root / ".agent" / "review" / side(root)["rounds"][-1]["id"] / "packet.md").read_text(encoding="utf-8")
+
+
+def on_branch(name):
+    """a.py changed in a commit on a branch ahead of main."""
+    root = fresh_repo(name)
+    git(root, "checkout", "-q", "-b", "work")
+    put(root, "a.py", A_PY + "# one\n")
+    commit(root)
+    return root
+
+
+# without --base the committed part is shown
+u = on_branch("s-committed")
+review(u, "--only", "a.py")
+check("an only-committed file is shown from the merge base",
+      "| # one" in packet_of(u) and "no textual diff" not in packet_of(u), packet_of(u))
+u = on_branch("s-both")
+put(u, "a.py", A_PY + "# one\n# two\n")
+review(u)
+got = packet_of(u)
+check("a committed part shows beside an uncommitted edit", "| # one" in got and "| # two" in got
+      and "+" in got.split("| # one")[0].splitlines()[-1], got)
+
+# a text file with nothing to diff is left out, never stamped
+u = fresh_repo("s-nodiff")
+put(u, "a.py", A_PY + "# one\n")
+code, out = review(u, "--only", "a.py;c.py")
+last = side(u)["rounds"][-1]
+check("a file with no diff is left out and said so",
+      last["left_out"] == ["c.py"] and last["coverage"] == "partial" and "--base" in packet_of(u), last)
+check("finish never stamps it", "c.py" not in (last["stamp"] or {}) and "REVIEW-PASS" not in out, out)
+u = on_branch("s-late-base")
+code, out = review(u, "--base", "HEAD", "--only", "a.py")
+last = side(u)["rounds"][-1]
+check("a base that is too late shows nothing, so nothing is stamped",
+      last["left_out"] == ["a.py"] and "a.py" not in (last["stamp"] or {}) and "REVIEW-PASS" not in out, last)
+
+
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)

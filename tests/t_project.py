@@ -494,6 +494,42 @@ rc, out = commit_under(red)
 check("a new final pass lets the commit go on",
       out.startswith("COMMITTED:") and head_of(red) != tip, out)
 
+# a milestone fail not older than the final pass on these files counts
+for label, sec in (("after", 20), ("as old as", 10)):
+    records(red, ("final", "pass", 10), ("milestone", "fail", sec))
+    got = dc_review.tier_record(red), dc_review.failed_tier(red)
+    check(f"a milestone fail {label} the final pass counts, in both readers",
+          got == ((None, "it failed"), "milestone"), got)
+records(red, ("final", "pass", 30), ("milestone", "fail", 20))
+got = dc_review.failed_tier(red), dc_review.tier_record(red, ("fast",))[1]
+check("a newer final pass replaces the milestone fail, in both readers",
+      got[0] == "" and got[1] != "it failed", got)
+
+# a failed milestone or final check on these files holds the close
+open_rows, done_rows = [{"id": "m1", "status": "active"}], [{"id": "m1", "status": "done"}]
+
+
+def closing(root):
+    try:
+        dc_review.guard_roadmap(root, open_rows, done_rows)
+    except dc_review.DcError as exc:
+        return str(exc)
+    return ""
+
+
+for tier in ("milestone", "final"):
+    records(red, (tier, "fail", 1))
+    want = (f"FAILED: the {tier} check failed on these files; "
+            f"run dc_verify.py --tier {tier} until it passes")
+    check(f"a failed {tier} refuses the close with review off", closing(red) == want, closing(red))
+    got = dc_project.close_line(red, {}, open_rows, "m1")
+    check(f"a failed {tier} offers no close", got == f"do not close the milestone yet: {want}", got)
+records(red, ("fast", "fail", 1))
+check("a failed fast tier does not hold the close", closing(red) == "", closing(red))
+records(red, ("final", "fail", 1))
+(red / "moved.txt").write_text("x", encoding="utf-8")
+check("a fail on other files does not hold the close", closing(red) == "", closing(red))
+
 print()
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)

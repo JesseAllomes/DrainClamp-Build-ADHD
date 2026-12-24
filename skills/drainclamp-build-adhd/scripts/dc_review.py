@@ -749,6 +749,12 @@ def verdict(root: Path, data: dict, milestone: str,
     for r in done:
         stamp.update(r.get("stamp") or {})
     moved = _moved(root, {p: h for p, h in stamp.items() if not (_is_cache(p) and p not in tracked)})
+    for r in rv["rounds"]:  # another milestone's review of what is there now counts, as in _coverage
+        if (moved and r.get("milestone") != milestone and r.get("finished")
+                and not r.get("aborted") and not r.get("skipped")):
+            theirs = {p: h for p, h in (r.get("stamp") or {}).items() if p in moved}
+            good = set(theirs) - set(_moved(root, theirs))
+            moved = [p for p in moved if p not in good]
     if moved:
         return "STALE", _dcio.EXIT_TIMEOUT, ["changed since review: " + ", ".join(moved[:5])
                                              + (f" (+{len(moved) - 5})" if len(moved) > 5 else "")]
@@ -757,7 +763,7 @@ def verdict(root: Path, data: dict, milestone: str,
     seen = {p for r in done for p in (r.get("stamp") or {})}
     unseen = sorted({p for r in done for p in (r.get("left_out") or [])} - seen)
     if unseen:
-        return "NOT-RUN", _dcio.EXIT_NO_CHECKS, ["not reviewed, left out at the packet cap: "
+        return "NOT-RUN", _dcio.EXIT_NO_CHECKS, ["not reviewed, left out at the packet cap or with no diff (then pass an earlier --base): "
                                                  + ", ".join(unseen[:5])
                                                  + (f" (+{len(unseen) - 5})" if len(unseen) > 5 else "")]
     cover = cover or _coverage(root, rv, milestone)
@@ -774,14 +780,14 @@ def verdict(root: Path, data: dict, milestone: str,
 
 
 def guard_roadmap(root: Path, old_rows: list[dict], new_rows: list[dict]) -> None:
-    """Refuse a roadmap write that closes a milestone on a check that never ran or on
+    """Refuse a roadmap write that closes a milestone on a check that never ran or failed, or on
     records that can't be read (review on or off), or that Gate 6 has not cleared."""
     agent = root / _dcio.AGENT_DIR_NAME
     before = {r["id"]: r["status"] for r in old_rows}
     closing = [r["id"] for r in new_rows if r["status"] == "done" and before.get(r["id"]) != "done"]
-    hold = dc_verify.record_hold(root) if closing else ""
+    hold = check_hold(root) if closing else ""
     if hold:
-        raise DcError(hold, _dcio.EXIT_NO_CHECKS)
+        raise DcError(hold, _dcio.EXIT_CHECK_FAILED if hold.startswith("FAILED:") else _dcio.EXIT_NO_CHECKS)
     # Read the mode leniently first: a project that never turned review on must not lose
     # roadmap writes to a damaged sidecar (dc_state.review_blocking is tolerant the same way).
     try:
@@ -816,6 +822,37 @@ def guard_roadmap(root: Path, old_rows: list[dict], new_rows: list[dict]) -> Non
 
 
 # -- packet ----------------------------------------------------------------------
+def _head_reviewed(root: Path, rounds: list[dict], paths: list[str]) -> set:
+    """The paths whose HEAD content (or absence) a finished, real round has stamped."""
+    listing = _git(root, "ls-tree", "-r", "-z", "HEAD")
+    if listing is None:
+        return set()
+    tree = {rel: info.split()[2] for info, _, rel in
+            (record.partition("\t") for record in listing.split("\0")) if rel}
+    stamps: dict = {}
+    for r in rounds:
+        if r.get("finished") and not r.get("aborted") and not r.get("skipped"):
+            for p, h in (r.get("stamp") or {}).items():
+                stamps.setdefault(p, set()).add(str(h))
+
+    def stamped(p: str) -> bool:
+        had = stamps.get(p, set())
+        if p not in tree:
+            return "absent" in had
+        if f"git:{tree[p]}" in had:
+            return True
+        if all(h.startswith("git:") or h == "absent" for h in had):
+            return False
+        try:
+            blob = subprocess.run(["git", "cat-file", "blob", tree[p]], cwd=str(root),
+                                  capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return blob.returncode == 0 and hashlib.sha256(blob.stdout).hexdigest()[:16] in had
+
+    return {p for p in paths if stamped(p)}
+
+
 
 def annotate(diff_text: str) -> tuple[list[str], set[int], list[str]]:
     """Unified diff -> (numbered lines, changed new-side lines, removed lines)."""
@@ -938,7 +975,7 @@ def _callers(root: Path, records: dict, name: str, home: str, span: tuple[int, i
 
 def build_packet(root: Path, rid: str, ms: dict, depth: str, base: str | None,
                  files: list[str], decisions: list[str], suppressed: list[dict],
-                 gate3: str) -> tuple[str, dict]:
+                 gate3: str, since: dict | None = None) -> tuple[str, dict]:
     """The text every review agent reads, plus counts for the round record."""
     tracked_out = _git(root, "ls-files") or ""
     tracked = set(tracked_out.splitlines())
@@ -950,9 +987,18 @@ def build_packet(root: Path, rid: str, ms: dict, depth: str, base: str | None,
     shown = truncated = 0
     left_out: list[str] = []
     clipped_files: list[str] = []
+    undiffed: list[str] = []
+    since = since or {}
     records = dc_map.refresh(root)
     for rel in files:
-        lines, changed, removed = annotate(file_diff(root, rel, base, rel in tracked))
+        path = root / rel
+        start_at = since.get(rel)  # a committed deletion is no longer listed, but git can diff it
+        raw = file_diff(root, rel, base or start_at,
+                        rel in tracked or bool(start_at) and not os.path.lexists(path))
+        if not raw and not path.is_symlink() and _source(root, rel) is not None:
+            undiffed.append(rel)   # nothing to show: never let finish stamp it
+            continue
+        lines, changed, removed = annotate(raw)
         removed_by_file[rel] = removed
         if not lines:
             body.append(f"### FILE {rel}  (no textual diff: binary, deleted or mode-only)")
@@ -995,6 +1041,11 @@ def build_packet(root: Path, rid: str, ms: dict, depth: str, base: str | None,
         # The agents can read the rest, but nothing guarantees they did: say so.
         coverage = "partial"
         notes.append(f"TRUNCATED: diff cut at {FILE_CAP} lines in {', '.join(clipped_files[:4])}")
+    if undiffed:
+        coverage = "partial"
+        left_out += undiffed
+        notes.append(f"NO DIFF: {_names(undiffed)}: left out, not reviewed; "
+                     "run the packet with an earlier --base <commit>")
     unsupported = [f for f in files if (records.get(f) or [None, "UNSUPPORTED"])[1] != "OK"]
     if unsupported:
         notes.append(f"COVERAGE: partial symbol index ({len(unsupported)} file(s) without a grammar; "
@@ -1004,7 +1055,8 @@ def build_packet(root: Path, rid: str, ms: dict, depth: str, base: str | None,
     head = [
         f"# DrainClamp Gate 6 review packet {rid}",
         f"milestone: {ms['id']} - {ms['goal']}",
-        f"depth: {depth} | base: {base or 'HEAD + working tree'} | gate3: {gate3}",
+        f"depth: {depth} | base: {base or 'HEAD + working tree'}"
+        f"{' (unreviewed commits: from the merge base)' if since else ''} | gate3: {gate3}",
         f"SHOWING {shown}/{len(files)} changed file(s) | COVERAGE: {coverage}",
         *notes,
         "",
@@ -1037,7 +1089,8 @@ def tier_record(root: Path, tiers: tuple[str, ...] = ("final", "milestone", "fas
     else (None, why): "no record", "it failed" or "files changed since the check".
     A `record_hold` comes first and is the why: no other tier's pass stands in. The strongest
     tier goes first, and its fail on these files ends it, even after DC:VERIFY changed and even
-    for a caller that asks weaker `tiers` only."""
+    for a caller that asks weaker `tiers` only. A milestone fail counts beside a final pass
+    unless that pass is strictly newer."""
     hold = dc_verify.record_hold(root)
     if hold:
         return None, hold
@@ -1046,14 +1099,17 @@ def tier_record(root: Path, tiers: tuple[str, ...] = ("final", "milestone", "fas
     tree = dc_verify.tree_fingerprint(root)
     cfg = dc_verify.verify_digest(root)
     seen: set[str] = set()
+    standing = _standing_fails(records, tree)
+    if standing and standing[0] != "fast":  # no pass stands in, not even a final one
+        return None, "it failed"
     for tier in sorted(dc_verify.TIER_ORDER, key=dc_verify.TIER_ORDER.get, reverse=True):
         rec = records.get(dc_verify.TIER_RECORD_PREFIX + tier)
         if not isinstance(rec, dict):
             continue
         current = bool(tree) and rec.get("tree") == tree
-        if current and rec.get("status") == "fail":
+        if current and rec.get("status") == "fail" and tier in standing:
             return None, "it failed"
-        if tier not in tiers:
+        if tier not in tiers or (current and rec.get("status") == "fail"):
             continue
         if not current:
             seen.add("changed")
@@ -1073,12 +1129,35 @@ def tier_record(root: Path, tiers: tuple[str, ...] = ("final", "milestone", "fas
 def failed_tier(root: Path) -> str:
     """The strongest tier that failed on the current tree, or ""."""
     records = dc_verify.load_records(root / _dcio.AGENT_DIR_NAME)
-    tree = dc_verify.tree_fingerprint(root)
+    if not any(isinstance(r, dict) and r.get("status") == "fail" for r in records.values()):
+        return ""   # nothing failed: no need to fingerprint the tree
+    return next(iter(_standing_fails(records, dc_verify.tree_fingerprint(root))), "")
+
+
+def _standing_fails(records: dict, tree: str | None) -> list[str]:
+    """The tiers whose fail on this tree still counts, strongest first. Only a final pass on
+    the same tree, strictly newer, replaces a milestone fail."""
+    here = {}
     for tier in sorted(dc_verify.TIER_ORDER, key=dc_verify.TIER_ORDER.get, reverse=True):
         rec = records.get(dc_verify.TIER_RECORD_PREFIX + tier)
-        if tree and isinstance(rec, dict) and rec.get("tree") == tree and rec.get("status") == "fail":
-            return tier
-    return ""
+        if tree and isinstance(rec, dict) and rec.get("tree") == tree:
+            here[tier] = rec
+    final = here.get("final", {})
+    return [tier for tier, rec in here.items() if rec.get("status") == "fail" and not (
+        tier == "milestone" and final.get("status") == "pass"
+        and str(final.get("when", "")) > str(rec.get("when", "")))]
+
+
+def check_hold(root: Path) -> str:
+    """Why nothing may be closed or pushed: one line, "" when nothing holds. That is a
+    `record_hold`, or a milestone or final check that failed on these files."""
+    hold = dc_verify.record_hold(root)
+    if hold:
+        return hold
+    red = failed_tier(root)
+    if red not in ("milestone", "final"):
+        return ""
+    return f"FAILED: the {red} check failed on these files; run dc_verify.py --tier {red} until it passes"
 
 
 def gate3_status(root: Path) -> str | None:
@@ -1421,7 +1500,8 @@ def record_breach(root: Path, pins: dict, old: dict) -> list[str]:
     moves a record legitimately. A record is accepted when it vouches for the current
     tree, which only a real run can compute, and either the tree moved or the status
     held. A flipped status on an unchanged tree is a breach. A `not-run` record with
-    no tree is accepted: it vouches for nothing and holds until a real run. A real one is
+    no tree, or a `fail` with none from a run where a check never ran (`never_ran`), is
+    accepted: it vouches for nothing and holds until a real run. A real one is
     written after the pin, so its `when` is not older than the newest pinned `when`;
     a pin that holds no `when` cannot tell, and takes it.
     """
@@ -1436,7 +1516,9 @@ def record_breach(root: Path, pins: dict, old: dict) -> list[str]:
         if pins.get(rid) == now.get(rid):
             continue
         new, was = records.get(rid), old.get(rid)
-        if (isinstance(new, dict) and new.get("status") == "not-run" and "tree" in new and new["tree"] is None
+        if (isinstance(new, dict) and "tree" in new and new["tree"] is None
+                and (new.get("status") == "not-run"
+                     or new.get("status") == "fail" and new.get("never_ran") is True)
                 and (latest is None or (isinstance(new.get("when"), str) and new["when"] >= latest))):
             continue
         fresh = isinstance(new, dict) and tree is not None and new.get("tree") == tree
@@ -2483,8 +2565,11 @@ def main() -> int:
         rid = dc_project._next_id(rv["rounds"], "R")
         inventory = _inventory(root)
         packet_stamp = {p: _hash(root, p) for p in files}
+        since = {}
+        if fork and not args.base:  # HEAD alone would hide what was committed and never reviewed
+            since = dict.fromkeys(set(files) - _head_reviewed(root, rv["rounds"], files), fork)
         text, meta = build_packet(root, rid, ms, depth, args.base, files, _decision_lines(root),
-                                  suppressed, gate3)
+                                  suppressed, gate3, since)
         folder = agent / REVIEW_DIR / rid
         folder.mkdir(parents=True, exist_ok=True)
         _dcio.atomic_write(folder / "packet.md", text)

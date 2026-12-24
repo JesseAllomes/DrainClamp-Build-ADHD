@@ -894,6 +894,10 @@ for label, recs in (("after a real pass", {"milestone": ("not-run", 1), "final":
               "REVIEW GATE3-RED: no passing `dc_verify.py --tier milestone`" in p.stdout,
               p.stdout[-300:] + p.stderr[-300:])
 
+suites = len(list(Path(__file__).parent.glob("t_*.py")))
+check("the README counts the test suites",
+      f"{suites} test suites" in (SCRIPTS.parents[2] / "README.md").read_text(encoding="utf-8"), str(suites))
+
 print()
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)

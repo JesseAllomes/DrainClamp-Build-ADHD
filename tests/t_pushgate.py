@@ -29,6 +29,7 @@ os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
 sys.path.insert(0, str(SCRIPTS))
 import _dcio  # noqa: E402
 import dc_pushgate  # noqa: E402
+import dc_verify  # noqa: E402
 
 fails = []
 
@@ -297,6 +298,41 @@ for status_of in ("pass", "fail"):
     records(web, ("final", status_of, 10))
     rc, verdict = verdict_of()
     check(f"a sibling's {status_of} does not hold", rc == 0 and verdict == "PUSH: go", verdict)
+
+
+def failed_on(where, tier, tree=None):
+    rec = {"status": "fail", "tree": tree or dc_verify.tree_fingerprint(where),
+           "when": "2026-01-01T00:00:10+00:00"}
+    records(where, raw=json.dumps({f"tier:{tier}": rec}))
+
+
+records(web)
+for tier in ("milestone", "final"):
+    line = f"FAILED: the {tier} check failed on these files; run dc_verify.py --tier {tier} until it passes"
+    for label, where, asked, want in (
+            ("a sibling", web, repo, f"PUSH: hold (sibling project apps/web: {line} with --root apps/web)"),
+            ("the project asked about", web, web, f"PUSH: hold ({line})"),
+            ("the repository top", repo, repo, f"PUSH: hold ({line})")):
+        failed_on(where, tier)
+        rc, verdict = verdict_of(asked)
+        check(f"a failed {tier} on these files holds the push: {label}",
+              rc == _dcio.EXIT_CHECK_FAILED and verdict == want, (rc, verdict))
+        records(where)
+for label, tier, tree in (("a failed fast tier", "fast", None), ("a fail on other files", "final", "0" * 16)):
+    failed_on(web, tier, tree)
+    rc, verdict = verdict_of()
+    check(f"{label} does not hold the push", rc == 0 and verdict == "PUSH: go", verdict)
+
+# a folder name a shell would read is never put into the command
+for odd in ("x;calc", "a$(b)", "a`b`", "-rf", "a&b"):
+    with patch.object(dc_pushgate, "sibling_dirs", lambda top: [odd]):
+        got = dc_pushgate.sibling_hold(repo, lambda folder: "WHY")
+    check(f"{odd} is named but not put into a command",
+          got == f"sibling project {odd}: WHY with --root set to that folder", got)
+with patch.object(dc_pushgate, "sibling_dirs", lambda top: ["my app_2.0/x-y"]):
+    got = dc_pushgate.sibling_hold(repo, lambda folder: "WHY")
+check("a normal name with a space keeps its command",
+      got == 'sibling project "my app_2.0/x-y": WHY with --root "my app_2.0/x-y"', got)
 records(web)
 records(plain, raw="{")
 rc, verdict = verdict_of()

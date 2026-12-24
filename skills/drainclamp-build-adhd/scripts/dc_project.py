@@ -240,10 +240,10 @@ def close_line(root: Path, data: dict, rows: list[dict], mid: str) -> str:
     the last open one under `final`. Saying so here spares a resumed agent the refused
     roadmap write (NOT-RUN) that would otherwise be its first sign of the gate.
     Blocking findings come first in every mode but off, as they do in the guard.
-    Before all of them, as there: a `record_hold`, in every mode, so no close is offered.
+    Before all of them, as there: a `check_hold`, in every mode, so no close is offered.
     """
-    import dc_verify  # deferred, as dc_review below
-    hold = dc_verify.record_hold(root)
+    import dc_review  # deferred: dc_review imports this module
+    hold = dc_review.check_hold(root)
     if hold:
         return f"do not close the milestone yet: {hold}"
     review = data.get("review") if isinstance(data.get("review"), dict) else {}
@@ -259,7 +259,6 @@ def close_line(root: Path, data: dict, rows: list[dict], mid: str) -> str:
                     f"dc_review.py status), then {CLOSE}")
     if mode != "milestone" and not (mode == "final" and last_open):
         return CLOSE
-    import dc_review  # deferred: dc_review imports this module
     try:
         name = dc_review.verdict(root, data, mid)[0]
     except DcError:

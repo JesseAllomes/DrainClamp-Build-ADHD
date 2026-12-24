@@ -417,7 +417,7 @@ py -3 -B tests/t_reuse.py      # when an earlier pass may stand in, and when it 
 py -3 -B skills/drainclamp-build-adhd/scripts/dc_selftest.py --only t_review   # the suites whose name matches
 ```
 
-44 test suites, no third-party runner. Fixtures are generated, never hand-edited:
+47 test suites, no third-party runner. Fixtures are generated, never hand-edited:
 `dc_selftest.py --materialise` writes Python, JavaScript, an unsupported extension, malformed
 source, paths with spaces, a Unicode filename, CRLF, a directory link, and a git repository with an
 untracked file. The git fixture commits with a pinned identity and timestamp, so the same tree hashes
