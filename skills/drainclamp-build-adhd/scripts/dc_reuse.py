@@ -47,6 +47,11 @@ REFUSED_PREFIXES = ("--junit", "--cov")
 PYTHON_NAME = re.compile(r"(?i)^(python(\d+(\.\d+)?)?|pypy3?)(\.exe)?$")
 PYTEST_NAME = re.compile(r"(?i)^(pytest|py\.test)(\.exe)?$")
 PYTHON_FLAGS = {"-B", "-u", "-E", "-I", "-s", "-O", "-OO", "-P"}
+# A rooted, home or drive path at the start of a word in a settings file; a lone regex escape is not.
+ROOTED = re.compile(r"~[\w.-]*[\\/]|/+[\w.$%~-]|\\\\[\w.$?]|\\[\w.$%-]+\\|\\\w[\w.$%-]|[A-Za-z]:[\\/]")
+# -c / --config-file picks a settings file that `_check_settings` never reads.
+CONFIG_FLAG = re.compile(r"-[qvxs]*c|--config-file(=|$)")
+ADDOPTS = re.compile(r"""(?m)^[ \t]*addopts[ \t]*[=:](.*(?:\n(?:[ \t]+|["'\]]).*)*)""")
 ONLY = "only pytest and the DrainClamp selftest can be reused"
 OUTSIDE = "points outside the repository"
 
@@ -131,6 +136,8 @@ def _check_args(args: list[str], cwd: Path, root: Path) -> None:
         flag = arg.split("=")[0]
         if flag in REFUSED or flag.startswith(REFUSED_PREFIXES):
             raise _Doubt(f"{flag} depends on an earlier run or writes files, so it runs")
+        if CONFIG_FLAG.match(arg):
+            raise _Doubt("-c picks a settings file that is not checked, so it runs")
         if arg.startswith("@"):
             raise _Doubt("arguments read from a file may point outside the repository")
         value = arg
@@ -157,6 +164,14 @@ def _check_settings(cwd: Path, root: Path, env: dict) -> None:
             text = path.read_text(encoding="utf-8", errors="replace")
             if "../" in text or "..\\" in text:
                 raise _Doubt(f"the pytest settings in {name} may point outside the repository")
+            # An ini file may write `key:value`; the key colon must not hide the path.
+            spaced = re.sub(r"(?m)^([ \t]*[\w.-]{2,}):(?!//)", r"\1 ", text)
+            for word in re.split(r"""[\s"'=,\[\]{}()<>;|]+""", spaced):
+                if ROOTED.match(word) and (word[0] == "~" or not _dcio.is_within(Path(word).resolve(), root)):
+                    raise _Doubt(f"the pytest settings in {name} may point outside the repository")
+            for value in ADDOPTS.findall(text):
+                if any(CONFIG_FLAG.match(w) for w in re.split(r"""[\s"',\[\]]+""", value)):
+                    raise _Doubt(f"{name} picks another settings file with -c, so it runs")
             for flag in re.findall(r"(?<![\w-])--[a-z][a-z-]*", text):
                 if flag in REFUSED or flag.startswith(REFUSED_PREFIXES):
                     raise _Doubt(f"{name} asks for {flag}, which writes files or reads an earlier run")
@@ -200,13 +215,30 @@ def _user_sites(env: dict) -> list[Path]:
     return sorted(p for p in found if p.is_dir())
 
 
+def _pyvenv(cfg: Path) -> dict:
+    return dict((k.strip().lower(), v.strip()) for k, _, v in
+                (line.partition("=") for line in cfg.read_text(encoding="utf-8").splitlines()))
+
+
+def _base_of(venv: Path, python: Path) -> list:
+    """A venv's settings and the interpreter behind it: on Windows its own python.exe is a
+    launcher, which stays as it is when that interpreter is upgraded in place."""
+    cfg = venv / "pyvenv.cfg"
+    pairs = _pyvenv(cfg)
+    home = Path(pairs.get("home", ""))
+    names = ("python.exe",) if os.name == "nt" else ("python3", "python")
+    for found in (pairs.get("executable"), *(home / n for n in (python.name, *names))):
+        if found and Path(found).is_absolute() and Path(found).is_file():
+            return [cfg.read_text(encoding="utf-8"), _identity(Path(found))]
+    raise _Doubt("cannot find the Python this venv is built on")
+
+
 def _installed(python: Path, env: dict) -> tuple[Path | None, list[Path], list[Path]]:
     """(the venv folder or None, folders that belong to this Python, its package folders)."""
     for folder in (python.parent, python.parent.parent):
         cfg = folder / "pyvenv.cfg"
         if cfg.is_file():
-            pairs = dict((k.strip().lower(), v.strip()) for k, _, v in
-                         (line.partition("=") for line in cfg.read_text(encoding="utf-8").splitlines()))
+            pairs = _pyvenv(cfg)
             owned, sites = [folder], _sites(folder)
             if not sites:
                 break
@@ -235,7 +267,11 @@ def _packages(owned: list[Path], sites: list[Path], root: Path) -> list:
 
     for site in sites:
         for name in sorted(os.listdir(site)):
-            entry, text = site / name, ""
+            entry, text, stamp = site / name, "", []
+            if name.endswith(".dist-info"):  # a reinstall of the same version writes these again
+                info = next((entry / f for f in ("RECORD", "METADATA") if (entry / f).is_file()),
+                            entry).stat()
+                stamp = [info.st_size, info.st_mtime_ns]
             if name.endswith((".pth", ".egg-link")) and entry.is_file():
                 text = entry.read_text(encoding="utf-8", errors="replace")
                 for line in text.splitlines():
@@ -254,7 +290,7 @@ def _packages(owned: list[Path], sites: list[Path], root: Path) -> list:
                         raise _Doubt(f"an editable install ({name}) {OUTSIDE}")
             elif not name.endswith((".dist-info", ".egg-info", ".egg")):
                 continue
-            found.append([str(site), name, text])
+            found.append([str(site), name, text, stamp])
     return found
 
 
@@ -331,7 +367,13 @@ def _files(root: Path, venv: Path | None) -> dict:
             raise _Doubt(f"a merge conflict is open: {rel}")
         gone = "D" in record.split(" ")[1] and not os.path.lexists(root / rel)
         changed.append([record, rel, "gone" if gone else digest(root / rel, rel)])
-    untracked = [[rel, digest(root / rel, rel)] for rel in status["untracked"] if not _cached(rel)]
+    def stamped(rel: str) -> list:
+        """Content, size and time, as for tracked files: a change put back still shows."""
+        found = digest(root / rel, rel)
+        info = os.lstat(root / rel)
+        return [rel, found, info.st_size, info.st_mtime_ns]
+
+    untracked = [stamped(rel) for rel in status["untracked"] if not _cached(rel)]
 
     ignored = []
     for rel in status["ignored"]:
@@ -343,7 +385,7 @@ def _files(root: Path, venv: Path | None) -> dict:
             raise _Doubt(f"an ignored folder that is not a known cache: {rel}")
         if len(ignored) >= MAX_IGNORED:
             raise _Doubt("too many ignored files to compare")
-        ignored.append([rel, digest(root / rel, rel)])
+        ignored.append(stamped(rel))
     return {"head": status["head"], "branch": status["branch"], "tracked": tracked,
             "changed": changed, "untracked": untracked, "ignored": ignored}
 
@@ -389,6 +431,7 @@ def key(argv: list[str], cwd: str | Path, root: str | Path,
         parts = {
             "v": 1, "argv": list(argv), "cwd": str(cwd), "root": str(root),
             "runner": _identity(runner), "python": _identity(python),
+            "base": _base_of(venv, python) if venv else None,
             "packages": _packages(owned, sites, root), "files": _files(root, venv),
             "above": _above(root),
             "env": _sha({k: v for k, v in env.items()

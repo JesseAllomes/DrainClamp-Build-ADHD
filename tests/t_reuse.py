@@ -30,12 +30,17 @@ def put(path, text):
     path.write_text(text, encoding="utf-8", newline="\n")
 
 
+BASE = tmp / "base-python"  # what the venvs say they are built on
+
+
 def fake_venv(folder):
     """A virtual environment as far as `key` looks: it is never started."""
     nt = os.name == "nt"
     python = folder / ("Scripts/python.exe" if nt else "bin/python")
     site = folder / ("Lib/site-packages" if nt else "lib/python3.12/site-packages")
-    put(folder / "pyvenv.cfg", "home = /nowhere\ninclude-system-site-packages = false\n")
+    home = BASE if nt else BASE / "bin"
+    put(home / ("python.exe" if nt else "python"), "#!/bin/sh\n")
+    put(folder / "pyvenv.cfg", f"home = {home}\ninclude-system-site-packages = false\n")
     put(python, "#!/bin/sh\n")
     python.chmod(0o755)
     (site / "demo-1.0.dist-info").mkdir(parents=True)
@@ -205,7 +210,7 @@ doubt("a .pth path outside the root", "outside", lambda: put(site / "x.pth", str
 doubt("an unknown ignored folder", "data/", lambda: put(repo / "data" / "a", "1"),
       lambda: shutil.rmtree(repo / "data"))
 limit, dc_reuse.MAX_IGNORED = dc_reuse.MAX_IGNORED, 1
-doubt("too many ignored files", "too many", lambda: put(repo / "a.log", "1"),
+doubt("too many ignored files", "too many ignored files to compare", lambda: put(repo / "a.log", "1"),
       lambda: (repo / "a.log").unlink())
 dc_reuse.MAX_IGNORED = limit
 doubt("assume-unchanged", "assume-unchanged",
@@ -252,6 +257,100 @@ check("the selftest has a key", bool(got), why)
 doubt("materialising fixtures", "--materialise", argv=[str(python), selftest, "--materialise"])
 shutil.rmtree(repo / "skills")
 
+# what only the size and time of a file can show: changed during a run, then put back
+for label, name, text in (("an untracked file", "new.py", "n\n"), ("an ignored file", ".env", "SECRET=aaa\n")):
+    put(repo / name, text)
+    misses(f"{label} written again with the same text", lambda: os.utime(repo / name, ns=(1, 1)), lambda: None)
+(repo / "new.py").unlink()
+misses("a tracked file deleted", lambda: (repo / "other.py").unlink(), lambda: git("checkout", "--", "other.py"))
+
+limit, dc_reuse.MAX_HASHED_BYTES = dc_reuse.MAX_HASHED_BYTES, 1
+doubt("too many bytes to compare", "too many changed or ignored files to compare")
+dc_reuse.MAX_HASHED_BYTES = limit
+
+blob = subprocess.run(GIT + ["rev-parse", "HEAD:app.py"], capture_output=True, text=True, timeout=60,
+                      check=True).stdout.strip()
+stages = f"0 {'0' * 40}\tapp.py\n" + "".join(f"100644 {blob} {n}\tapp.py\n" for n in (1, 2, 3))
+doubt("a merge conflict", "a merge conflict is open: app.py",
+      lambda: subprocess.run(GIT + ["update-index", "--index-info"], input=stages.encode(),
+                             capture_output=True, timeout=60, check=True),
+      lambda: git("reset", "-q", "--", "app.py"))
+
+
+def link_out():
+    put(repo / "link.py", "x\n")
+    git("add", "link.py")
+    (repo / "link.py").unlink()
+    os.symlink(tmp / "outer" / "elsewhere.py", repo / "link.py")  # no right to make links: fails here
+
+
+def unlink_out():
+    (repo / "link.py").unlink()
+    git("rm", "-q", "--cached", "link.py")
+
+
+doubt("a tracked link out of the repository", "a tracked link points outside the repository: link.py",
+      link_out, unlink_out)
+
+# settings that reach outside by a full path, or pick another settings file
+ini = repo / "pytest.ini"
+
+
+def settings(text):
+    return lambda: put(ini, "[pytest]\n" + text + "\n")
+
+
+for label, value in (("a POSIX path", "/srv/lib"), ("a drive path", "Q:\\lib"), ("a drive path, forward", "Q:/lib"),
+                     ("a network path", "\\\\host\\share"), ("a home path", "~/lib"),
+                     ("a quoted list", '["/srv/lib"]'), ("a one-part drive-rooted path", "\\lib")):
+    doubt(f"settings naming {label}", "outside", settings(f"pythonpath = {value}"), ini.unlink)
+
+for label, text in (("a path inside the repository", f"pythonpath = {(repo / 'sub').as_posix()}"),
+                    ("versions, addresses and patterns", "minversion = ~=7.0\n# https://example.invalid/a\n"
+                     "python_files = tests/*.py\nx = \\.pyc$ \\d \\w+\n    https://example.invalid/b"),
+                    ("long flags that start like --config", "addopts = -q --color=yes --co")):
+    put(ini, "[pytest]\n" + text + "\n")
+    got, why = key()
+    ini.unlink()
+    check(f"settings with {label} keep a key", bool(got), why)
+doubt("settings naming a path after a key colon", "outside", settings("pythonpath:/srv/lib"), ini.unlink)
+put(repo / "pyproject.toml", '[project.urls]\nHome = "https://example.invalid/a"\nurls = [\n"https://example.invalid/b",\n]\n')
+got, why = key()
+(repo / "pyproject.toml").unlink()
+check("web addresses in pyproject.toml keep a key", bool(got), why)
+for spelling in (["-c", "x.ini"], ["-cx.ini"], ["-qc", "x.ini"], ["--config-file", "x.ini"],
+                 ["--config-file=x.ini"]):
+    doubt(f"pytest {' '.join(spelling)}", "-c picks", argv=ARGV + spelling)
+    doubt(f"PYTEST_ADDOPTS {' '.join(spelling)}", "-c picks",
+          env={**ENV, "PYTEST_ADDOPTS": " ".join(spelling)})
+for text in ("addopts = -c x.ini", "addopts: -c x.ini", "addopts =\n    -q\n    --config-file=x.ini"):
+    doubt(f"settings {text!r}", "with -c", settings(text), ini.unlink)
+doubt("a TOML addopts list with -c", "with -c",
+      lambda: put(repo / "pyproject.toml", '[tool.pytest.ini_options]\naddopts = [\n"-c",\n"x.ini",\n]\n'),
+      (repo / "pyproject.toml").unlink)
+
+# installed code and the interpreter under the venv
+record = site / "demo-1.0.dist-info" / "RECORD"
+put(record, "demo.py,sha256=a,1\n")
+misses("the same version installed again", lambda: put(record, "demo.py,sha256=bb,12\n"), lambda: None)
+cfg = tmp / "venv" / "pyvenv.cfg"
+plain = cfg.read_text(encoding="utf-8")
+base_python = next(p for p in BASE.rglob("python*") if p.is_file())
+misses("a venv setting", lambda: put(cfg, plain + "version = 3.12.5\n"), lambda: put(cfg, plain))
+misses("the interpreter under the venv upgraded in place", lambda: put(base_python, "#!/bin/sh\n#\n"),
+       lambda: None)
+doubt("a venv on a Python that is gone", "built on", lambda: put(cfg, "home = /nowhere\n"),
+      lambda: put(cfg, plain))
+system = plain.replace("= false", "= true")
+doubt("system packages asked for, and none there", "installed packages", lambda: put(cfg, system),
+      lambda: put(cfg, plain))
+base_site = BASE / ("Lib/site-packages" if os.name == "nt" else "lib/python3.12/site-packages")
+base_site.mkdir(parents=True)
+put(cfg, system)
+misses("a package of the base Python, where the venv sees it",
+       lambda: (base_site / "extra-1.0.dist-info").mkdir(), lambda: None)
+put(cfg, plain)
+
 # 8. the store
 base = key()[0]
 store = Path(os.environ["DC_QUEUE_DIR"]) / "passes.json"
@@ -284,6 +383,18 @@ for torn in ('{"v": 1, "runs": {"', "[]", '{"v": 1, "runs": {"%s": 5}}' % base):
     check("a torn store means run", dc_reuse.lookup(base) is None and "unreadable" in dc_reuse.why_not(base),
           dc_reuse.why_not(base))
 check("and the next pass replaces it", dc_reuse.save(base, base) and bool(dc_reuse.lookup(base)))
+
+
+def unwritable(*args, **kwargs):
+    raise OSError("disk full")
+
+
+real_write, _dcio.atomic_write = _dcio.atomic_write, unwritable
+check("a pass that cannot be written says so and leaves the older one",
+      dc_reuse.save(base, base) is False and bool(dc_reuse.lookup(base)))
+check("a failure that cannot be written takes the older pass with it",
+      dc_reuse.save(base, base, passed=False) is False and not store.exists())
+_dcio.atomic_write = real_write
 del os.environ["DC_QUEUE_DIR"]
 os.environ["DRAINCLAMP_HOME"] = str(tmp / "home")
 dc_reuse.save(base, base)

@@ -21,6 +21,7 @@ os.environ["DC_QUEUE_DIR"] = tempfile.mkdtemp(prefix="dcqueue-")  # own queue an
 os.environ.pop("DC_SLOT", None)
 sys.path.insert(0, str(SCRIPTS))
 import _dcio  # noqa: E402
+import dc_review  # noqa: E402
 import dc_selftest  # noqa: E402
 import dc_verify  # noqa: E402
 
@@ -963,7 +964,8 @@ def refused(out, root, raw):
             and (root / ".agent" / dc_verify.RECORDS_NAME).read_bytes() == raw)
 
 
-bad = real_repo("damaged", [suite("fast"), custom], body=MARKED, **{"check.py": MARKED})
+bad = real_repo("damaged", [suite("fast"), custom], body=MARKED,
+                **{"check.py": MARKED, ".gitignore": "ran.txt\n"})
 target = bad / ".agent" / dc_verify.RECORDS_NAME
 with queue_dir():
     for label, raw in (("not JSON", b'{"tier:final": {"status": "not-run"'), ("a list", b"[]\n"),
@@ -1001,6 +1003,94 @@ with queue_dir():
     out = dc_run_record(broke, custom)
     check("a file damaged during a dc_run --record run: no pass is recorded or printed",
           refused(out, broke, b"{") and "recorded custom" not in out.stdout, out.stdout + out.stderr)
+
+# --- a check that never ran is not a failure, and is never forgotten -------------
+NOT_RUN_LINE = "NOT RUN: the "
+
+
+def held(root):
+    return dc_verify.record_hold(root)
+
+
+with queue_dir():
+    asks = real_repo("never-ran", [custom], **{"check.py": "print('ok')\n"})
+    out = verify(asks, "--tier", "milestone")
+    rec = saved(asks, "tier:milestone")
+    check("a check that needs approval is saved as not run, and holds",
+          out.returncode == 4 and rec["status"] == "not-run" and rec["tree"] is None
+          and held(asks).startswith(NOT_RUN_LINE), f"{out.returncode} {rec} {held(asks)}")
+    out = verify(asks, "--tier", "final")
+    check("a later run in which nothing ran does not lift the hold",
+          out.returncode == 4 and "milestone and final" in held(asks), held(asks))
+    made = dc_run_record(asks, custom, "--final")
+    out = verify(asks, "--tier", "final")
+    check("once approved, run and passed, nothing holds",
+          made.returncode == 0 and out.returncode == 0 and held(asks) == "",
+          made.stdout + out.stdout + held(asks))
+
+    red = suite(argv=[*SUITE, "bad"])
+    mixed = real_repo("mixed", [red, custom], "import sys\nraise SystemExit('bad' in sys.argv)\n",
+                      **{"check.py": "print('ok')\n"})
+    out = verify(mixed, "--tier", "milestone")
+    check("a failure beside a check that never ran holds",
+          out.returncode == 4 and held(mixed).startswith(NOT_RUN_LINE), out.stdout + held(mixed))
+    check("and still counts as failed on these files", dc_review.failed_tier(mixed) == "milestone",
+          str(saved(mixed, "tier:milestone")))
+
+    missing = real_repo("unsafe", [suite(argv=["pytest", "a;b"])])
+    out = verify(missing, "--tier", "milestone")
+    check("a refused command is not run, not failed",
+          saved(missing, "tier:milestone")["status"] == "not-run", out.stdout)
+
+records({"tier:milestone": {"status": "fail", "never_ran": True, "when": "2026-01-01T00:00:01+00:00"},
+         "tier:fast": {"status": "not-run", "when": "2026-01-01T00:00:00+00:00"}})
+check("a flagged fail holds its own tier, and lifts the weaker one's",
+      dc_verify.open_not_run(nr) == ["milestone"], str(dc_verify.open_not_run(nr)))
+
+idle = real_repo("idle", [], **{"ruff.toml": "", ".gitignore": ".agent/\n"})
+for step in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                           "commit", "-qm", "all", "--allow-empty"]):
+    subprocess.run(["git", *step], cwd=idle, capture_output=True, check=True)
+dc_verify.save_record(idle / ".agent", "tier:fast", "d", "not-run", "")
+out = verify(idle, "--tier", "fast")
+check("a run that only skipped does not lift a hold",
+      "no changed files" in out.stdout and held(idle).startswith(NOT_RUN_LINE), out.stdout + held(idle))
+
+# --- files that change while the checks run ------------------------------------
+MOVED = "files changed while the checks ran"
+EDITS = "import sys\nopen('data.txt', 'a').write('x')\nraise SystemExit('bad' in sys.argv)\n"
+with queue_dir():
+    for label, argv, code, status in (("a pass", SUITE, 6, "not-run"), ("a failure", [*SUITE, "bad"], 2, "fail")):
+        moving = real_repo("moving-" + status, [suite(argv=argv)], EDITS, **{"data.txt": ""})
+        out = verify(moving, "--tier", "milestone")
+        rec = saved(moving, "tier:milestone")
+        log = (moving / ".agent" / "verify.log").read_text(encoding="utf-8")
+        check(f"{label} over files that changed is not bound to the new tree",
+              out.returncode == code and MOVED in out.stdout and MOVED in log and "RESULT: PASS" not in out.stdout
+              and rec["status"] == status and rec["tree"] is None, f"{out.returncode} {out.stdout} {rec}")
+    out = verify(moving, "--tier", "milestone", "--fix")
+    check("--fix says nothing about changed files", out.returncode == 2 and MOVED not in out.stdout, out.stdout)
+    caching = real_repo("caching", [suite()], "import os\nos.makedirs('__pycache__', exist_ok=True)\n"
+                        "open('__pycache__/a.pyc', 'a').write('x')\n")
+    out = verify(caching, "--tier", "milestone")
+    check("what a run caches is not a change",
+          out.returncode == 0 and saved(caching, "tier:milestone")["status"] == "pass", out.stdout)
+
+# --- inside another queued run nothing is reused -------------------------------
+with queue_dir():
+    nest = real_repo("nested", [suite()])
+    verify(nest, "--tier", "milestone")
+    with patch.dict(os.environ, {"DC_SLOT": "outer"}):
+        out = verify(nest, "--tier", "milestone")
+    check("a run inside a queued run reuses no pass",
+          out.returncode == 0 and "reused" not in out.stdout, out.stdout + out.stderr)
+
+    # --- a command the queue cannot start --------------------------------------
+    with patch.object(dc_run, "execute",
+                      return_value=dc_run.Result("FAIL", None, 0.0, 0.0, 0, "it could not start")):
+        row = dc_verify.run_entry(suite(), nest, nest / ".agent", final=True, classic=False)
+    check("a check that could not be started is refused, not failed",
+          row["status"] == dc_verify.UNSAFE and row["detail"] == "it could not start", str(row))
 
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)

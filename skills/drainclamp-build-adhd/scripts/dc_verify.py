@@ -55,6 +55,8 @@ UNSAFE = "UNSAFE-COMMAND"
 APPROVAL = "APPROVAL-REQUIRED"
 TIMEOUT = "TIMEOUT"
 NOT_RUN = dc_run.NOT_RUN  # never got its turn in the queue: neither a pass nor a fail
+# Nothing was started for these, so the check neither passed nor failed.
+NEVER_RAN = {NOT_RUN, APPROVAL, UNSAFE, MISSING_REQUIRED}
 
 EXIT_CODE = "exit-code"
 NON_EMPTY_STDOUT = "non-empty-stdout"
@@ -230,7 +232,7 @@ def changed_files(root: Path, base: str | None) -> tuple[list[str], str]:
     return sorted(found), "working tree"
 
 
-def tree_fingerprint(root: Path) -> str | None:
+def _tree_parts(root: Path) -> dict | None:
     """HEAD plus the content of every changed file, outside `.agent/`.
 
     A host-approved record vouches for the tree it ran against, not only the
@@ -252,8 +254,26 @@ def tree_fingerprint(root: Path) -> str | None:
             parts["files"][rel] = hashlib.sha256((root / rel).read_bytes()).hexdigest()
         except OSError:
             parts["files"][rel] = "gone"
+    return parts
+
+
+def _digest_tree(parts: dict | None) -> str | None:
+    if parts is None:
+        return None
     canonical = json.dumps(parts, sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def tree_fingerprint(root: Path) -> str | None:
+    return _digest_tree(_tree_parts(root))
+
+
+def _tree_moved(before: dict | None, after: dict | None) -> bool:
+    """Whether a file changed between the two looks; what a run caches does not count."""
+    def seen(parts):
+        return parts and {**parts, "files": {k: v for k, v in parts["files"].items()
+                                             if not dc_reuse._cached(k)}}
+    return seen(before) != seen(after)
 
 
 # --------------------------------------------------------------------------
@@ -484,7 +504,8 @@ def open_not_run(root: Path) -> list[str]:
 def _open_tiers(records: dict) -> list[str]:
     found = {t: records[TIER_RECORD_PREFIX + t] for t in TIER_ORDER
              if isinstance(records.get(TIER_RECORD_PREFIX + t), dict)}
-    return [t for t, rec in found.items() if rec.get("status") == "not-run" and not any(
+    return [t for t, rec in found.items()
+            if (rec.get("status") == "not-run" or rec.get("never_ran")) and not any(
         TIER_ORDER[other] >= TIER_ORDER[t] and late.get("status") in ("pass", "fail")
         and str(late.get("when", "")) > str(rec.get("when", ""))
         for other, late in found.items())]
@@ -613,7 +634,7 @@ def log_failure(path: Path) -> str:
 
 def save_record(agent: Path, entry_id: str, digest: str, status: str,
                 log: str | None, tree: str | None = None, fail: str = "",
-                final: bool = False) -> None:
+                final: bool = False, never_ran: bool = False) -> None:
     with _dcio.FileLock(agent):
         refuse_damaged(agent, "Nothing was recorded.")
         records = load_records(agent)
@@ -625,6 +646,7 @@ def save_record(agent: Path, entry_id: str, digest: str, status: str,
             "log": log or "",
             **({"fail": fail} if fail else {}),
             **({"final": True} if final else {}),
+            **({"never_ran": True} if never_ran else {}),
         }
         # Every record, so that paths stored by older releases go too.
         records = {k: clean_record(agent.parent, r) for k, r in records.items()}
@@ -776,7 +798,9 @@ def run_queued(argv: list[str], run_argv: list[str], root: Path, cwd: str, rule:
     """
     workdir = _dcio.resolve_cwd(cwd, root)
     before = dc_reuse.key(argv, workdir, root)[0]
-    when = None if final or fix else dc_reuse.lookup(before)
+    # Inside another queued run the caller may be a final check, so nothing is reused.
+    nested = os.environ.get(dc_run.SLOT_ENV)
+    when = None if final or fix or nested else dc_reuse.lookup(before)
     if when:
         return {"status": PASS, "detail": f"reused from {when}", "output": ""}
     result = dc_run.execute(run_argv, workdir, timeout=timeout,
@@ -1223,6 +1247,8 @@ def main() -> int:
     refuse_damaged(agent, "Nothing was run.")
     classic = dc_run.settings()["classic"]  # before anything of the queue is touched
     final = args.tier == "final"
+    records_tier = not args.fix and args.base is None
+    before = _tree_parts(root) if records_tier else None
     rows: list[dict] = []
     for entry in entries:
         if idle and source == "discovery":
@@ -1235,7 +1261,15 @@ def main() -> int:
         if args.fix and rows[-1]["status"] in (FAIL, TIMEOUT, NOT_RUN):
             break
 
+    after = _tree_parts(root)
+    tree = _digest_tree(after)
     refuse_damaged(agent, "No result was recorded.")  # damaged while the checks ran: print no pass
+    # A run over files that moved is not a pass: a row says so, before anything prints a verdict.
+    moved = records_tier and any(row["status"] != SKIP for row in rows) and _tree_moved(before, after)
+    if moved:  # first, so that no row limit hides why
+        rows.insert(0, {"id": "tree", "argv": [], "cwd": ".", "tier": args.tier, "status": NOT_RUN,
+                        "duration": 0.0, "detail": "files changed while the checks ran; "
+                                                   f"run dc_verify.py --tier {args.tier} again"})
     write_log(agent, args.tier, rows, changed, source, notes)
     emit(args.tier, rows, changed, origin, source, notes)
     cost = ran_line(rows)  # outside emit: its line caps would drop these two
@@ -1246,7 +1280,7 @@ def main() -> int:
         print(advice)
     if any(row["status"] == APPROVAL for row in rows):
         print_approval(rows, final and not classic)
-    for line in update_streaks(agent, rows, tree_fingerprint(root)):
+    for line in update_streaks(agent, rows, tree):
         print(line)
     rc = exit_code_for(rows)
     if args.fix:
@@ -1257,11 +1291,15 @@ def main() -> int:
         spent = [row["id"] for row in rows if row.get("spend")]
         if spent:
             spend_final(agent, spent)
-    if args.base is None:
-        not_run = rc == _dcio.EXIT_NO_CHECKS and NOT_RUN in statuses
-        save_record(agent, TIER_RECORD_PREFIX + args.tier, verify_digest(root),
-                    "pass" if rc == _dcio.EXIT_OK else "not-run" if not_run else "fail",
-                    "verify.log", None if not_run else tree_fingerprint(root))
+    # A run that only skipped says nothing about the tree, and leaves the last record be.
+    if args.base is None and not statuses <= {SKIP}:
+        never_ran = bool(statuses & NEVER_RAN)
+        failed = bool(statuses - NEVER_RAN - {PASS, SKIP})
+        status = "pass" if rc == _dcio.EXIT_OK else \
+            "not-run" if never_ran and not failed else "fail"
+        save_record(agent, TIER_RECORD_PREFIX + args.tier, verify_digest(root), status,
+                    "verify.log", None if moved or status == "not-run" else tree,
+                    never_ran=never_ran and status == "fail")
     return rc
 
 
