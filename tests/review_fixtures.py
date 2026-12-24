@@ -244,3 +244,44 @@ def transcript(name, agent_type, *messages, folder=None, usage=None):
     (folder / f"agent-{name}.meta.json").write_text(
         json.dumps({"agentType": f"drainclamp-build-adhd:{agent_type}"}), encoding="utf-8")
     return path
+
+
+def on_branch(name):
+    """a.py changed in a commit on a branch ahead of main."""
+    root = fresh_repo(name)
+    git(root, "checkout", "-q", "-b", "work")
+    put(root, "a.py", A_PY + "# one\n")
+    commit(root)
+    return root
+
+
+def verify(root, *args):
+    p = subprocess.run([sys.executable, "-B", str(SCRIPTS / "dc_verify.py"), "--root", str(root),
+                        "--allow-no-state", *args], capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr
+
+
+ENTRY = {"id": "own", "argv": ["python", "check.py"], "cwd": ".", "tier": "milestone"}
+
+
+def record(root, status):
+    digest = dc_verify.digest_for(ENTRY["argv"], ".")
+    return verify(root, "--record", "own", "--digest", digest, "--status", status)
+
+
+def failing(name, sub="", crlf=False):
+    """A project with an uncommitted file and a real recorded milestone fail on it."""
+    root = make_repo(name, sub)
+    block = root / ".agent" / "verify.json"
+    block.write_text(json.dumps([ENTRY]), encoding="utf-8")
+    st(root, "--set", "VERIFY", "--file", str(block))
+    if crlf:
+        git(root, "config", "core.autocrlf", "true")
+    (root / "n.py").write_bytes(b"N = 1\r\n" if crlf else b"N = 1\n")
+    record(root, "fail")
+    verify(root, "--tier", "milestone")
+    return root
+
+
+def closes(root):
+    return set_roadmap(root, "done")

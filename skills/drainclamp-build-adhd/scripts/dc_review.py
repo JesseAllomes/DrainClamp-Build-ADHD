@@ -2824,6 +2824,8 @@ def main() -> int:
                 return _dcio.EXIT_NO_CHECKS
             gate3 = f"skipped: {_clip(args.no_gate3, 120)}"
         files = _changed(root, args.base)
+        if args.base:  # --base compares commits only: what is not committed yet is this round's too
+            files = sorted(set(files) | set(_changed(root)))
         changed = len(_counted(root, files)[0])
         own = [r for r in rv["rounds"] if r.get("milestone") == ms["id"]
                and r.get("finished") and not r.get("aborted")]

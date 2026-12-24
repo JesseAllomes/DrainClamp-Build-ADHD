@@ -162,6 +162,12 @@ code, out = review(u)
 check("with no main and a clean tree a plain round is not run", code != 0 and "no changed files" in out, out)
 review(u, "--base", start)
 passed("with no main a --base round passes", u)
+# --base names where committed work starts: uncommitted and untracked files still belong
+put(u, "a.py", A_PY + "# one\n# two\n")
+put(u, "n.py", "N = 1\n")
+code, out = review(u, "--base", "HEAD")
+check("a --base round takes the uncommitted and untracked files",
+      code == 0 and added(u, "# two") and added(u, "N = 1"), out)
 
 
 # a skip is no review: with --base it answers for nothing an earlier round could not tell
