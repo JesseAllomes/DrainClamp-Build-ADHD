@@ -18,19 +18,39 @@ import dc_verify  # noqa: E402
 
 
 # -- dc_verify writes the tier record Gate 6 reads ------------------------------------------------
-ver = make_repo("verify")
-blk = tmp / "verify.json"
-blk.write_text(json.dumps([{"id": "ok", "argv": [sys.executable, "-c", "pass"], "cwd": ".",
-                            "tier": "milestone", "timeout_s": 60}]), encoding="utf-8")
-st(ver, "--set", "VERIFY", "--file", str(blk))
-p = subprocess.run([sys.executable, "-B", str(SCRIPTS / "dc_verify.py"), "--root", str(ver),
-                    "--tier", "milestone"], capture_output=True, text=True)
-rec = dc_verify.load_records(ver / ".agent").get("tier:milestone") or {}
+os.environ["DC_QUEUE_DIR"] = tempfile.mkdtemp(prefix="dcqueue-")  # own queue and passes
+
+
+def verified(name, argv, **files):
+    """A repository whose milestone tier dc_verify just ran: (root, exit code and output, its record)."""
+    root = make_repo(name)
+    for rel, text in files.items():
+        (root / rel).write_text(text, encoding="utf-8")
+    blk = tmp / f"{name}.json"
+    blk.write_text(json.dumps([{"id": "ok", "argv": argv, "cwd": ".", "tier": "milestone", "timeout_s": 60}]),
+                   encoding="utf-8")
+    st(root, "--set", "VERIFY", "--file", str(blk))
+    p = subprocess.run([sys.executable, "-B", str(SCRIPTS / "dc_verify.py"), "--root", str(root),
+                        "--tier", "milestone"], capture_output=True, text=True)
+    return root, (p.returncode, p.stdout + p.stderr), dc_verify.load_records(root / ".agent").get("tier:milestone") or {}
+
+
+ver, ran, rec = verified("verify", [sys.executable, "-m", "pytest"], **{"pytest.py": "print('1 passed')\n"})
 check("dc_verify records the tier outcome and tree",
-      rec.get("tree") == dc_verify.tree_fingerprint(ver) and rec.get("status") in ("pass", "fail"),
-      f"rc={p.returncode} rec={rec}")
-if p.returncode == 0:
-    check("a passing tier record satisfies Gate 6's Gate 3 check", dc_review.gate3_status(ver) is not None)
+      ran[0] == 0 and rec.get("status") == "pass" and rec.get("tree")
+      and rec["tree"] == dc_verify.tree_fingerprint(ver), f"{ran} rec={rec}")
+check("a passing tier record satisfies Gate 6's Gate 3 check", dc_review.gate3_status(ver) is not None)
+
+# A check that waits for approval never ran: no pass, no tree, and the milestone stays open.
+asks, ran, rec = verified("asks", [sys.executable, "-c", "pass"])
+check("a check that needs approval is recorded as not run, with no tree",
+      ran[0] == 4 and rec.get("status") == "not-run" and rec.get("tree", "") is None, f"{ran} rec={rec}")
+vouched, why = dc_review.tier_record(asks)
+check("it does not satisfy Gate 6's Gate 3 check, and says why",
+      dc_review.gate3_status(asks) is None and vouched is None
+      and why.startswith("NOT RUN: the milestone check"), why)
+rc, out = set_roadmap(asks, "done")
+check("it holds the milestone open", rc != 0 and "NOT RUN: the milestone check" in out, out)
 
 
 # -- replies read straight from a Claude Code subagent transcript (t2) ------------------------------

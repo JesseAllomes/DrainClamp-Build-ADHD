@@ -318,8 +318,8 @@ put(repo / "pyproject.toml", '[project.urls]\nHome = "https://example.invalid/a"
 got, why = key()
 (repo / "pyproject.toml").unlink()
 check("web addresses in pyproject.toml keep a key", bool(got), why)
-for spelling in (["-c", "x.ini"], ["-cx.ini"], ["-qc", "x.ini"], ["--config-file", "x.ini"],
-                 ["--config-file=x.ini"]):
+for spelling in (["-c", "x.ini"], ["-cx.ini"], ["-qc", "x.ini"], ["-lc", "x.ini"], ["-dc", "x.ini"],
+                 ["--config-file", "x.ini"], ["--config-file=x.ini"]):
     doubt(f"pytest {' '.join(spelling)}", "-c picks", argv=ARGV + spelling)
     doubt(f"PYTEST_ADDOPTS {' '.join(spelling)}", "-c picks",
           env={**ENV, "PYTEST_ADDOPTS": " ".join(spelling)})

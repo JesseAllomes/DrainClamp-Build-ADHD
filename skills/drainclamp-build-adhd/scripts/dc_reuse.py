@@ -50,7 +50,7 @@ PYTHON_FLAGS = {"-B", "-u", "-E", "-I", "-s", "-O", "-OO", "-P"}
 # A rooted, home or drive path at the start of a word in a settings file; a lone regex escape is not.
 ROOTED = re.compile(r"~[\w.-]*[\\/]|/+[\w.$%~-]|\\\\[\w.$?]|\\[\w.$%-]+\\|\\\w[\w.$%-]|[A-Za-z]:[\\/]")
 # -c / --config-file picks a settings file that `_check_settings` never reads.
-CONFIG_FLAG = re.compile(r"-[qvxs]*c|--config-file(=|$)")
+CONFIG_FLAG = re.compile(r"-[qvxslhVdf]*c|--config-file(=|$)")
 ADDOPTS = re.compile(r"""(?m)^[ \t]*addopts[ \t]*[=:](.*(?:\n(?:[ \t]+|["'\]]).*)*)""")
 ONLY = "only pytest and the DrainClamp selftest can be reused"
 OUTSIDE = "points outside the repository"
