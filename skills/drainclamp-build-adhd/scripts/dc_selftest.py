@@ -634,16 +634,20 @@ def version_changed(root: Path) -> bool:
     return there and _dcio._git(root, "diff", "--quiet", ref, "--", name)[0] != 0
 
 
+def full_run_key(root: Path) -> tuple:
+    """(the env of a queued run, a function that keys the full run now)."""
+    script = str(root / dc_reuse.SELFTEST)
+    env = {**os.environ, CHILD_ENV: "1", "PYTHONIOENCODING": "utf-8"}
+    return env, lambda: dc_reuse.key([sys.executable, "-B", script], root, root, env)[0]
+
+
 def run_queued(tests: Path, args: argparse.Namespace) -> int:
     """Run this script again as one `dc_run` command, which runs the suites."""
     root = tests.parent
     script = str(root / dc_reuse.SELFTEST)
     argv = [sys.executable, "-B", script, *sys.argv[1:]]
-    env = {**os.environ, CHILD_ENV: "1", "PYTHONIOENCODING": "utf-8"}
     # One key for the full run, whatever the flags: a failure of a part ends its pass too.
-    def key() -> str | None:
-        return dc_reuse.key([sys.executable, "-B", script], root, root, env)[0]
-
+    env, key = full_run_key(root)
     full = not (args.only or args.fix or args.keep)
     before = key()
     # Inside another queued run the caller may be a final check, so nothing is reused.
@@ -724,7 +728,12 @@ def main() -> int:
     if dc_run.settings()["classic"]:  # read before anything of the queue is touched
         if args.fix:
             print("--fix is off in classic mode")
-        return run_matrix(tests, args, queued=False)
+        _env, key = full_run_key(tests.parent)
+        before = key()
+        code = run_matrix(tests, args, queued=False)
+        if code not in (_dcio.EXIT_OK, _dcio.EXIT_NO_CHECKS):  # an older pass must not survive
+            dc_reuse.save(key(), before, passed=False)
+        return code
     if os.environ.get(CHILD_ENV):
         return run_matrix(tests, args, queued=True)
     return run_queued(tests, args)

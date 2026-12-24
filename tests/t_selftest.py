@@ -577,6 +577,22 @@ code2, text2 = selftest(repo, env)
 check("--fix saves no pass", code == 0 and code2 == 0 and "reused" not in text2 and runs(out) == fixed + 1,
       f"rc={code},{code2} {flat(text2)}")
 
+# a failure in classic mode ends the pass saved before it
+code, text = selftest(repo, env)
+check("a pass is there to reuse before classic is switched on", code == 0 and "reused" in text,
+      f"rc={code} {flat(text)}")
+(queue / "run.json").write_text('{"classic": true}', encoding="utf-8")
+(out / "fail-t_b").write_text("x")
+code, text = selftest(repo, env)
+check("a classic run fails as before", code == 2 and "FAIL  t_b" in text and "DCRUN" not in text,
+      f"rc={code} {flat(text)}")
+(out / "fail-t_b").unlink()
+(queue / "run.json").write_text('{"floor_gb": 0}', encoding="utf-8")
+before = runs(out)
+code, text = selftest(repo, env)
+check("a classic failure ends the earlier pass",
+      code == 0 and "reused" not in text and runs(out) == before + 1, f"rc={code} {flat(text)}")
+
 # Never got its turn: this process holds the only place, so nothing is started.
 repo, out, queue, env = checkout(t_a="")
 (queue / "queue").mkdir()

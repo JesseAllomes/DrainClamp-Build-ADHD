@@ -77,7 +77,7 @@ def _getenv(env: dict, name: str) -> str:
     return next((v for k, v in env.items() if k.upper() == name), "")
 
 
-def _resolve(executable: str, cwd: Path, env: dict) -> Path:
+def _resolve(executable: str, cwd: Path, env: dict, what: str = "the runner") -> Path:
     """The file that would be started; links are kept, since a venv is found by its own path."""
     if "/" in executable or "\\" in executable:
         found = cwd / executable
@@ -87,10 +87,10 @@ def _resolve(executable: str, cwd: Path, env: dict) -> Path:
         search = [str(cwd / p.strip('"')) for p in _getenv(env, "PATH").split(os.pathsep) if p]
         hit = _dcio.which(executable, os.pathsep.join(search))
         if not hit:
-            raise _Doubt("the runner was not found")
+            raise _Doubt(f"{what} was not found")
         found = Path(hit)
     if not found.is_file():
-        raise _Doubt("the runner was not found")
+        raise _Doubt(f"{what} was not found")
     return Path(os.path.abspath(found))
 
 
@@ -129,7 +129,8 @@ def _command(argv: list[str], cwd: Path, root: Path, env: dict) -> tuple[Path, P
     runner = _resolve(argv[0], cwd, env)
     if rest[:2] == ["-m", "pytest"]:
         return runner, runner, rest[2:]
-    if rest and (cwd / rest[0]).resolve() == root / SELFTEST and (root / SELFTEST).is_file():
+    if rest and not rest[0].startswith("-") and (cwd / rest[0]).resolve() == root / SELFTEST \
+            and (root / SELFTEST).is_file():
         for arg in rest[1:]:
             if arg.split("=")[0] in ("--materialise", "--dest", "--keep"):
                 raise _Doubt(f"the selftest with {arg.split('=')[0]} writes files, so it runs")
@@ -444,6 +445,7 @@ def key(argv: list[str], cwd: str | Path, root: str | Path,
             "v": 1, "argv": list(argv), "cwd": str(cwd), "root": str(root),
             "runner": _identity(runner), "python": _identity(python),
             "base": _base_of(venv, python) if venv else None,
+            "git": _identity(_resolve("git", cwd, env, "git")),  # the suites run it
             "packages": _packages(owned, sites, root), "files": _files(root, venv),
             "above": _above(root),
             "env": _sha({k: v for k, v in env.items()
@@ -475,7 +477,7 @@ def _read() -> dict | None:
         runs = json.loads(text)["runs"]
         if all(isinstance(r["at"], (int, float)) and isinstance(r["ok"], bool) for r in runs.values()):
             return dict(runs)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         pass
     return None
 

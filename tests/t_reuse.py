@@ -267,6 +267,8 @@ selftest = "skills/drainclamp-build-adhd/scripts/dc_selftest.py"
 put(repo / selftest, "pass\n")
 got, why = key(argv=[str(python), "-B", selftest, "--only", "x", "--jobs", "1"])
 check("the selftest has a key", bool(got), why)
+doubt("an option that only looks like the selftest's path", "only pytest",
+      argv=[str(python), "-mpytest/../" + selftest])
 doubt("materialising fixtures", "--materialise", argv=[str(python), selftest, "--materialise"])
 
 # as shipped no pytest command has a key, wherever its settings are; the selftest keeps its own
@@ -282,6 +284,50 @@ doubt("as shipped, a variable does not switch it on", "not reused in this versio
       env={**ENV, "PYTEST_REUSE": "1", "PYTEST_ADDOPTS": "sub"})
 got, why = key(argv=[str(python), "-B", selftest])
 check("as shipped, the selftest has a key", bool(got), why)
+mine = [str(python), "-B", selftest]
+for name in ("PYTHONHOME", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+    doubt(f"{name} in the environment", f"{name} is set", argv=mine, env={**ENV, name: "x"})
+
+
+def broken(root):
+    raise RuntimeError("secret-value")
+
+
+real_above, dc_reuse._above = dc_reuse._above, broken
+why = doubt("an unexpected error", "could not compare this run with an earlier one (RuntimeError)",
+            argv=mine)
+dc_reuse._above = real_above
+check("and its own text is not passed on", "secret-value" not in why, why)
+doubt("a settings file that asks for an earlier run", "pytest.ini asks for --lf",
+      lambda: put(repo / "pytest.ini", "[pytest]\naddopts = --lf\n"), (repo / "pytest.ini").unlink,
+      argv=mine)
+doubt("PYTEST_ADDOPTS reading a file of arguments", "arguments read from a file", argv=mine,
+      env={**ENV, "PYTEST_ADDOPTS": "@args.txt"})
+
+
+def folder_in_place():
+    (repo / "other.py").unlink()
+    (repo / "other.py").mkdir()
+
+
+def file_again():
+    (repo / "other.py").rmdir()
+    git("checkout", "--", "other.py")
+
+
+doubt("a tracked file replaced by a folder", "a tracked path is not a regular file", folder_in_place,
+      file_again, argv=mine)
+
+# git is found on the run's PATH; the files are still read with the real one
+tools = tmp / "tools"
+stand_in = tools / ("git.exe" if os.name == "nt" else "git")
+put(stand_in, "#!/bin/sh\n")
+stand_in.chmod(0o755)
+swapped = {**ENV, "PATH": str(tools)}
+misses("another git program in the same place", lambda: put(stand_in, "#!/bin/sh\n#\n"), lambda: None,
+       argv=mine, env=swapped)
+(tmp / "no-tools").mkdir()
+why = doubt("no git on the PATH", "git was not found", argv=mine, env={**ENV, "PATH": str(tmp / "no-tools")})
 dc_reuse.PYTEST_REUSE = True
 (repo / "sub" / "pytest.ini").unlink()
 launcher.unlink()
@@ -422,6 +468,11 @@ for torn in ('{"v": 1, "runs": {"', "[]", '{"v": 1, "runs": {"%s": 5}}' % base):
     check("a torn store means run", dc_reuse.lookup(base) is None and "unreadable" in dc_reuse.why_not(base),
           dc_reuse.why_not(base))
 check("and the next pass replaces it", dc_reuse.save(base, base) and bool(dc_reuse.lookup(base)))
+store.write_text("[" * 100000, encoding="utf-8")
+check("a store nested too deeply is unreadable, not a crash",
+      dc_reuse.lookup(base) is None and "the store of passes is unreadable" in dc_reuse.why_not(base),
+      dc_reuse.why_not(base))
+check("and a pass still replaces it", dc_reuse.save(base, base) and bool(dc_reuse.lookup(base)))
 
 
 def unwritable(*args, **kwargs):
