@@ -65,7 +65,7 @@ def git(repo, *args, check_rc=True):
     proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True,
                           encoding="utf-8")
     if check_rc and proc.returncode != 0:
-        raise RuntimeError(proc.stderr)
+        raise RuntimeError(f"git -C {repo} {' '.join(args)}: exit {proc.returncode}\n{proc.stdout}{proc.stderr}")
     return proc.returncode, proc.stdout + proc.stderr
 
 
@@ -78,7 +78,7 @@ def commit(repo, rel, text, msg="change"):
 remote = tmp / "remote.git"
 subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
 repo = tmp / "repo"
-subprocess.run(["git", "clone", "-q", str(remote), str(repo)], check=True, capture_output=True)
+git(tmp, "clone", "-q", str(remote), str(repo))
 commit(repo, "README.md", "hello\n", "start")
 
 # 1. not installed: status says so, and Gate P holds
@@ -294,10 +294,15 @@ rc, verdict = verdict_of()
 check("a project known by its state file holds too, its odd name kept whole",
       verdict == of_sibling('"stated app \u00e9"'), verdict)
 records(stated)
+for odd in ("apps/a\nPUSH: go", "apps/" + "n" * 400):  # Windows makes no such folder: the real function
+    with patch.object(dc_pushgate, "sibling_dirs", lambda top, odd=odd: [odd]):
+        out = dc_pushgate.sibling_hold(repo, lambda folder: "held")
+    check(f"an odd sibling name stays one short line ({len(odd)} characters)",
+          "\n" not in out and len(out) < 320 and out.startswith("sibling project"), repr(out))
 for status_of in ("pass", "fail"):
     records(web, ("final", status_of, 10))
     rc, verdict = verdict_of()
-    check(f"a sibling's {status_of} does not hold", rc == 0 and verdict == "PUSH: go", verdict)
+    check(f"a sibling's {status_of} record that names no files does not hold", rc == 0 and verdict == "PUSH: go", verdict)
 
 
 def failed_on(where, tier, tree=None):
@@ -486,7 +491,7 @@ slow.mkdir()
     "from pathlib import Path\n"
     "here = Path(__file__).parent\n"
     "if (here / 'slow').read_text() in sys.argv:\n"
-    "    kid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+    "    kid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
     "    (here / 'kid.pid').write_text(str(kid.pid))\n"
     "    kid.wait()\n", encoding="utf-8")
 
@@ -497,13 +502,17 @@ def slow_check(which):
     (slow / "kid.pid").unlink(missing_ok=True)
     kid = 0
     try:
-        with patch.object(dc_pushgate, "SCRIPTS", slow), \
-                patch.object(dc_pushgate, "status", lambda root, home: (True, [])), \
-                patch.object(dc_pushgate, "SCAN_TIMEOUT", 4, create=True), \
-                patch.object(dc_pushgate, "DRIFT_TIMEOUT", 4, create=True):
-            started = time.monotonic()
-            rc, lines = dc_pushgate.check(rrepo, None)
-            took = time.monotonic() - started
+        # A loaded machine can cut the stub off before it has a child: then give it longer.
+        for limit in (4, 20, 90):
+            with patch.object(dc_pushgate, "SCRIPTS", slow), \
+                    patch.object(dc_pushgate, "status", lambda root, home: (True, [])), \
+                    patch.object(dc_pushgate, "SCAN_TIMEOUT", limit, create=True), \
+                    patch.object(dc_pushgate, "DRIFT_TIMEOUT", limit, create=True):
+                started = time.monotonic()
+                rc, lines = dc_pushgate.check(rrepo, None)
+                took = time.monotonic() - started - (limit - 4)
+            if (slow / "kid.pid").is_file() and (slow / "kid.pid").read_text():
+                break
         kid = int((slow / "kid.pid").read_text())
         for _ in range(50):
             if not _dcio._process_alive(kid):

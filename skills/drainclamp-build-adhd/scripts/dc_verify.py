@@ -268,6 +268,75 @@ def tree_fingerprint(root: Path) -> str | None:
     return _digest_tree(_tree_parts(root))
 
 
+def _object_ids(root: Path, rels: list[str]) -> list[str] | None:
+    """Git object ids of the working files through git's clean filters, in order; None on failure."""
+    prefix = _dcio.git_prefix(root)
+    # hash-object reads stdin paths from the repository top, whatever folder it starts in.
+    top = root.resolve()
+    for _ in range(prefix.count("/")):
+        top = top.parent
+    try:
+        done = subprocess.run(["git", "-c", "core.safecrlf=false", "hash-object", "--stdin-paths"],
+                              cwd=str(top), capture_output=True,
+                              input="".join(f"{prefix}{p}\n" for p in rels).encode("utf-8"), timeout=60)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    ids = done.stdout.decode("ascii", errors="replace").split()
+    return ids if done.returncode == 0 and len(ids) == len(rels) else None
+
+
+def content_fingerprint(root: Path) -> str | None:
+    """The content of every tracked and new unignored file outside `.agent/`, as git would
+    store it: the same before and after a commit of it. Only a fail is matched on this; a
+    pass needs `tree_fingerprint`. None when git cannot say.
+    """
+    listed = git_lines(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ".")
+    if listed is None:
+        return None
+    files: dict = {}
+    plain: list[str] = []
+    try:
+        for rel in sorted({name.rstrip("/") for name in listed if name}):
+            if rel.split("/")[0] == _dcio.AGENT_DIR_NAME or dc_reuse._cached(rel):
+                continue
+            path = root / rel
+            if path.is_symlink():
+                files[rel] = "link " + os.readlink(path)
+            elif path.is_dir():  # a repository inside this one: its commit is its content
+                files[rel] = git_lines(path, "rev-parse", "HEAD") if (path / ".git").exists() else None
+            elif not path.is_file():
+                continue  # deleted, committed or not
+            elif "\n" in rel or rel.startswith('"'):  # git would not read the name from a list
+                files[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+            else:
+                plain.append(rel)
+    except OSError:
+        return None
+    ids = _object_ids(root, plain) if plain else []
+    if ids is None:
+        return None
+    files.update(zip(plain, ids))
+    return _digest_tree({"prefix": _dcio.git_prefix(root), "files": files})
+
+
+def fail_stands(root: Path, rec: dict, tree: str | None, content=None) -> str:
+    """Whether this fail record still counts: "" no, "same" it was on these files,
+    "unknown" git cannot say (now, or when it was saved), which holds too."""
+    if rec.get("unknown"):
+        return "unknown"
+    was, stored = rec.get("tree"), rec.get("content")
+    if not was and not stored:
+        return ""  # the files moved while it ran, or no check ran: it names no files
+    if tree is None:
+        return "unknown"
+    if was == tree:
+        return "same"
+    if not stored:
+        return ""
+    now = content() if content else content_fingerprint(root)
+    return "unknown" if now is None else "same" if now == stored else ""
+
+
 def _tree_moved(before: dict | None, after: dict | None) -> bool:
     """Whether a file changed between the two looks; what a run caches does not count."""
     def seen(parts):
@@ -634,7 +703,8 @@ def log_failure(path: Path) -> str:
 
 def save_record(agent: Path, entry_id: str, digest: str, status: str,
                 log: str | None, tree: str | None = None, fail: str = "",
-                final: bool = False, never_ran: bool = False) -> None:
+                final: bool = False, never_ran: bool = False,
+                content: str | None = None, unknown: bool = False) -> None:
     with _dcio.FileLock(agent):
         refuse_damaged(agent, "Nothing was recorded.")
         records = load_records(agent)
@@ -647,6 +717,8 @@ def save_record(agent: Path, entry_id: str, digest: str, status: str,
             **({"fail": fail} if fail else {}),
             **({"final": True} if final else {}),
             **({"never_ran": True} if never_ran else {}),
+            **({"content": content} if content else {}),
+            **({"unknown": True} if unknown else {}),
         }
         # Every record, so that paths stored by older releases go too.
         records = {k: clean_record(agent.parent, r) for k, r in records.items()}
@@ -867,14 +939,18 @@ def run_entry(entry: dict, root: Path, agent: Path, final: bool = False,
         digest = digest_for(argv, cwd)
         if isinstance(record, dict) and record.get("digest") == digest:
             tree = tree_fingerprint(root)
+            stands = fail_stands(root, record, tree) if record.get("status") == "fail" else ""
             if record.get("status") not in ("pass", "fail"):
                 row["stale"] = f"record from {record.get('when', '?')} holds no result: it was not run"
             elif final and not classic and not record.get("final"):
                 row["stale"] = (f"record from {record.get('when', '?')} can't count at final: "
                                 "it was not made by a --final run, or has counted once")
-            elif tree is not None and record.get("tree") == tree:
+            elif stands or (record.get("status") == "pass" and tree is not None
+                            and record.get("tree") == tree):
                 row.update(status=PASS if record.get("status") == "pass" else FAIL,
-                           detail=f"host-approved record from {record.get('when', '?')}")
+                           detail=f"host-approved record from {record.get('when', '?')}"
+                           + ("; git could not tell whether the files changed"
+                              if stands == "unknown" else ""))
                 if record.get("status") != "pass":
                     # The streak key is the failure, not the time it was recorded.
                     line = log_failure(root / record["log"]) if record.get("log") else ""
@@ -1181,7 +1257,9 @@ def main() -> int:
         # A typed relative path is from the current folder; records keep it from the project's.
         log = str(Path(args.log).resolve()) if args.log and Path(args.log).is_file() else args.log
         fail = fail_hash(log_failure(Path(log))) if log and args.status == "fail" else ""
-        save_record(agent, args.record_id, expected, args.status, log, tree, fail)
+        content = content_fingerprint(root) if tree else None
+        save_record(agent, args.record_id, expected, args.status, log, tree, fail, content=content,
+                    unknown=args.status == "fail" and content is None)
         print(f"RECORDED {args.record_id} {args.status} {expected} tree={tree or 'unknown'}")
         return _dcio.EXIT_OK
 
@@ -1297,9 +1375,12 @@ def main() -> int:
         failed = bool(statuses - NEVER_RAN - {PASS, SKIP})
         status = "pass" if rc == _dcio.EXIT_OK else \
             "not-run" if never_ran and not failed else "fail"
+        stamp = None if moved or status == "not-run" else tree
+        content = content_fingerprint(root) if stamp else None
+        unknown = status == "fail" and (before is None or after is None or bool(stamp) and not content)
         save_record(agent, TIER_RECORD_PREFIX + args.tier, verify_digest(root), status,
-                    "verify.log", None if moved or status == "not-run" else tree,
-                    never_ran=never_ran and status == "fail")
+                    "verify.log", stamp, never_ran=never_ran and status == "fail",
+                    content=content, unknown=unknown)
     return rc
 
 

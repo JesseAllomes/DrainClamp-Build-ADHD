@@ -920,6 +920,7 @@ class _Record:
         if result.status == FAIL and result.code is None:
             status = "not-run"  # it never started, so nothing was checked
         tree = self.verify.tree_fingerprint(self.root)
+        unknown = tree is None or self.before is None  # git could not say
         if tree != self.before:
             _say("the tree changed while it ran (or while it waited), so no pass is saved")
             status, tree = "not-run" if status == "pass" else status, None
@@ -932,7 +933,10 @@ class _Record:
             log = str(path)
             if status == "fail":
                 fail = self.verify.fail_hash(self.verify.log_failure(path))
-        self.verify.save_record(self.agent, self.id, self.digest, status, log, tree, fail, self.final)
+        content = self.verify.content_fingerprint(self.root) if tree else None
+        unknown = status == "fail" and (unknown or bool(tree) and not content)
+        self.verify.save_record(self.agent, self.id, self.digest, status, log, tree, fail, self.final,
+                                content=content, unknown=unknown)
         _say(f"recorded {self.id}: {status}")
 
 

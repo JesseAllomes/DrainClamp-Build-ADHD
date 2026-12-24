@@ -83,7 +83,7 @@ dc_project.py config [--autocommit on|off] [--clean-tree on|off] [--verify-cmd "
 
 Order at the end of a step: **verify** (the `DC:VERIFY` tier; a passing `dc_verify.py` record for the
 current files counts, and `--verified` is the override when the check ran outside `dc_verify.py`; it never gets past a
-recorded fail on the same files: run the tier the refusal names again),
+recorded fail on the same file content (a commit does not lift it): run the tier the refusal names again),
 **scan** (PII/secrets on the exact staged diff, built in), **commit**, **log** the hash, then the compact
 line. `chunk done --commit [--verified] [--paths/--trailer/--subject]` does all of it in one call and
 prints, in order: `COMMITTED: <hash> <subject> (<n> file(s))` or `NOT COMMITTED: <reason>`, the tick

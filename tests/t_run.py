@@ -19,6 +19,7 @@ RUN = SCRIPTS / "dc_run.py"
 sys.path.insert(0, str(SCRIPTS))
 import _dcio  # noqa: E402
 import dc_reuse  # noqa: E402
+import dc_review  # noqa: E402
 import dc_run  # noqa: E402
 import dc_testrepo  # noqa: E402
 import dc_verify  # noqa: E402
@@ -771,7 +772,7 @@ def records():
     got = stored()
     check("a pass is saved from the exit code, for this tree, with the usual keys only",
           code == 0 and got.get("status") == "pass" and got.get("tree") == dc_verify.tree_fingerprint(root)
-          and set(got) == {"digest", "tree", "status", "when", "log"}, (code, out, got))
+          and set(got) == {"digest", "tree", "status", "when", "log", "content"}, (code, out, got))
     verify = lambda: subprocess.run(
         [sys.executable, "-B", str(SCRIPTS / "dc_verify.py"), "--root", str(root), "--tier", "milestone",
          "--allow-no-state"], capture_output=True, text=True, env=c.env())
@@ -819,6 +820,19 @@ def records():
     check("a check that never started is recorded as not run",
           code == 2 and got.get("status") == "not-run" and got.get("tree") is None
           and "recorded absent: not-run" in out, (code, out, got))
+
+    (root / "sub" / "a.txt").write_text("b", encoding="utf-8")
+    code, out = run("fail")
+    before = verify()
+    for git_args in (["add", "--", "check.py", "sub/a.txt"], ["commit", "-q", "-m", "the failed files"]):
+        subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.com",
+                        *git_args], check=True)
+    after = verify()
+    hold = dc_review.check_hold(root)
+    check("a recorded fail keeps its hold after a plain commit of the same files",
+          code == 2 and before.returncode != 0 and after.returncode != 0
+          and "host-approved record" in after.stdout and hold.startswith("FAILED: the milestone"),
+          (code, hold, after.stdout))
 
 
 def quick():

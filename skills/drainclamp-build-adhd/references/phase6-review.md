@@ -12,7 +12,7 @@ dedupe, suppression, agent cap, fixer scope, verdict. Run it, never re-implement
 | `milestone` | at every milestone close: after Gate 3's milestone tier passes, before Gate 5 |
 | `final` | once, before the last milestone closes; it reviews the whole change. For a repo that ships releases, that is one review per release: run it **before** the release is pushed, with `--base` at the last released commit |
 
-A milestone or final check that failed on the current files holds closing and pushing, review on or
+A milestone or final check that failed on the current file content (committed or not) holds closing and pushing, review on or
 off; `packet --no-gate3` still reviews after it, but does not lift that hold.
 
 The mode is enforced, not advisory: `dc_state.py --set ROADMAP` refuses to mark a row `done` while

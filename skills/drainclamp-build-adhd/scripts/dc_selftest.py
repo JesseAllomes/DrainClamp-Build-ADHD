@@ -682,7 +682,16 @@ def run_queued(tests: Path, args: argparse.Namespace) -> int:
     return code
 
 
+def drop_git_env() -> None:
+    """A GIT_DIR or GIT_INDEX_FILE from the caller would point a suite's git at a real
+    repository. Author and committer values stay: they name no repository."""
+    for name in [k for k in os.environ if k.upper().startswith("GIT_")
+                 and not k.upper().startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))]:
+        del os.environ[name]
+
+
 def main() -> int:
+    drop_git_env()
     parser = argparse.ArgumentParser(prog="dc_selftest.py", description=__doc__)
     parser.add_argument("--materialise", action="store_true",
                         help="write fixtures and exit")

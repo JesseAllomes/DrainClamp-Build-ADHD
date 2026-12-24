@@ -2,14 +2,18 @@
 import home_guard  # noqa: F401  first: a throwaway home, never the real one
 import json
 import os
+import subprocess
 import sys
 import tempfile
+from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("DRAINCLAMP_HOME", tempfile.mkdtemp(prefix="dcreg-"))  # never the real registry
 os.environ["DRAINCLAMP_NO_CODEX"] = "1"  # only t_review.py has the Codex checks
 from review_fixtures import (  # noqa: E402
-    A_PY, check, commit, fails, fresh_repo, git, green, held, listed, make_repo, passed, put, ready,
-    review, rv, sha, side, state)
+    A_PY, SCRIPTS, check, commit, dc_review, dc_verify, fails, fresh_repo, git, green, held, listed,
+    make_repo, passed, put, ready, review, rv, set_roadmap, sha, side, st, state)
+import dc_pushgate  # noqa: E402
 
 
 # a committed edit dropped by --only
@@ -187,6 +191,127 @@ code, out = review(u, "--base", "HEAD", "--only", "a.py")
 last = side(u)["rounds"][-1]
 check("a base that is too late shows nothing, so nothing is stamped",
       last["left_out"] == ["a.py"] and "a.py" not in (last["stamp"] or {}) and "REVIEW-PASS" not in out, last)
+
+
+# a fail is matched on file content, so a commit of the failed files does not lift it
+def verify(root, *args):
+    p = subprocess.run([sys.executable, "-B", str(SCRIPTS / "dc_verify.py"), "--root", str(root),
+                        "--allow-no-state", *args], capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr
+
+
+ENTRY = {"id": "own", "argv": ["python", "check.py"], "cwd": ".", "tier": "milestone"}
+
+
+def record(root, status):
+    digest = dc_verify.digest_for(ENTRY["argv"], ".")
+    return verify(root, "--record", "own", "--digest", digest, "--status", status)
+
+
+def failing(name, sub="", crlf=False):
+    """A project with an uncommitted file and a real recorded milestone fail on it."""
+    root = make_repo(name, sub)
+    block = root / ".agent" / "verify.json"
+    block.write_text(json.dumps([ENTRY]), encoding="utf-8")
+    st(root, "--set", "VERIFY", "--file", str(block))
+    if crlf:
+        git(root, "config", "core.autocrlf", "true")
+    (root / "n.py").write_bytes(b"N = 1\r\n" if crlf else b"N = 1\n")
+    record(root, "fail")
+    verify(root, "--tier", "milestone")
+    return root
+
+
+def closes(root):
+    return set_roadmap(root, "done")
+
+
+for label, name, sub, crlf in (("plain", "f-plain", "", False), ("in a sub-folder", "f-sub", "a", False),
+                               ("with line endings converted", "f-crlf", "", True)):
+    u = failing(name, sub, crlf)
+    before = dc_review.check_hold(u)
+    commit(u)
+    after = dc_review.check_hold(u)
+    with patch.object(dc_pushgate, "status", lambda root, home: (True, [])):
+        rc, lines = dc_pushgate.check(u, None)
+    code, out = closes(u)
+    check(f"a commit of the failed files keeps the hold, {label}",
+          before.startswith("FAILED: the milestone check") and after == before
+          and lines[-1] == f"PUSH: hold ({before})" and code != 0 and "FAILED: the milestone" in out,
+          (before, after, lines, out))
+    check(f"and no tier vouches, {label}", dc_review.tier_record(u)[0] is None, dc_review.tier_record(u))
+    code, out = verify(u, "--tier", "milestone")
+    check(f"a rerun after the commit still fails on the recorded run, {label}",
+          code != 0 and "FAILED" in dc_review.check_hold(u), out)
+    put(u, "n.py", "N = 2\n")
+    check(f"changed content lifts it, {label}", dc_review.check_hold(u) == "", dc_review.check_hold(u))
+
+u = failing("f-old")
+path = u / ".agent" / "verify-records.json"
+data = json.loads(path.read_text(encoding="utf-8"))
+for rec in data.values():
+    rec.pop("content", None)
+path.write_text(json.dumps(data), encoding="utf-8")
+held_before = dc_review.check_hold(u)
+commit(u)
+check("a fail saved before this keeps the old matching",
+      held_before.startswith("FAILED:") and dc_review.check_hold(u) == "", (held_before, dc_review.check_hold(u)))
+
+u = failing("f-final")
+record(u, "pass")
+dc_verify.save_record(u / ".agent", "tier:final", dc_verify.verify_digest(u), "pass", "",
+                      dc_verify.tree_fingerprint(u), content=dc_verify.content_fingerprint(u))
+path = u / ".agent" / "verify-records.json"
+data = json.loads(path.read_text(encoding="utf-8"))
+data["tier:final"]["when"] = "2999-01-01T00:00:00+00:00"
+path.write_text(json.dumps(data), encoding="utf-8")
+commit(u)
+check("a newer final pass on the same files still replaces a milestone fail after a commit",
+      dc_review.check_hold(u) == "", dc_review.check_hold(u))
+
+# git that cannot say: the fail holds, and no pass is made
+UNSURE = "git could not tell whether the files changed"
+u = failing("g-now")
+index = u / ".git" / "index"
+kept = index.read_bytes()
+index.write_bytes(b"not an index")
+hold = dc_review.check_hold(u)
+code, out = closes(u)
+check("a recorded fail holds while git fails", UNSURE in hold and hold.startswith("FAILED: the milestone")
+      and code != 0 and dc_review.tier_record(u)[0] is None, (hold, out))
+index.write_bytes(kept)
+
+u = failing("g-saved")
+path = u / ".agent" / "verify-records.json"
+path.unlink()
+index = u / ".git" / "index"
+kept = index.read_bytes()
+index.write_bytes(b"not an index")
+record(u, "fail")
+verify(u, "--tier", "milestone")
+index.write_bytes(kept)
+put(u, "n.py", "N = 3\n")
+hold = dc_review.check_hold(u)
+check("a fail saved while git could not say holds until a pass", UNSURE in hold, hold)
+record(u, "pass")
+verify(u, "--tier", "milestone")
+check("and a later pass of that tier lifts it", dc_review.check_hold(u) == "", dc_review.check_hold(u))
+
+
+# the caller's GIT_DIR and the like never reach a suite or its children
+u = fresh_repo("e-gitdir")
+held_sha = sha(u)
+hostile = {"GIT_DIR": str(u / ".git"), "GIT_WORK_TREE": str(u), "GIT_INDEX_FILE": str(u / ".git" / "index")}
+here = tempfile.mkdtemp(prefix="dcenv-")
+for label, load in (("the suites", "import home_guard"), ("dc_selftest", "import dc_selftest; dc_selftest.drop_git_env()")):
+    code = (f"import sys; sys.path[:0] = [{str(Path(__file__).parent)!r}, {str(SCRIPTS)!r}]; {load}\n"
+            "import subprocess\n"
+            "for a in (['init', '-q'], ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q',"
+            " '--allow-empty', '-m', 'x']):\n    subprocess.run(['git', *a], check=True)\n")
+    p = subprocess.run([sys.executable, "-B", "-c", code], cwd=tempfile.mkdtemp(dir=here), capture_output=True,
+                       text=True, env={**os.environ, **hostile})
+    check(f"an inherited GIT_DIR leaves that repository alone: {label}",
+          p.returncode == 0 and sha(u) == held_sha, p.stderr)
 
 
 print("FAILURES:", fails if fails else "none")

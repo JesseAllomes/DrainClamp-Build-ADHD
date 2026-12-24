@@ -261,10 +261,11 @@ def close_line(root: Path, data: dict, rows: list[dict], mid: str) -> str:
         return CLOSE
     try:
         name = dc_review.verdict(root, data, mid)[0]
+        label = dc_review.pass_label(root, dc_review.review_of(data), mid, name)
     except DcError:
-        name = "UNREADABLE"
+        name = label = "UNREADABLE"
     if name in ("REVIEW-PASS", "REVIEW-SKIPPED"):
-        return f"Gate 6 {name}; {CLOSE}"
+        return f"Gate 6 {label}; {CLOSE}"
     return f"Gate 3 milestone tier, then Gate 6 (dc_review.py check: {name}), then {CLOSE}"
 
 
