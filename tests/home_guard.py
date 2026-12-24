@@ -79,6 +79,10 @@ HOME = Path(tempfile.mkdtemp(prefix="dchome-"))
 os.environ.update(DC_REAL_HOME=str(REAL), HOME=str(HOME), USERPROFILE=str(HOME))
 for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME", "CLAUDE_PID"):
     os.environ.pop(name, None)
+# A suite run on its own must not write to the caller's registry or queue; the runner sets its own.
+if not os.environ.get("DC_FIXTURES"):
+    for name in ("DRAINCLAMP_HOME", "DC_QUEUE_DIR"):
+        os.environ.pop(name, None)
 # A GIT_DIR or GIT_INDEX_FILE from the caller would point a suite's git at a real repository.
 for name in [k for k in os.environ if k.upper().startswith("GIT_")
              and not k.upper().startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))]:

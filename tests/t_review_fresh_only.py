@@ -1,5 +1,6 @@
 """Gate 6 checks for dc_review.py: a changed file no round reviewed is never a pass."""
 import home_guard  # noqa: F401  first: a throwaway home, never the real one
+import hashlib
 import io
 import json
 import os
@@ -12,7 +13,7 @@ from unittest.mock import patch
 os.environ.setdefault("DRAINCLAMP_HOME", tempfile.mkdtemp(prefix="dcreg-"))  # never the real registry
 os.environ["DRAINCLAMP_NO_CODEX"] = "1"  # only t_review.py has the Codex checks
 from review_fixtures import (  # noqa: E402
-    A_PY, SCRIPTS, check, commit, dc_review, dc_verify, fails, fresh_repo, git, green, held, listed,
+    A_PY, ROADMAP, SCRIPTS, check, commit, dc_review, dc_verify, fails, fresh_repo, git, green, held, listed,
     make_repo, passed, put, ready, review, rv, set_roadmap, sha, side, st, state)
 import dc_pushgate  # noqa: E402
 
@@ -495,6 +496,237 @@ check("a stamp of older content does not", code != 0 and "left out at the packet
 with patch.object(dc_review, "_object_ids", lambda root, rels: None):
     got = dc_review._same_as(u, "HEAD", ["a.py", "b.py"])
 check("with no object ids, no present file is the same as the pin", got == set(), got)
+
+
+# another milestone's stamp counts only when its packet was diffed from the needed base or before it
+def committed_c(name):
+    """c.py changed in a commit after `base`, then an edit on top; a.py edited."""
+    root = fresh_repo(name)
+    base = sha(root)
+    put(root, "c.py", "C = 2\n")
+    commit(root)
+    put(root, "c.py", "C = 3\n")
+    put(root, "a.py", A_PY + "# one\n")
+    return root, base
+
+
+u, base = committed_c("o-cover")
+review(u, mid="m2")  # no --base: the commit is never shown
+review(u, "--base", base, "--only", "a.py")
+held("a HEAD-only round of another milestone does not cover a commit", u, "c.py")
+
+u, base = committed_c("o-moved")
+review(u, "--base", base, "--only", "a.py;c.py")
+put(u, "c.py", "C = 4\n")
+commit(u)
+put(u, "c.py", "C = 5\n")
+review(u, mid="m2")
+code, out = state(u)
+check("nor does it clear a file that changed since this milestone's review",
+      code == 5 and "changed since review: c.py" in out, out)
+
+
+def their_base(root, value, key="base_sha"):
+    """Rewrite the commit the other milestone's round was diffed from."""
+    path = root / ".agent" / "drainclamp-project.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["review"]["rounds"][0].pop(key, None) if value is None else \
+        data["review"]["rounds"][0].update({key: value})
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+u = fresh_repo("o-base")
+older = sha(u)
+put(u, "b.py", "X = 2\n")
+commit(u)
+needed = sha(u)
+put(u, "c.py", "C = 2\n")
+commit(u)
+put(u, "a.py", A_PY + "# one\n")
+review(u, "--base", needed, mid="m2")
+review(u, "--base", needed, "--only", "a.py")
+passed("another milestone's round from the needed base counts", u)
+their_base(u, older)
+passed("and one from an ancestor of it", u)
+for label, value in (("a later commit", sha(u)), ("a commit git does not know", "1" * 40), ("no recorded commit", None)):
+    their_base(u, value)
+    held(f"not one diffed from {label}", u, "c.py")
+
+u = on_branch("o-fork")
+fork = dc_review._git(u, "rev-parse", "main").strip()
+put(u, "c.py", "C = 2\n")
+commit(u)
+review(u, "--base", fork, mid="m2")
+review(u, "--base", fork, "--only", "a.py")
+passed("on a branch, a round from the merge base counts", u)
+their_base(u, sha(u))
+held("and one from HEAD does not", u, "c.py")
+their_base(u, fork)
+their_base(u, ["c.py"], "left_out")
+held("nor one that left the file out, though a fix stamped it", u, "c.py")
+
+# without --base on a branch the round records HEAD, but its diff started at the merge base
+u = on_branch("o-nobase")
+fork = dc_review._git(u, "rev-parse", "main").strip()
+put(u, "c.py", "C = 2\n")
+commit(u)
+review(u, "--only", "c.py", mid="m2")
+review(u, "--base", fork, "--only", "a.py")
+passed("on a branch, another milestone's round without --base counts", u)
+their_base(u, {"b.py": fork}, "diffed_from")
+held("not for a path that round diffed from HEAD", u, "c.py")
+their_base(u, None, "diffed_from")
+held("nor when the round was saved without where it was diffed from", u, "c.py")
+
+
+# another milestone's stamp of the HEAD content must not hide the commits from this packet
+def shown_c(root):
+    """The last packet shows c.py from before its first commit."""
+    text = (root / ".agent" / "review" / side(root)["rounds"][-1]["id"] / "packet.md")
+    return "C = 1" in text.read_text(encoding="utf-8")
+
+
+def work_branch(name):
+    root = fresh_repo(name)
+    git(root, "checkout", "-q", "-b", "work")
+    put(root, "c.py", "C = 2\n")
+    commit(root)
+    put(root, "c.py", "C = 3\n")
+    return root
+
+
+def then_edit(root):
+    """Commit what the other milestone stamped, edit again, review as m1 without --base."""
+    commit(root)
+    put(root, "c.py", "C = 4\n")
+    review(root)
+
+
+u = work_branch("o-head-branch")
+review(u, "--base", "HEAD", "--only", "c.py", mid="m2")
+then_edit(u)
+check("on a branch, a HEAD-only stamp of another milestone leaves the commits in the packet",
+      shown_c(u), state(u))
+
+u = work_branch("o-head-trusted")
+review(u, mid="m2")
+then_edit(u)
+check("a stamp diffed from the merge base still counts for the HEAD content", not shown_c(u), state(u))
+
+u = fresh_repo("o-head-main")
+put(u, "a.py", A_PY + "# one\n")
+review(u, "--base", sha(u), "--only", "a.py")
+commit(u)
+put(u, "c.py", "C = 2\n")
+commit(u)
+put(u, "c.py", "C = 3\n")
+review(u, mid="m2")
+then_edit(u)
+check("on main too, after this milestone's own --base round", shown_c(u), state(u))
+
+
+# main, no --base for the second milestone: a commit of exactly what this one passed links its stamp
+def linked_repo(name, committed=b"C = 2\n", then=()):
+    """m1 passes c.py = 2; `committed`, then `then`, is committed, edited again and reviewed by m2 without --base."""
+    root = fresh_repo(name)
+    put(root, "c.py", "C = 2\n")
+    review(root, "--base", sha(root), "--only", "c.py")
+    (root / "c.py").write_bytes(committed)
+    git(root, "-c", "core.autocrlf=false", "add", "c.py")
+    git(root, "commit", "-q", "-m", "work")
+    for rel, later in then:
+        (root / rel).write_bytes(later)
+        commit(root)
+    put(root, "c.py", "C = 3\n")
+    review(root, mid="m2")
+    return root
+
+
+u = linked_repo("o-link")
+passed("another milestone's round from the commit of what this one passed counts", u)
+for label, data in (("one other byte", b"C = 4\n"), ("another line end", b"C = 2\r\n")):
+    code, out = state(linked_repo("o-link-" + label.split()[-1], data))
+    check(f"not when the commit it started from holds {label}", code == 5 and "changed since review: c.py" in out, out)
+
+path = u / ".agent" / "drainclamp-project.json"
+saved = path.read_text(encoding="utf-8")
+for label, value, said in (("unreadable", "1" * 40, "git cannot read c.py at 111111111111"),
+                           ("unrecorded", None, "recorded no commit its diff of c.py started from")):
+    data = json.loads(saved)
+    data["review"]["rounds"][1]["base_sha"] = value
+    path.write_text(json.dumps(data), encoding="utf-8")
+    code, out = state(u)
+    check(f"an {label} start is STALE and says why", code == 5 and said in out, out)
+
+
+# the saved records of that pair, one thing changed at a time
+def doctored(change):
+    data = json.loads(saved)
+    change(data["review"])
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return state(u)
+
+
+def waived(mid, rel="c.py"):
+    return lambda r: r["findings"].append(
+        {"id": "F1", "round": "R1", "milestone": mid, "severity": "high", "file": rel, "status": "waived"})
+
+
+path.write_text(saved, encoding="utf-8")
+passed("the saved records read as counted", u)
+for label, change in (("a waived finding of a third milestone on the file", waived("m3")),
+                      ("a waived finding of this one on another file", waived("m1", "b.py"))):
+    code, out = doctored(change)
+    check(f"{label} keeps the link", code == 0 and "REVIEW-PASS" in out, out)
+for label, change in (
+        ("this one's round failed", lambda r: r["rounds"][0].update(verdict="FINDINGS 1")),
+        ("this one's round has a waived finding", waived("m1")),
+        ("this one's round saw it cut short", lambda r: r["rounds"][0]["link"].update(clipped=["c.py"])),
+        ("this one's round left it out", lambda r: r["rounds"][0].update(left_out=["c.py"])),
+        ("the other round has a waived finding", waived("m2")),
+        ("the other round saw it cut short", lambda r: r["rounds"][1]["link"].update(clipped=["c.py"]))):
+    code, out = doctored(change)
+    check(f"no link when {label}", code == 5 and "changed since review: c.py" in out, out)
+path.write_text(saved, encoding="utf-8")
+# the stamp of a path git filters is a sha256 of its bytes, not an object id
+for data, same in ((b"C = 2\n", True), (b"C = 4\n", False)):
+    got = dc_review._holds(u, "HEAD", "c.py", hashlib.sha256(data).hexdigest()[:16])
+    check(f"a sha256 stamp {'matches equal bytes' if same else 'misses one other byte'}", got is same, got)
+# a later round of this one that never finished is its last, and it gives no link
+green(u)
+rv(u, "packet", "--milestone", "m1")
+last = side(u)["rounds"][-1]
+code, out = state(u)
+check("no link while this one's last round is open",
+      last["milestone"] == "m1" and not last["finished"] and code == 5 and "changed since review: c.py" in out, out)
+
+passed("commits that leave the file alone keep the link",
+       linked_repo("o-link-by", then=[("b.py", b"X = 2\n"), ("b.py", b"X = 1\n")]))
+code, out = state(linked_repo("o-link-aba", then=[("c.py", b"C = 9\n"), ("c.py", b"C = 2\n")]))
+check("changed and put back between the two is STALE", code == 5 and "changed since review: c.py" in out, out)
+
+
+def chain(name, committed):
+    """m1 passes c.py = 2, m2 goes on from the commit of `committed`, m3 from the commit of what m2 passed."""
+    root = fresh_repo(name)
+    put(root, "c.py", "C = 2\n")
+    review(root, "--base", sha(root), "--only", "c.py")
+    (root / "c.py").write_bytes(committed)
+    commit(root)
+    put(root, "c.py", "C = 3\n")
+    review(root, "--base", sha(root), "--only", "c.py", mid="m2")  # without --base: head-only, no link
+    commit(root)
+    put(root, "c.py", "C = 4\n")
+    (root / ".agent" / "rm.md").write_text(ROADMAP + "\n| m3 | last work | c.py | pending | m2 |", encoding="utf-8")
+    st(root, "--set", "ROADMAP", "--file", str(root / ".agent" / "rm.md"))
+    review(root, mid="m3")
+    assert [r["milestone"] for r in side(root)["rounds"]] == ["m1", "m2", "m3"]
+    return root
+
+
+passed("a chain of three with every link good counts", chain("o-chain", b"C = 2\n"))
+code, out = state(chain("o-chain-cut", b"C = 9\n"))
+check("not when its middle link does not hold", code == 5 and "changed since review: c.py" in out, out)
 
 
 # the caller's GIT_DIR and the like never reach a suite or its children
