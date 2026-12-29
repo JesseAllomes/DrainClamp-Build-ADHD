@@ -52,15 +52,20 @@ put(u, "c.py", "C = 1\n")
 passed("a dropped edit that was reverted no longer blocks", u)
 
 # deleted and renamed
-for label, git_args, gone in (("delete", ("rm", "-q", "c.py"), "c.py"), ("rename", ("mv", "c.py", "d.py"), "d.py")):
+# a rename is a removal and a new file: both names are owed, and the new one alone does not clear the old one
+for label, git_args, gone in (("delete", ("rm", "-q", "c.py"), ("c.py",)),
+                              ("rename", ("mv", "c.py", "d.py"), ("c.py", "d.py"))):
     u = fresh_repo("u-" + label)
     base = sha(u)
     put(u, "a.py", A_PY + "# one\n")
     git(u, *git_args)
     commit(u)
     review(u, "--base", base, "--only", "a.py")
-    held(label + ": named while unreviewed", u, gone)
-    review(u, "--base", base, "--only", gone)
+    held(label + ": named while unreviewed", u, *gone)
+    if label == "rename":
+        review(u, "--base", base, "--only", "d.py")
+        held("rename: a round on the new name alone leaves the old one owed", u, "c.py")
+    review(u, "--base", base, "--only", ";".join(gone))
     passed(label + ": cleared by a round that holds it", u)
 
 # not counted files are said, never named as unreviewed
@@ -93,8 +98,8 @@ check("a skip then a small round stays REVIEW-SKIPPED", code == 0 and "REVIEW-SK
 u = fresh_repo("u-other-review")
 put(u, "a.py", A_PY + "# one\n")
 put(u, "c.py", "C = 2\n")
-review(u, mid="m2")
-review(u, "--only", "a.py")
+review(u, "--base", "HEAD", mid="m2")  # in main a HEAD-only round counts for no other milestone
+review(u, "--base", "HEAD", "--only", "a.py")
 passed("another milestone's review of the same content covers", u)
 put(u, "c.py", "C = 3\n")
 review(u, "--only", "a.py")

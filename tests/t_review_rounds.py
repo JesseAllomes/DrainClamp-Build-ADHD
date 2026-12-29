@@ -419,6 +419,83 @@ rc, out = rv(fr, "scope", "--round", "R1")
 check("a record added for a tree that is not the current one is a breach",
       rc == 4 and "(selftest)" in out and "tier:milestone" not in out, out)
 
+# -- verify records: a back-dated `when` is forged; a later real run is not ---------------------
+wn = fixing_repo("records-backdated", finding("loop stops one item early", "for i in range(len(items) - 1):"))
+MILE = dc_verify.TIER_RECORD_PREFIX + "milestone"
+
+
+def real_fail():
+    dc_verify.save_record(wn / ".agent", MILE, dc_verify.verify_digest(wn), "fail", "verify.log",
+                          dc_verify.tree_fingerprint(wn))
+
+
+def drop_kept_when(node):
+    for value in node.values() if isinstance(node, dict) else node if isinstance(node, list) else []:
+        drop_kept_when(value)
+    if isinstance(node, dict):
+        node.pop("kept_when", None)
+
+
+real_fail()
+(wn / "a.py").write_text(A_PY + "\n# one more run\n", encoding="utf-8")
+real_fail()
+rv(wn, "ticket", "--round", "R1", "--id", "r1", "--allow", "a.py", "--file", "-", stdin="TICKET r1\n")
+store = wn / ".agent" / dc_verify.RECORDS_NAME
+saved = store.read_text(encoding="utf-8")
+check("the pinned record holds one earlier fail", len(json.loads(saved)[MILE].get("earlier", [])) == 1, saved)
+OLD = "2000-01-01T00:00:00+00:00"
+
+
+def forge(edit):
+    recs = json.loads(saved)
+    edit(recs[MILE])
+    store.write_text(json.dumps(recs), encoding="utf-8")
+    return rv(wn, "scope", "--round", "R1")
+
+
+for name, edit in (("a back-dated record", lambda r: r.update(when=OLD)),
+                   ("a back-dated earlier fail", lambda r: r["earlier"][0].update(when=OLD)),
+                   ("an earlier fail with no time", lambda r: r["earlier"][0].pop("when"))):
+    rc, out = forge(edit)
+    check(name + " is a breach", rc == 4 and "verify-records.json (tier:milestone)" in out, out)
+store.write_text(saved, encoding="utf-8")
+(wn / "a.py").write_text(FIX, encoding="utf-8")
+real_fail()
+real_fail()
+rc, out = rv(wn, "scope", "--round", "R1")
+check("later real fails that carry an earlier list are no breach", rc == 0 and "scope ok" in out, out)
+for path in (wn / ".agent").glob("*.json"):  # a sidecar pinned before `kept_when`
+    if path.name != dc_verify.RECORDS_NAME:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        drop_kept_when(data)
+        path.write_text(json.dumps(data), encoding="utf-8")
+saved = store.read_text(encoding="utf-8")
+rc, out = forge(lambda r: r["earlier"][0].update(when=OLD))
+check("a pin without `kept_when` is checked by files alone", rc == 0 and "scope ok" in out, out)
+
+bp = fixing_repo("records-backdated-pass", finding("loop stops one item early", "for i in range(len(items) - 1):"))
+rv(bp, "ticket", "--round", "R1", "--id", "r1", "--allow", "a.py", "--file", "-", stdin="TICKET r1\n")
+recs = json.loads((bp / ".agent" / dc_verify.RECORDS_NAME).read_text(encoding="utf-8"))
+recs[MILE]["when"] = OLD
+(bp / ".agent" / dc_verify.RECORDS_NAME).write_text(json.dumps(recs), encoding="utf-8")
+rc, out = rv(bp, "scope", "--round", "R1")
+check("a back-dated pass record on the same tree is a breach",
+      rc == 4 and "verify-records.json (tier:milestone)" in out, out)
+
+# -- a committed rename: the packet is still built and names the old path ------------------------
+mv = make_repo("renamed-packet")
+(mv / "old_name.py").write_text("".join(f"v{i} = {i}\n" for i in range(20)), encoding="utf-8", newline="\n")
+git(mv, "add", "-A")
+git(mv, "commit", "-qm", "add")
+git(mv, "mv", "old_name.py", "new_name.py")
+git(mv, "commit", "-qm", "rename")
+rv(mv, "config", "--mode", "milestone")
+green(mv)
+rc, out = rv(mv, "packet", "--milestone", "m1", "--base", "HEAD~1")
+packets = "".join(p.read_text(encoding="utf-8") for p in (mv / ".agent").rglob("*packet*") if p.is_file())
+check("a packet over a committed rename is built and names the old path",
+      rc == 0 and "old_name.py" in packets and "new_name.py" in packets, out + packets[:600])
+
 # -- gitignored writes are seen (t6) ---------------------------------------------------------------
 ig = fixing_repo("ignored", finding("loop stops one item early", "for i in range(len(items) - 1):"))
 (ig / ".gitignore").write_text("secrets/\n__pycache__/\n.coverage\nbuild/\n*.egg-info/\n", encoding="utf-8")

@@ -8,7 +8,8 @@ import tempfile
 os.environ.setdefault("DRAINCLAMP_HOME", tempfile.mkdtemp(prefix="dcreg-"))  # never the real registry
 os.environ["DRAINCLAMP_NO_CODEX"] = "1"  # only t_review.py has the Codex checks
 from review_fixtures import (  # noqa: E402
-    FIX, check, fails, finding, fixing_repo, green, make_repo, rv, side)
+    A_PY, FIX, check, commit, fails, finding, fixing_repo, fresh_repo, git, green, held, listed, make_repo, on_branch,
+    passed, put, review, rv, sha, side, state)
 import dc_review  # noqa: E402
 
 
@@ -147,6 +148,191 @@ rc, out = rv(nr, "resolve", "--round", "R1", "--file", "-",
 check("a batch resolve with no registered re-check run is refused",
       rc != 0 and "no registered re-check run" in out
       and [f["status"] for f in side(nr)["findings"]] == ["fixing"], out)
+
+
+# r303/r309, r305: a fix never stamps a file its round's packet did not hold
+def fixed_round(root, *args, mid='m1'):
+    """A round on a.py whose checked fix also writes c.py; returns what finish printed."""
+    green(root)
+    rv(root, 'packet', '--milestone', mid, *args)
+    rid = side(root)['rounds'][-1]['id']
+    for role in ('critic-a', 'refuter'):
+        rv(root, 'run', '--round', rid, '--role', role, '--model', 'sonnet')
+    rv(root, 'ingest', '--round', rid, '--role', 'critic-a', '--file', '-',
+       stdin=finding('loop stops one item early', 'for i in range(len(items) - 1):'))
+    fid = side(root)['findings'][-1]['id']
+    rv(root, 'adjudicate', '--round', rid, '--set', fid + '=open', '--note', 'fixture')
+    rv(root, 'decide', '--set', fid + '=fix')
+    rv(root, 'ticket', '--round', rid, '--id', fid, '--allow', 'a.py;c.py', '--file', '-',
+       stdin='TICKET ' + fid + '\n')
+    (root / 'a.py').write_text(FIX, encoding='utf-8')
+    put(root, 'c.py', 'C = 9\n')
+    rv(root, 'scope', '--round', rid)
+    rv(root, 'resolve', '--id', fid, '--fixed')
+    return rv(root, 'finish', '--round', rid)[1]
+
+
+def changed(name, c=True):
+    root = fresh_repo(name)
+    put(root, 'a.py', A_PY + '# one\n')
+    if c:
+        put(root, 'c.py', 'C = 2\n')
+    return root
+
+
+STILL = 'STILL TO REVIEW'
+u = changed('fix-left-out', c=False)
+out = fixed_round(u, '--only', 'a.py;c.py')
+check('the fixture left c.py out', side(u)['rounds'][0]['left_out'] == ['c.py'], side(u)['rounds'][0])
+check('r303: a fix does not stamp a left-out file', 'REVIEW-PASS' not in out
+      and 'c.py' not in side(u)['rounds'][0]['stamp'], out)
+check('finish names the left-out file as still to be reviewed', STILL in out and 'c.py' in out.split(STILL)[-1], out)
+held('check holds the left-out file a fix wrote', u, 'c.py')
+review(u, '--only', 'c.py')
+passed('a later round that holds the left-out file lifts it', u)
+
+u = changed('fix-narrowed')
+out = fixed_round(u, '--only', 'a.py')
+check('a fix does not stamp a narrowed file', 'REVIEW-PASS' not in out and STILL in out
+      and 'c.py' not in side(u)['rounds'][0]['stamp'], out)
+held('check holds the narrowed file a fix wrote', u, 'c.py')
+review(u, '--only', 'c.py')
+passed('a later round that holds the narrowed file lifts it', u)
+
+u = changed('fix-narrowed-other')
+fixed_round(u, '--only', 'a.py', mid='m2')
+review(u, '--only', 'a.py')
+held("r305: another milestone's fix on a narrowed file does not cover it", u, 'c.py')
+
+
+# records saved before this rule hold the stamp already
+def old_stamp(root, at=0):
+    path = root / '.agent' / 'drainclamp-project.json'
+    data = json.loads(path.read_text(encoding='utf-8'))
+    data['review']['rounds'][at]['stamp'].update(dc_review._stamps(root, ['c.py']))
+    path.write_text(json.dumps(data), encoding='utf-8')
+
+
+u = changed('old-narrowed')
+review(u, '--only', 'a.py')
+old_stamp(u)
+held('an old stamp on a narrowed file is not a review', u, 'c.py')
+u = changed('old-left-out', c=False)
+review(u, '--only', 'a.py;c.py')
+put(u, 'c.py', 'C = 9\n')
+old_stamp(u)
+held('an old stamp on a left-out file is not a review', u, 'c.py')
+u = changed('old-other')
+review(u, '--only', 'a.py', mid='m2')
+old_stamp(u)
+review(u, '--only', 'a.py')
+held("another milestone's old stamp on a narrowed file does not cover it", u, 'c.py')
+
+# a fix stamp over a real earlier one must not hide that the file moved
+for mid in ('m1', 'm2'):
+    u = changed('old-moved-' + mid)
+    review(u)
+    put(u, 'c.py', 'C = 3\n')
+    review(u, '--only', 'a.py', mid=mid)
+    old_stamp(u, 1)
+    code, out = state(u)
+    check('an old fix stamp does not hide an edit, round of ' + mid,
+          code == 5 and 'STALE' in out and 'c.py' in out, out)
+
+# without --base, a committed file is "unchanged" only against HEAD
+u = on_branch('fix-committed')
+put(u, 'c.py', 'C = 2\n')
+commit(u)
+out = fixed_round(u, '--only', 'a.py')
+last = side(u)['rounds'][0]
+check('a fix does not stamp a committed file the round narrowed away',
+      'c.py' not in last['stamp'] and 'REVIEW-PASS' not in out,
+      (last['narrowed'], last['narrowed_unchanged'], out))
+held('check holds the committed file a fix wrote', u, 'c.py')
+
+# committed since the old stamp: the later round must still show it from the merge base
+u = on_branch('old-committed')
+put(u, 'c.py', 'C = 2\n')
+review(u, '--only', 'a.py')
+old_stamp(u)
+commit(u)
+review(u, '--only', 'c.py')
+seen = (u / '.agent' / 'review' / side(u)['rounds'][-1]['id'] / 'packet.md').read_text(encoding='utf-8')
+check('the later packet shows the committed edit', '| C = 2' in seen, seen)
+passed('a later round lifts an old stamp on committed work', u)
+
+# narrowed with no change since the base: the fix's stamp stands
+u = fresh_repo('fix-unchanged')
+base = sha(u)
+put(u, 'a.py', A_PY + '# one\n')
+put(u, 'c.py', 'C = 2\n')
+commit(u)
+put(u, 'c.py', 'C = 1\n')
+out = fixed_round(u, '--base', base, '--only', 'a.py')
+check('a narrowed file unchanged since the base keeps the fix stamp',
+      side(u)['rounds'][0]['narrowed_unchanged'] == ['c.py'] and 'c.py' in side(u)['rounds'][0]['stamp']
+      and STILL not in out and 'REVIEW-PASS' in out, out)
+
+
+# in main, another milestone's round counts only from where this one's diff would have started
+def merged(name, with_base):
+    """c.py committed on a branch, dropped by m1's one round, then merged; returns (root, base, tip)."""
+    root = fresh_repo(name)
+    base = sha(root)
+    git(root, 'checkout', '-q', '-b', 'feat')
+    put(root, 'a.py', A_PY + '# one\n')
+    put(root, 'c.py', 'C = 2\n')
+    commit(root)
+    review(root, *(['--base', base] if with_base else []), '--only', 'a.py')
+    git(root, 'checkout', '-q', 'main')
+    git(root, 'merge', '-q', '--ff-only', 'feat')
+    put(root, 'c.py', 'C = 3\n')
+    return root, base, sha(root)
+
+
+for label, with_base in (('no-base', False), ('base', True)):
+    u, base, tip = merged('main-head-' + label, with_base)
+    review(u, '--only', 'c.py', mid='m2')
+    held("r302: another milestone's HEAD-only round does not count in main, m1 " + label, u, 'c.py')
+    u, base, tip = merged('main-pin-' + label, with_base)
+    review(u, '--base', tip, '--only', 'c.py', mid='m2')
+    held("r302: nor does one with --base at this milestone's pin, m1 " + label, u, 'c.py')
+u, base, tip = merged('main-early', True)
+review(u, '--base', base, '--only', 'c.py', mid='m2')
+passed('a --base where this diff started counts in main', u)
+
+# "unchanged since this round's base" says nothing of what an earlier round was not shown
+for mid in ('m1', 'm2'):
+    u = fresh_repo('later-base-' + mid)
+    base = sha(u)
+    put(u, 'a.py', A_PY + '# one\n')
+    put(u, 'c.py', 'C = 2\n')
+    commit(u)
+    review(u, '--base', base, '--only', 'a.py')
+    put(u, 'a.py', A_PY + '# two\n')
+    out = fixed_round(u, '--base', sha(u), '--only', 'a.py', mid=mid)
+    if mid == 'm1':  # m2 has no rounds of its own on main, so c.py is not in its change set at all
+        check('the fixture narrowed c.py away unchanged',
+              side(u)['rounds'][-1]['narrowed_unchanged'] == ['c.py'], side(u)['rounds'][-1])
+    name = 'a later base does not let a fix stamp cover an earlier gap, round of ' + mid
+    if mid == 'm1':
+        held(name, u, 'c.py')
+    else:  # a.py is unreviewed for m1 too: m2's base is after m1's pin
+        check(name, 'c.py' in listed(u), listed(u))
+    if mid == 'm1':
+        check('finish names it as still to be reviewed', STILL in out and 'c.py' in out.split(STILL)[-1], out)
+        review(u, '--base', base, '--only', 'c.py')
+        passed('a later round from the earlier base lifts it', u)
+
+# a file new since the first review, stamped by an old record while unshown
+u = changed('old-new', c=False)
+review(u, '--only', 'a.py')
+put(u, 'd.py', 'D = 1\n')
+review(u, '--only', 'a.py')
+data = json.loads((u / '.agent' / 'drainclamp-project.json').read_text(encoding='utf-8'))
+data['review']['rounds'][-1]['stamp'].update(dc_review._stamps(u, ['d.py']))
+(u / '.agent' / 'drainclamp-project.json').write_text(json.dumps(data), encoding='utf-8')
+held('an old stamp on a new unshown file is not a review', u, 'd.py')
 
 
 print("FAILURES:", fails if fails else "none")

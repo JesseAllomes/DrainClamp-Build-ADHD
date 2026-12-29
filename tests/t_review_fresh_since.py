@@ -56,7 +56,9 @@ review(u, "--only", "c.py")
 put(u, "a.py", A_PY + "# one\n# two\n")
 commit(u)
 review(u, "--only", "a.py")
+rounds = side(u)["rounds"]
 check("the oldest unreviewed commit shows, not only the last pin's", added(u, "# one")
+      and len(rounds) == 3 and rounds[1]["base_sha"] != rounds[0]["base_sha"]
       and f"unreviewed commits: from {side(u)['rounds'][0]['base_sha'][:12]}" in packet_of(u), packet_of(u))
 u = rounded("m-uncommitted")
 put(u, "a.py", A_PY + "# one\n")
@@ -158,8 +160,9 @@ git(u, "branch", "-M", "trunk")
 start = sha(u)
 put(u, "a.py", A_PY + "# one\n")
 commit(u)
-code, out = review(u)
+code, out = review(u, packet_exit=6)
 check("with no main and a clean tree a plain round is not run", code != 0 and "no changed files" in out, out)
+check("an empty packet says ignored files are not looked at", "Files git ignores are never looked at" in out, out)
 review(u, "--base", start)
 passed("with no main a --base round passes", u)
 # --base names where committed work starts: uncommitted and untracked files still belong
@@ -248,8 +251,11 @@ def labelled():
 
 review(u)
 check("a later plain round keeps the limit", LIMIT in state(u)[1], state(u)[1])
-rv(u, "skip", "--milestone", "m1", "--reason", "later", "--base", start)
-check("a skip with --base never removes it", labelled() == LIMIT, labelled())
+scode, sout = rv(u, "skip", "--milestone", "m1", "--reason", "later", "--base", start)
+last = side(u)["rounds"][-1]
+check("a skip with --base never removes it",
+      scode == 0 and last["verdict"] == "SKIPPED" and last["milestone"] == "m1" and labelled() == LIMIT,
+      sout + labelled())
 review(u, "--base", start)
 code, out = state(u)
 check("a --base round that covers the files removes it", code == 0 and "REVIEW-PASS" in out and LIMIT not in out, out)
@@ -280,8 +286,9 @@ review(u)
 review(u, "--base", start, "--only", "a.py;b.py")
 put(u, "c.py", "C = 3\n")
 review(u, "--base", "HEAD", "--only", "c.py")
+rounds = side(u)["rounds"]
 check("a late base never answers for what the early one was narrowed away from",
-      labelled() == LIMIT, labelled())
+      len(rounds) == 3 and all(r.get("finished") for r in rounds) and labelled() == LIMIT, (len(rounds), labelled()))
 
 for label, branch, args in (("on a branch with a fork point", "topic", ()), ("with --base", "", ("--base", "HEAD"))):
     u = fresh_repo("h-" + label[:2] + label[-2:])
@@ -304,6 +311,14 @@ for label, branch, args in (("on a branch with a fork point", "topic", ()), ("wi
           and not any("earlier commits were not shown" in x for x in (done, out, shown))
           and "are not shown" not in packet_of(u), done + out + shown)
 
+
+u = fresh_repo("m-ignored")
+with (u / ".git" / "info" / "exclude").open("a", encoding="utf-8") as f:
+    f.write("ig.py\n")
+put(u, "ig.py", "I = 1\n")
+code, out = review(u, "--only", "ig.py")
+check("a named file git ignores is said to be one",
+      "ignored by git: ig.py. Files git ignores are never looked at" in out and "REVIEW-PASS" not in out, out)
 
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)

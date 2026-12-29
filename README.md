@@ -401,7 +401,9 @@ Full checks take their turn in one queue per PC (`dc_run.py run`; no turn is NOT
 pass). `~/.drainclamp/run.json` holds `{"places": 1, "floor_gb": 2.5, "classic": false}`;
 `"classic": true` switches the queue, pass reuse and the added `-n` off. Never add a blanket
 allow rule for `dc_run.py run`: it runs whatever follows `--`. In a repair loop, `--fix` on
-`dc_verify.py` or `dc_selftest.py` stops at the first failure and saves no pass.
+`dc_verify.py` or `dc_selftest.py` stops at the first failure and saves no pass. In classic
+mode `dc_selftest.py` ignores `--fix` (the run goes on as without it), and `dc_verify.py --fix` adds no
+`--ff -x` to pytest (it still stops at the first failing check).
 
 ```powershell
 py -3 -B skills/drainclamp-build-adhd/scripts/dc_selftest.py               # the whole matrix, up to 8 suites at once (--jobs 1: one by one)

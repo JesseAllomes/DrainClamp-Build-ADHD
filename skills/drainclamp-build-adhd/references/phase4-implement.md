@@ -131,7 +131,8 @@ dc_verify.py --tier fast --fix  # repair loop
 ```
 
 `--fix` gives pytest `--ff -x`, stops at the first failing check, and saves no tier record or
-pass. `dc_selftest.py --fix` does the same for the suite matrix.
+pass. `dc_selftest.py --fix` does the same for the suite matrix. In classic mode
+`dc_selftest.py --fix` is off (the run goes on as without it) and `dc_verify.py --fix` adds no `--ff -x`.
 
 The changed-file set is staged + unstaged + renamed + untracked, respecting ignore rules;
 `--base REF` adds what was committed since REF. When no usable change set exists, configured checks run

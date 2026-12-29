@@ -207,9 +207,9 @@ def changed_files(root: Path, base: str | None) -> tuple[list[str], str]:
     rel_flag = ["--relative"] if prefix else []  # project-relative, siblings excluded
     if base:
         git_ref(base)
-        lines = git_lines(root, "diff", "--name-only", *rel_flag, "-z", f"{base}...HEAD", *scope)
+        lines = git_lines(root, "diff", "--name-only", "--no-renames", *rel_flag, "-z", f"{base}...HEAD", *scope)
         if lines is None:
-            lines = git_lines(root, "diff", "--name-only", *rel_flag, "-z", base, *scope)
+            lines = git_lines(root, "diff", "--name-only", "--no-renames", *rel_flag, "-z", base, *scope)
         if lines is None:
             return [], "unavailable"
         return sorted({ln for ln in lines if ln}), f"base {base}"
@@ -389,16 +389,33 @@ def kept_fails(rec: dict) -> list[dict]:
 
 def earlier_forged(was: dict, new: dict) -> bool:
     """Whether the kept fails of a tier record changed as no run changes them: `was` as
-    `slim_fix` pinned it (one cut before it held `kept` cannot tell)."""
+    `slim_fix` pinned it (one cut before it held `kept` cannot tell). A run only moves `when`
+    forward, so one missing or older than the pinned one (`when`, `kept_when`) was written
+    by hand; a pin without `kept_when` is checked by files alone."""
     if "earlier" in new and _odd_earlier(new):
         return True
     if not isinstance(was.get("kept"), list):
         return False
+    times = was.get("kept_when")
+    if isinstance(times, list):
+        latest: dict = {}
+        for fail in kept_fails(new):
+            files = _files_of(fail)
+            latest[files] = max(latest.get(files, ""), _when_of(fail))
+        if _when_of(new) < _when_of(was) or any(
+                latest.get(tuple(f), when) < when for f, when in zip(was["kept"], times)):
+            return True
     old = {tuple(f) for f in was["kept"]}
     now = {_files_of(f) for f in kept_fails(new)}
     if all(was.get(k) == new.get(k) for k in ("tree", "status", "when")):
         return old != now  # no run since the pin
     return new.get("status") != "pass" and not old <= now
+
+
+def _when_of(rec: dict) -> str:
+    """A record's time, "" when it has none; all are UTC in one format, so text order is time."""
+    when = rec.get("when")
+    return when if isinstance(when, str) else ""
 
 
 def _files_of(rec: dict) -> tuple | None:
@@ -756,7 +773,8 @@ def record_pin(root: Path, rec) -> str:
 
 def slim_fix(root: Path, fix: dict) -> None:
     """Cut a fix's `records_at` to what the forgery check reads: tree, status, when, and for
-    a tier record `kept`, the files of the fails it holds (hashes only).
+    a tier record `kept`, the files of the fails it holds (hashes only), with their times in
+    `kept_when`.
 
     Older sidecars hold whole records, log paths included, and may pin over them: such a
     pin is moved to the cleaned record.
@@ -770,12 +788,15 @@ def slim_fix(root: Path, fix: dict) -> None:
             if isinstance(pins, dict) and pins.get(rid) == _pin_hash(rec):
                 pins[rid] = record_pin(root, rec)
             when = rec.get("when")  # a pin cut before `when` was kept stays as it is
-            kept = rec.get("kept")
+            kept, times = rec.get("kept"), rec.get("kept_when")
             if str(rid).startswith(TIER_RECORD_PREFIX) and "digest" in rec:  # a whole record
-                kept = [list(f) for f in map(_files_of, kept_fails(rec)) if f]
+                pairs = [(_files_of(f), _when_of(f)) for f in kept_fails(rec)]
+                kept = [list(files) for files, _ in pairs if files]
+                times = [at for files, at in pairs if files]
             rec = {"tree": rec.get("tree"), "status": rec.get("status"),
                    **({"when": when} if isinstance(when, str) else {}),
-                   **({"kept": kept} if isinstance(kept, list) else {})}
+                   **({"kept": kept} if isinstance(kept, list) else {}),
+                   **({"kept_when": times} if isinstance(times, list) else {})}
         slim[rid] = rec
     fix["records_at"] = slim
 

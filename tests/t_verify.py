@@ -324,6 +324,21 @@ with patch.object(dc_verify.subprocess, 'run', return_value=arrow_names):
     arrow_base_paths, _ = dc_verify.changed_files(unicode_repo, 'HEAD')
 check('NUL base names preserve literal arrows and spaces',
       arrow_base_paths == [' spaces .py', 'literal -> arrow.py'], repr(arrow_base_paths))
+# A committed rename lists the old name too, with a base that has a history and with a bare tree.
+moved_repo = Path(tempfile.mkdtemp(prefix='dcmoved-'))
+def git_moved(*args):
+    subprocess.run(['git', '-c', 'user.email=t@example.invalid', '-c', 'user.name=test', *args],
+                   cwd=moved_repo, check=True, capture_output=True)
+git_moved('init', '-q')
+(moved_repo / 'a.py').write_text(''.join(f'x{i} = {i}\n' for i in range(20)), encoding='utf-8')
+git_moved('add', '.')
+git_moved('commit', '-qm', 'base')
+git_moved('mv', 'a.py', 'b.txt')
+git_moved('commit', '-qm', 'moved')
+for label, base in (('a commit base', 'HEAD~1'), ('a tree base', 'HEAD~1^{tree}')):
+    moved, _ = dc_verify.changed_files(moved_repo, base)
+    check(f'a committed rename lists both names against {label}', moved == ['a.py', 'b.txt'], repr(moved))
+
 agent_utf8 = unicode_repo / '.agent'
 agent_utf8.mkdir()
 approved_entry = {'id': 'host', 'argv': ['custom-check'], 'cwd': '.', 'tier': 'fast'}

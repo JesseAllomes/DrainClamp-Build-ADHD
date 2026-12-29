@@ -101,6 +101,8 @@ def linked_repo(name, committed=b"C = 2\n", then=()):
 
 u = linked_repo("o-link")
 passed("another milestone's round from the commit of what this one passed counts", u)
+other = side(u)["rounds"][1]
+check("and it does though that round is HEAD-only, in main", other.get("head_only") is True, other)
 for label, data in (("one other byte", b"C = 4\n"), ("another line end", b"C = 2\r\n")):
     code, out = state(linked_repo("o-link-" + label.split()[-1], data))
     check(f"not when the commit it started from holds {label}", code == 5 and "changed since review: c.py" in out, out)
@@ -139,11 +141,13 @@ for label, change in (
         ("this one's round failed", lambda r: r["rounds"][0].update(verdict="FINDINGS 1")),
         ("this one's round has a waived finding", waived("m1")),
         ("this one's round saw it cut short", lambda r: r["rounds"][0]["link"].update(clipped=["c.py"])),
-        ("this one's round left it out", lambda r: r["rounds"][0].update(left_out=["c.py"])),
         ("the other round has a waived finding", waived("m2")),
         ("the other round saw it cut short", lambda r: r["rounds"][1]["link"].update(clipped=["c.py"]))):
     code, out = doctored(change)
     check(f"no link when {label}", code == 5 and "changed since review: c.py" in out, out)
+# a stamp on a left-out file is a fix's, no review: the file reads as never reviewed, not as moved
+code, out = doctored(lambda r: r["rounds"][0].update(left_out=["c.py"]))
+check("no link when this one's round left it out", code == 6 and "left out" in out and "c.py" in out, out)
 path.write_text(saved, encoding="utf-8")
 # the stamp of a path git filters is a sha256 of its bytes, not an object id
 for data, same in ((b"C = 2\n", True), (b"C = 4\n", False)):
@@ -184,6 +188,37 @@ def chain(name, committed):
 passed("a chain of three with every link good counts", chain("o-chain", b"C = 2\n"))
 code, out = state(chain("o-chain-cut", b"C = 9\n"))
 check("not when its middle link does not hold", code == 5 and "changed since review: c.py" in out, out)
+
+
+# The link also needs this one's own stamp to count: not one from a --base that came after a commit
+# to the file which no review showed. A packet leaves such a file out now; older records may not.
+u = fresh_repo("o-link-late")
+put(u, "b.py", "X = 2\n")
+start = sha(u)
+review(u, "--base", start, "--only", "b.py")
+put(u, "c.py", "C = 5\n")
+commit(u)
+late = sha(u)
+put(u, "c.py", "C = 2\n")
+review(u, "--base", start, "--only", "c.py")
+commit(u)
+put(u, "c.py", "C = 3\n")
+review(u, mid="m2")
+passed("an own stamp from a base early enough links", u)
+path = u / ".agent" / "drainclamp-project.json"
+data = json.loads(path.read_text(encoding="utf-8"))
+data["review"]["rounds"][1].update(base=late, base_sha=late)
+path.write_text(json.dumps(data), encoding="utf-8")
+code, out = state(u)
+check("an own stamp from a --base that is too late links nothing", code == 5 and "changed since review: c.py" in out, out)
+# an earlier HEAD-only round of another milestone holds what that base does: judging either asks the other
+blob = dc_review._git(u, "rev-parse", f"{late}:c.py").strip()
+back = {**data["review"]["rounds"][2], "id": "R9", "head_only": True, "stamp": {"c.py": f"git:{blob}"}}
+data["review"]["rounds"].insert(1, back)
+path.write_text(json.dumps(data), encoding="utf-8")
+code, out = state(u)
+check("two milestones whose rounds point at each other end, with no pass",
+      code in (5, 6) and "c.py" in out and "Traceback" not in out, out)
 
 
 # the caller's GIT_DIR and the like never reach a suite or its children

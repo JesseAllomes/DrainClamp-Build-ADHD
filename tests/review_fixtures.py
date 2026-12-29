@@ -187,14 +187,19 @@ def fresh_repo(name):
     return ready("fresh", name, build)
 
 
-def review(root, *args, mid="m1"):
+def review(root, *args, mid="m1", packet_exit=0):
+    """One round, packet to finish. A set-up step that exits wrong fails by name, or later checks pass on nothing."""
     green(root)
     code, out = rv(root, "packet", "--milestone", mid, *args)
+    if code != packet_exit:
+        check(f"setup: review() packet exit {code}, wanted {packet_exit}", False, out)
     if code:
         return code, out
     rid = side(root)["rounds"][-1]["id"]
-    rv(root, "run", "--round", rid, "--role", "critic-a", "--model", "sonnet")
-    rv(root, "ingest", "--round", rid, "--role", "critic-a", "--file", "-", stdin="NO FINDINGS\n")
+    for step, more, stdin in (("run", ("--model", "sonnet"), None), ("ingest", ("--file", "-"), "NO FINDINGS\n")):
+        c, o = rv(root, step, "--round", rid, "--role", "critic-a", *more, stdin=stdin)
+        if c:
+            check(f"setup: review() {step} exit {c}", False, o)
     code, done = rv(root, "finish", "--round", rid)
     return code, out + done
 
