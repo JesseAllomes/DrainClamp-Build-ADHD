@@ -41,13 +41,20 @@ with patch.object(dc_pushgate, "status", lambda root, home: (True, [])):
     rc, lines = dc_pushgate.check(u, None)
 code, out = closes(u)
 check("an older final pass does not lift it, for the push or the close",
-      dc_review.tier_record(u)[0] is None and rc != 0 and code != 0, (lines, out))
+      dc_review.tier_record(u)[0] is None and rc != 0 and code != 0 and "FAILED: the milestone" in out,
+      (lines, out))
 dc_verify.save_record(agent, "tier:milestone", "d", "not-run", "")
 check("the next save carries it as an unknown fail",
       [f.get("unknown") for f in dc_verify.load_records(agent)["tier:milestone"].get("earlier", [])].count(True) == 1
       and dc_review.failed_tier(u) == "milestone", dc_verify.load_records(agent))
 dc_verify.save_record(agent, "tier:milestone", "d", "pass", "", now_tree)
 check("a pass of that tier lifts it", dc_review.failed_tier(u) == "", dc_verify.load_records(agent))
+
+# a verdict names ten paths, then counts the rest
+many = [f"p{i}.py" for i in range(12)]
+check("a list past the cap ends with the count of the rest",
+      dc_review._names(many) == ", ".join(many[:10]) + " (+2)"
+      and dc_review._names(many[:10]) == ", ".join(many[:10]), dc_review._names(many))
 
 # during a fix window, only a run changes the kept fails
 held_fail = {"tree": "1" * 40, "when": "2026-01-01T00:00:00+00:00"}

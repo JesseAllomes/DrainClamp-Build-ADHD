@@ -153,23 +153,38 @@ check("a batch resolve with no registered re-check run is refused",
 # r303/r309, r305: a fix never stamps a file its round's packet did not hold
 def fixed_round(root, *args, mid='m1'):
     """A round on a.py whose checked fix also writes c.py; returns what finish printed."""
+    def step(*cmd, stdin=None):
+        """A set-up step that exits wrong fails by name, or later checks pass on nothing."""
+        code, out = rv(root, *cmd, stdin=stdin)
+        if code:
+            check(f'fixed_round {root.name} {mid}: {cmd[0]} exits 0', False, out)
+
     green(root)
-    rv(root, 'packet', '--milestone', mid, *args)
+    step('packet', '--milestone', mid, *args)
     rid = side(root)['rounds'][-1]['id']
     for role in ('critic-a', 'refuter'):
-        rv(root, 'run', '--round', rid, '--role', role, '--model', 'sonnet')
-    rv(root, 'ingest', '--round', rid, '--role', 'critic-a', '--file', '-',
-       stdin=finding('loop stops one item early', 'for i in range(len(items) - 1):'))
+        step('run', '--round', rid, '--role', role, '--model', 'sonnet')
+    step('ingest', '--round', rid, '--role', 'critic-a', '--file', '-',
+         stdin=finding('loop stops one item early', 'for i in range(len(items) - 1):'))
     fid = side(root)['findings'][-1]['id']
-    rv(root, 'adjudicate', '--round', rid, '--set', fid + '=open', '--note', 'fixture')
-    rv(root, 'decide', '--set', fid + '=fix')
-    rv(root, 'ticket', '--round', rid, '--id', fid, '--allow', 'a.py;c.py', '--file', '-',
-       stdin='TICKET ' + fid + '\n')
+    step('adjudicate', '--round', rid, '--set', fid + '=open', '--note', 'fixture')
+    step('decide', '--set', fid + '=fix')
+    step('ticket', '--round', rid, '--id', fid, '--allow', 'a.py;c.py', '--file', '-',
+         stdin='TICKET ' + fid + '\n')
     (root / 'a.py').write_text(FIX, encoding='utf-8')
     put(root, 'c.py', 'C = 9\n')
-    rv(root, 'scope', '--round', rid)
-    rv(root, 'resolve', '--id', fid, '--fixed')
-    return rv(root, 'finish', '--round', rid)[1]
+    step('scope', '--round', rid)
+    step('resolve', '--id', fid, '--fixed')
+    out = rv(root, 'finish', '--round', rid)[1]  # may exit non-zero while others are open
+    if not fix_round(root, mid).get('finished'):
+        check(f'fixed_round {root.name} {mid}: the round is recorded as finished', False, out)
+    return out
+
+
+def fix_round(root, mid):
+    """The last round when it is `mid`'s, else empty: a refused packet leaves an older one last."""
+    last = (side(root)['rounds'] or [{}])[-1]
+    return last if last.get('milestone') == mid else {}
 
 
 def changed(name, c=True):
@@ -201,6 +216,10 @@ passed('a later round that holds the narrowed file lifts it', u)
 
 u = changed('fix-narrowed-other')
 fixed_round(u, '--only', 'a.py', mid='m2')
+other = fix_round(u, 'm2')
+check("r305: the other milestone's fix finished, wrote c.py and did not stamp it",
+      bool(other.get('finished')) and 'a.py' in other.get('stamp', {}) and 'c.py' not in other['stamp']
+      and (u / 'c.py').read_text(encoding='utf-8') == 'C = 9\n', other)
 review(u, '--only', 'a.py')
 held("r305: another milestone's fix on a narrowed file does not cover it", u, 'c.py')
 
@@ -318,11 +337,28 @@ for mid in ('m1', 'm2'):
     if mid == 'm1':
         held(name, u, 'c.py')
     else:  # a.py is unreviewed for m1 too: m2's base is after m1's pin
-        check(name, 'c.py' in listed(u), listed(u))
+        other = fix_round(u, 'm2')
+        check(name, bool(other.get('finished')) and 'c.py' in other.get('stamp', {})
+              and 'c.py' in listed(u), (other, listed(u)))
     if mid == 'm1':
         check('finish names it as still to be reviewed', STILL in out and 'c.py' in out.split(STILL)[-1], out)
         review(u, '--base', base, '--only', 'c.py')
         passed('a later round from the earlier base lifts it', u)
+
+# a later finished round that shows a left-out file clears it from what the milestone is owed
+u = fresh_repo('owed-cleared')
+base = sha(u)
+put(u, 'a.py', A_PY + '# one\n')
+put(u, 'c.py', 'C = 2\n')
+commit(u)
+review(u, '--base', base, '--only', 'a.py')
+review(u, '--base', base, '--only', 'c.py')
+put(u, 'a.py', A_PY + '# two\n')
+out = fixed_round(u, '--base', sha(u), '--only', 'a.py')
+last = fix_round(u, 'm1')
+check("a fix stamp counts once an earlier gap was shown",
+      last.get('narrowed_unchanged') == ['c.py'] and 'c.py' in last.get('stamp', {})
+      and STILL not in out, (last, out))
 
 # a file new since the first review, stamped by an old record while unshown
 u = changed('old-new', c=False)

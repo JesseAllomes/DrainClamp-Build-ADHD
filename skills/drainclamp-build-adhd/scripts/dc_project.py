@@ -261,7 +261,7 @@ def close_line(root: Path, data: dict, rows: list[dict], mid: str) -> str:
         return CLOSE
     try:
         name = dc_review.verdict(root, data, mid)[0]
-        label = dc_review.pass_label(root, dc_review.review_of(data), mid, name)
+        label = dc_review.shown_label(root, dc_review.review_of(data), mid, name)
     except DcError:
         name = label = "UNREADABLE"
     if name in ("REVIEW-PASS", "REVIEW-SKIPPED"):
