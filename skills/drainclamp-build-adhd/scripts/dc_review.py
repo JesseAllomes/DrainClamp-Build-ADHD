@@ -1032,7 +1032,7 @@ def verdict(root: Path, data: dict, milestone: str,
     if skip:
         # The user's call, recorded with its reason: never shown as a pass.
         return "REVIEW-SKIPPED", _dcio.EXIT_OK, [f"round {skip['id']} skipped by the user: {skip['skipped']}"]
-    owing = _unpaid(root, rv["rounds"], milestone)
+    owing = _unpaid(root, rv, milestone)
     if owing and pass_label(root, rv, milestone, "REVIEW-PASS") == "REVIEW-PASS":
         paths = sorted(owing)
         need = owing[paths[0]]
@@ -1173,9 +1173,39 @@ def _based_on_head(rnd: dict) -> bool:
                 and (rnd["base"] == "HEAD" or link.get("head") == pin))
 
 
-def _unpaid(root: Path, rounds: list[dict], milestone: str) -> dict:
+def _showed(root: Path, rv: dict, rnd: dict, rel: str, claimed: dict, fork: str, shown,
+            cache: dict) -> bool:
+    """Did this own, finished round's packet really hold rel, and do its bytes still stand?
+    What its own fix wrote counts only when the scope check passed and each ticket on rel is fixed."""
+    # A skip has no packet; a round that saw HEAD only held no commit.
+    if rnd.get("skipped") or rnd.get("head_only") or rnd.get("head_base"):
+        return False
+    if rel not in (rnd.get("files") or []) or rel in (rnd.get("left_out") or []):
+        return False
+    if (rel in (rnd.get("owed") or {}) or not claimed.get(rel)
+            or not _holds(root, "HEAD", rel, str(rnd["stamp"][rel]))
+            or not _base_counts(root, rv["rounds"], rnd, rel, fork, shown, cache)):
+        return False
+    return _own_fix_stands(rv["findings"], rnd, rel)
+
+
+def _own_fix_stands(findings: list[dict], rnd: dict, rel: str) -> bool:
+    """A file this round's fix wrote counts only when the scope check passed and each ticket on it
+    is fixed; a file the fix did not touch counts."""
+    batches = [*(rnd.get("accepted_fix_batches") or []), rnd.get("fix") or {}]
+    if not any(rel in (b.get("modified") or []) for b in batches):
+        return True
+    status = {f["id"]: f.get("status") for f in findings}
+    return all(b.get("scope") == "ok" for b in batches if b) and all(
+        status.get(fid) == "fixed"
+        for b in batches for fid, paths in (b.get("allow") or {}).items() if rel in paths)
+
+
+def _unpaid(root: Path, rv: dict, milestone: str) -> dict:
     """{path: needed base or None} still owed. The round notes the debt, because after a merge
     it cannot be worked out again."""
+    rounds = rv["rounds"]
+
     def before(a, b) -> bool:
         return a == b or _git(root, "merge-base", "--is-ancestor", a, b) is not None
 
@@ -1188,6 +1218,8 @@ def _unpaid(root: Path, rounds: list[dict], milestone: str) -> dict:
                 continue
             h = _claimed(q, rounds).get(rel)
             if not h or _moved(root, {rel: h}):
+                continue
+            if not _own_fix_stands(rv["findings"], q, rel):
                 continue
             start = (((q.get("link") or {}).get("from") or {}).get(rel)
                      or (q.get("diffed_from") or {}).get(rel) or q.get("base_sha"))
@@ -1229,12 +1261,34 @@ def pass_label(root: Path, rv: dict, milestone: str, name: str) -> str:
     return name
 
 
+def _unshowable(root: Path, rv: dict, milestone: str) -> set:
+    """Files of a record from before rounds noted what they left out, whose --base saw HEAD only:
+    it holds no needed base, so after a merge their earlier commits cannot be worked out. A later
+    round that started before that HEAD and showed the file settles it."""
+    rounds, lost = rv["rounds"], {}
+    for r in rounds:
+        if r.get("milestone") != milestone or not r.get("finished") or r.get("aborted") or r.get("skipped"):
+            continue
+        claimed, pin = _claimed(r, rounds), _pin(r)
+        for rel, old in list(lost.items()):
+            if (claimed.get(rel) and r.get("base") and pin and pin != old and not _based_on_head(r)
+                    and _git(root, "merge-base", "--is-ancestor", pin, old) is not None):
+                del lost[rel]
+        if "left_out" not in r and _based_on_head(r):
+            lost.update({rel: _pin(r) for rel, h in claimed.items() if h})
+    return set(lost)
+
+
 def shown_label(root: Path, rv: dict, milestone: str, name: str) -> str:
     """pass_label for printing: a labelled pass also names the files still owed."""
     label = pass_label(root, rv, milestone, name)
     if label == name:
         return label
-    owing = sorted(_unpaid(root, rv["rounds"], milestone))
+    owing = sorted(_unpaid(root, rv, milestone))
+    lost = sorted(_unshowable(root, rv, milestone) - set(owing))
+    if lost:
+        more = f" +{len(lost) - 5}" if len(lost) > 5 else ""
+        label += f" (can't be shown, old record: {', '.join(lost[:5])}{more})"
     if not owing:
         return label
     more = f" +{len(owing) - 5}" if len(owing) > 5 else ""
@@ -3052,8 +3106,8 @@ def main() -> int:
         if fork:  # what main already holds came from main, not from this work
             whole -= _same_as(root, fork, sorted(whole))
         changed = max(changed, len(whole))  # committed files count: after a merge they are still known
+        shown, cache = _shown_from(root, own, forked, rv["rounds"], rv["findings"]), {}
         if args.base:  # what was left out for want of a base is this round's, committed or not
-            shown, cache = _shown_from(root, own, forked, rv["rounds"], rv["findings"]), {}
             stamped = {p: h for r in own for p, h in _claimed(r, rv["rounds"]).items()
                        if _base_counts(root, rv["rounds"], r, p, fork, shown, cache)}
             good = set(stamped) - set(_moved(root, stamped))
@@ -3109,8 +3163,8 @@ def main() -> int:
             missed -= _same_as(root, need, sorted(missed))
         had = [(r, _claimed(r, rv["rounds"])) for r in own]
         owed = {p: need for p in sorted(missed)
-                if not any(p not in (r.get("owed") or {}) and claimed.get(p)
-                           and _holds(root, "HEAD", p, str(r["stamp"][p])) for r, claimed in had)}
+                if not any(_showed(root, rv, r, p, claimed, fork, shown, cache)
+                           for r, claimed in had)}
         # What a later rule needs to link rounds: HEAD now, the files cut short, older diff starts.
         link = {"head": (_git(root, "rev-parse", "--verify", "--quiet", "HEAD") or "").strip() or None,
                 "clipped": meta["clipped"], "from": {p: since[p] for p in files if since.get(p)}}

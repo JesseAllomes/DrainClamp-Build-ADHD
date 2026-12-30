@@ -1,5 +1,6 @@
 """Gate 6 checks for dc_review.py: a file a round left out stays owed until a packet shows it."""
 import home_guard  # noqa: F401  first: a throwaway home, never the real one
+import json
 import os
 import sys
 import tempfile
@@ -253,6 +254,146 @@ put(u, "a.py", ONE)
 code, out = state(u)
 check("case e: committed content restored without a round is no clean pass",
       not (code == 0 and "REVIEW-PASS" in out and "uncommitted changes only" not in out), out)
+
+# f: shown whole, narrowed away, then edited and the edit shown: the first packet still counts
+u, fork = branch("o-kept")
+review(u, "--base", fork)
+c1 = sha(u)
+put(u, "b.py", "b = 1\n")
+commit(u, "b")
+review(u, "--base", c1)
+put(u, "a.py", TWO)
+review(u, "--base", "HEAD")
+passes("case f: shown whole, narrowed away, then edited", u, False)
+
+
+def later(u):
+    """Commit, then a late round that does not hold a.py."""
+    commit(u, "after")
+    c2 = sha(u)
+    put(u, "c.py", "c = 1\n")
+    commit(u, "c")
+    review(u, "--base", c2, "--only", "c.py")
+
+
+def resolved(name, reopen):
+    """R1 shows a.py from the needed base and its checked fix writes it."""
+    u, fork = branch(name)
+    put(u, "b.py", "b = 1\n")
+    commit(u, "b")
+    fixed(u, "R1", fork, TWO)
+    if reopen:
+        fid = side(u)["findings"][-1]["id"]
+        got = [rv(u, "resolve", "--id", fid, "--reopen", "--note", "fixture"),
+               rv(u, "decide", "--set", fid + "=waive:fixture")]
+        check(name + " set-up: reopened, then waived, so only a debt can block",
+              all(c == 0 for c, _ in got) and side(u)["findings"][-1]["status"] == "waived", got)
+    later(u)
+    return u, fork
+
+
+u, fork = resolved("o-resolved", False)
+passes("case g: fixed and resolved by the showing round, then narrowed away", u, False)
+u, fork = resolved("o-reopened", True)
+owed("case g: the showing round's ticket was reopened", u, fork)
+
+# h: a skip holds no packet
+u, fork = branch("o-skipped")
+got = rv(u, "skip", "--milestone", "m1", "--base", fork, "--reason", "fixture")
+check("case h set-up: skipped", got[0] == 0, got)
+put(u, "a.py", TWO)
+review(u, "--base", "HEAD")
+owed("case h: a skip, then a late base on the branch", u)
+merge(u)
+review(u, "--base", "HEAD")
+owed("case h: merged, same late base again", u, fork)
+
+# i: a first round that saw HEAD only held no commit
+u = fresh_repo("o-head")
+put(u, "a.py", FILL)
+commit(u, "fill")
+start = sha(u)
+put(u, "a.py", ONE)
+commit(u, "one")
+put(u, "a.py", TWO)
+review(u)
+check("case i set-up: the first round saw HEAD only", side(u)["rounds"][-1].get("head_only"), side(u)["rounds"][-1])
+commit(u, "two")
+put(u, "c.py", "c = 1\n")
+commit(u, "c")
+review(u, "--base", start, "--only", "c.py")
+got = seen(u)
+check("case i set-up: round finished, committed line in the packet: False", got == (True, False), got)
+code, out = state(u)
+check("case i: then narrowed away from a real base, the pass is labelled and names the file",
+      code == 0 and "uncommitted changes only" in out and "a.py" in out, out)
+
+
+def old_record(u, paths=("a.py",)):
+    """The last round as an older version wrote it: a.py stamped, no note of what it left out."""
+    path = u / ".agent" / "drainclamp-project.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    r = data["review"]["rounds"][-1]
+    for key in ("left_out", "unbased", "owed"):
+        r.pop(key, None)
+    r["stamp"].update(dc_review._stamps(u, list(paths)))
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+# j: an old late base
+u, fork = branch("o-old")
+put(u, "a.py", TWO)
+review(u, "--base", "HEAD")
+code, out = state(u)
+check("case j set-up: a current record that showed a.py says nothing of an old record",
+      "can't be shown" not in out, out)
+old_record(u)
+check("case j set-up: an old record that stamped a.py",
+      "a.py" in side(u)["rounds"][-1]["stamp"] and not noted(u), side(u)["rounds"][-1])
+merge(u)
+later(u)
+got = seen(u)
+check("case j set-up: round finished, committed line in the packet: False", got == (True, False), got)
+code, out = state(u)
+check("case j: an old late base, merged, then narrowed away: labelled, a.py named as not showable",
+      code == 0 and "uncommitted changes only" in out and "can't be shown, old record: a.py" in out, out)
+
+# m: a later round from the true start settles what it shows, and only that
+u, fork = branch("o-settled")
+put(u, "a.py", TWO)
+put(u, "b.py", "b = 1\n")
+review(u, "--base", "HEAD")
+old_record(u, ("a.py", "b.py"))
+check("case m set-up: an old record that stamped a.py and b.py",
+      {"a.py", "b.py"} <= set(side(u)["rounds"][-1]["stamp"]) and not noted(u), side(u)["rounds"][-1])
+merge(u)
+commit(u, "after")
+review(u, "--base", fork, "--only", "a.py")
+code, out = state(u)
+lost = out.partition("can't be shown, old record:")[2].partition(")")[0]
+check("case m: a later round from the true start showed a.py: labelled, only b.py still not showable",
+      code == 0 and "uncommitted changes only" in out and "b.py" in lost and "a.py" not in lost, out)
+
+# k: written by a fix, never in the packet
+u, fork = branch("o-unread")
+c1 = sha(u)
+put(u, "b.py", "b = 1\n")
+commit(u, "b")
+fixed(u, "R1", c1, TWO)
+r = side(u)["rounds"][-1]
+check("case k set-up: a.py stamped, not in the packet", "a.py" in r["stamp"] and "a.py" not in r["files"], r)
+later(u)
+owed("case k: written by a fix, never shown", u)
+
+# l: an aborted round
+u, fork = branch("o-abort")
+green(u)
+got = [rv(u, "packet", "--milestone", "m1", "--base", fork)]
+got.append(rv(u, "abort", "--round", "R1", "--reason", "fixture"))
+check("case l set-up: aborted", got[0][0] == 0 and side(u)["rounds"][-1].get("aborted"), got)
+put(u, "a.py", TWO)
+review(u, "--base", "HEAD")
+owed("case l: an aborted round", u)
 
 print(f"\n{len(fails)} failed" + (": " + "; ".join(fails) if fails else ""))
 sys.exit(1 if fails else 0)
