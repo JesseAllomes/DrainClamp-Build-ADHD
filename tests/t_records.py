@@ -158,7 +158,8 @@ review_block()
 ticket()
 check("no kept file names a folder after a record and a ticket", not leaks(), leaks())
 kept = fix()["records_at"]
-check("records_at keeps only tree and status", kept and all(set(v) == {"tree", "status"} for v in kept.values()), kept)
+check("records_at keeps only tree, status and when",
+      kept and all(set(v) == {"tree", "status", "when"} for v in kept.values()), kept)
 
 
 # 2. files an older release wrote: whole records, absolute paths, pins over them
@@ -213,6 +214,101 @@ data["old"]["status"] = "pass"
 (agent / "verify-records.json").write_text(json.dumps(data), encoding="utf-8")
 rc, out = script("dc_review.py", "scope", "--round", "R1")
 check("a flipped status is still a breach", rc == 4 and "old" in out, out)
+
+# 3. a check that never got its turn during a fix is not a forged record; a null tree is no pass
+ms = dc_verify.TIER_RECORD_PREFIX + "milestone"
+records_file = agent / "verify-records.json"
+
+
+def breach_after(was, **now):
+    """The breach list when the milestone record goes from `was` (None: absent) to `now`."""
+    base = {"digest": "d", "when": "2026-01-01T00:00:00+00:00", "log": ""}
+    records_file.write_text(json.dumps({ms: {**base, **was}} if was else {}), encoding="utf-8")
+    pins, old = dc_review.record_pins(root), dc_verify.load_records(agent)
+    records_file.write_text(json.dumps({ms: {**base, "when": "2026-01-01T00:00:02+00:00", **now}}),
+                            encoding="utf-8")
+    return dc_review.record_breach(root, pins, old)
+
+
+passed = {"status": "pass", "tree": dc_verify.tree_fingerprint(root)}
+for label, was in (("new", None), ("replaced", passed)):
+    got = breach_after(was, status="not-run", tree=None)
+    check(f"a {label} not-run record with no tree is no breach", got == [], got)
+    got = breach_after(was, status="pass", tree=None)
+    check(f"a {label} pass with no tree is a breach", got == [ms], got)
+for label, now in (("a fail with no tree", {"status": "fail", "tree": None}),
+                   ("a not-run record naming another tree", {"status": "not-run", "tree": "0" * 40}),
+                   ("a record with no tree key", {"status": "not-run"}),
+                   ("an odd spelling of not-run", {"status": "NOT-RUN", "tree": None})):
+    got = breach_after(passed, **now)
+    check(f"{label} is a breach", got == [ms], got)
+got = breach_after(passed, status="not-run", tree=None, when="2000-01-01T00:00:00+00:00")
+check("a not-run record older than the pin is a breach", got == [ms], got)
+got = breach_after(passed, status="fail", tree=None, never_ran=True)
+check("a fail with no tree from a run where a check never ran is no breach", got == [], got)
+got = breach_after(passed, status="fail", tree=None, never_ran=True, when="2000-01-01T00:00:00+00:00")
+check("the same fail older than the pin is a breach", got == [ms], got)
+
+records_file.unlink()
+old_files()
+dc_verify.save_record(agent, ms, dc_verify.verify_digest(root), "not-run", "verify.log", None)
+rc, out = script("dc_review.py", "scope", "--round", "R1")
+check("scope passes after a run that never got its turn", rc == 0, out)
+check("and that record holds", dc_verify.record_hold(root).startswith("NOT RUN: the milestone check"),
+      dc_verify.record_hold(root))
+
+
+# 4. the same through `scope`: a fix pinned now, and one pinned before `records_at` kept `when`
+def pinned_fix(slim: bool):
+    """A new ticket over a passing milestone record; `slim` cuts its pins as 1.23.0 left them."""
+    records_file.write_text(json.dumps({ms: {
+        "digest": dc_verify.verify_digest(root), "tree": dc_verify.tree_fingerprint(root), "status": "pass",
+        "when": "2026-01-01T00:00:00+00:00", "log": ""}}), encoding="utf-8")
+    (agent / "drainclamp-project.json").unlink()
+    review_block()
+    ticket()
+    if slim:
+        data = json.loads((agent / "drainclamp-project.json").read_text(encoding="utf-8"))
+        was = data["review"]["rounds"][0]["fix"]
+        was["records_at"] = {rid: {"tree": r["tree"], "status": r["status"]} for rid, r in was["records_at"].items()}
+        (agent / "drainclamp-project.json").write_text(json.dumps(data), encoding="utf-8")
+
+
+def scope():
+    return script("dc_review.py", "scope", "--round", "R1")
+
+
+def put(**changes):
+    now = json.loads(records_file.read_text(encoding="utf-8"))
+    now[ms].update(changes)
+    records_file.write_text(json.dumps(now), encoding="utf-8")
+
+
+pinned_fix(False)
+put(status="not-run", tree=None, when="2000-01-01T00:00:00+00:00")
+rc, out = scope()
+check("scope takes no not-run record older than its pin", rc == 4 and ms in out, out)
+
+for slim, kind in ((False, "a new pin"), (True, "a pin with no time")):
+    pinned_fix(slim)
+    first, second = scope(), scope()
+    check(f"{kind}: unchanged records pass scope, twice", first[0] == 0 and second[0] == 0, (first, second))
+    check(f"{kind}: keeps its shape", all(("when" in r) != slim for r in fix()["records_at"].values()),
+          fix()["records_at"])
+    pinned_fix(slim)
+    dc_verify.save_record(agent, ms, dc_verify.verify_digest(root), "not-run", "", None)
+    rc, out = scope()
+    check(f"{kind}: a real not-run record after it is no breach, and still holds",
+          rc == 0 and dc_verify.record_hold(root).startswith("NOT RUN: the milestone check"), out)
+    pinned_fix(slim)
+    dc_verify.save_record(agent, ms, dc_verify.verify_digest(root), "pass", "", dc_verify.tree_fingerprint(root))
+    rc, out = scope()
+    check(f"{kind}: a real pass after it is no breach", rc == 0, out)
+    for label, changes in (("a flipped status", {"status": "fail"}), ("a pass with no tree", {"tree": None})):
+        pinned_fix(slim)
+        put(**changes)
+        rc, out = scope()
+        check(f"{kind}: {label} is a breach", rc == 4 and ms in out, out)
 
 print()
 print("FAILURES:", fails if fails else "none")

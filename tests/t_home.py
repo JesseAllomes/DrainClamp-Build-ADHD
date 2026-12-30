@@ -53,6 +53,31 @@ rc, out, real = suite("where", "import subprocess\nprint(Path.home() != real, os
                       "\n      subprocess.run(['git', 'config', '--global', 'user.name'], capture_output=True, text=True).stdout.strip())")
 check("home, ~ and git's global config are the suite's own", rc == 0 and "True True t" in out, out)
 
+
+def left(name, names, fixtures=False):
+    """Which of `names`, set by the caller, a suite still sees."""
+    saved = dict(os.environ)
+    os.environ.pop("DC_FIXTURES", None)
+    os.environ.update({k: str(tmp / f"{name}-{k}") for k in names})
+    if fixtures:
+        os.environ["DC_FIXTURES"] = str(tmp / "fixtures")
+    try:
+        rc, out, _ = suite(name, f"print('left:', [k for k in {names!r} if k in os.environ])")
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+    return rc, out
+
+
+OWN = ["DRAINCLAMP_HOME", "DC_QUEUE_DIR"]
+rc, out = left("alone", OWN)
+check("a suite started alone drops the caller's registry and queue", rc == 0 and "left: []" in out, out)
+rc, out = left("runner", OWN, fixtures=True)
+check("under the runner its registry and queue stay", rc == 0 and f"left: {OWN}" in out, out)
+rc, out = left("config-homes", ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME",
+                              "CLAUDE_PID"])
+check("the caller's config folders never reach a suite", rc == 0 and "left: []" in out, out)
+
 TEMP_ROOT = json.dumps(str(tmp / "repo"))
 for name, body, bad in (
         ("settings", "(real / '.claude/settings.json').write_bytes(b'{}')", True),
@@ -66,6 +91,12 @@ for name, body, bad in (
         ("live-swarm-lock", "(real / '.drainclamp/swarm.lock').write_bytes(b'{\"pid\": 1}')", False),
         ("live-claim-lock", "(real / '.drainclamp/swarm-ab12.lock').write_bytes(b'{\"pid\": 1}')", False),
         ("live-swarm-half", "(real / '.drainclamp/.swarm.json.123.tmp').write_bytes(b'{')", False),
+        ("live-settings", "(real / '.drainclamp/run.json').write_bytes(b'{\"places\": 2}')", False),
+        ("live-passes", "(real / '.drainclamp/passes.json').write_bytes(b'{}')", False),
+        ("live-ticket", "(real / '.drainclamp/queue').mkdir()\n(real / '.drainclamp/queue/1-2').write_bytes(b'{\"folder\": \"D:/work\"}')\n"
+                        "(real / '.drainclamp/queue/.gate').write_bytes(b'')", False),
+        ("queue-temp", "(real / '.drainclamp/queue').mkdir()\n(real / '.drainclamp/queue/1-2').write_text(str(real), encoding='utf-8')", True),
+        ("passes-temp", "(real / '.drainclamp/passes.json').write_text(str(real), encoding='utf-8')", True),
         ("swarm-temp", "(real / '.drainclamp/swarm.json').write_text(str(real), encoding='utf-8')", True),
         ("other-tmp", "(real / '.drainclamp/.config.json.123.tmp').write_bytes(b'{')", True)):
     rc, out, real = suite(name, body)

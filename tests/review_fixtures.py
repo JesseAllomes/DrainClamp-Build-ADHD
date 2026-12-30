@@ -4,6 +4,7 @@ A suite sets DRAINCLAMP_HOME before it imports this. Each process gets one tempo
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ sys.path.insert(0, str(SCRIPTS))
 import dc_project  # noqa: E402
 import dc_review  # noqa: E402
 import dc_state  # noqa: E402
+import dc_testrepo  # noqa: E402
 import dc_verify  # noqa: E402
 
 fails = []
@@ -45,17 +47,34 @@ def git(root, *args):
     subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
 
 
+seeds = {}
+
+
+def seed(sub) -> Path:
+    """A repository with b.py committed as `base`, made once per `sub`; make_repo copies it without starting git."""
+    if sub not in seeds:
+        top = dc_testrepo.copy(tmp / f"seed-{len(seeds)}")
+        config = top / ".git" / "config"
+        # no autocrlf line: the system's line endings apply, as after `git init`
+        config.write_text(config.read_text(encoding="utf-8").replace(
+            dc_testrepo.CONFIG, "[user]\n\temail = t@example.com\n\tname = t\n"
+            "[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n"), encoding="utf-8", newline="\n")
+        (top / ".git" / "hooks").mkdir()
+        (top / ".git" / "info").mkdir()
+        (top / sub).mkdir(parents=True, exist_ok=True)
+        (top / sub / "b.py").write_text("X = 1\n", encoding="utf-8")
+        git(top / sub, "add", "b.py")
+        git(top / sub, "commit", "-q", "--amend", "--reset-author", "-m", "base")
+        seeds[sub] = top
+    return seeds[sub]
+
+
 def make_repo(name, sub="") -> Path:
     root = tmp / name / sub
     (root / ".agent").mkdir(parents=True)
-    git(tmp / name, "init", "-q")
+    shutil.copytree(seed(sub), tmp / name, dirs_exist_ok=True)
     if sub:
         (root / ".drainclamp-project").write_bytes(b"")
-    git(root, "config", "user.email", "t@example.com")
-    git(root, "config", "user.name", "t")
-    (root / "b.py").write_text("X = 1\n", encoding="utf-8")
-    git(root, "add", "b.py")
-    git(root, "commit", "-qm", "base")
     text = dc_state.template_text().replace(
         "<!-- DC:ROADMAP -->\n| id | goal | files | status |\n|---|---|---|---|\n",
         f"<!-- DC:ROADMAP -->\n{ROADMAP}\n")
@@ -64,6 +83,18 @@ def make_repo(name, sub="") -> Path:
     (root / ".agent" / "drainclamp-state.md").write_text(text, encoding="utf-8")
     (root / "a.py").write_text(A_PY, encoding="utf-8", newline="\n")
     return root
+
+
+built = {}
+
+
+def ready(key, name, build, start=None):
+    """A copy of the repository `build` made, built once per `key`. The built one is never handed out or changed."""
+    if key not in built:
+        root = (start or make_repo)("ready-" + name)
+        built[key] = (root, build(root))
+    shutil.copytree(built[key][0], tmp / name)
+    return tmp / name
 
 
 def rv(root, *args, stdin=None):
@@ -104,18 +135,102 @@ FIX = A_PY.replace("range(len(items) - 1)", "range(len(items))")
 
 def fixing_repo(name, *batch):
     """A repo whose round R1 holds critic-a's findings, confirmed and decided `fix`."""
-    root = make_repo(name)
-    rv(root, "config", "--mode", "milestone")
-    green(root)
-    rv(root, "packet", "--milestone", "m1")
-    rv(root, "run", "--round", "R1", "--role", "critic-a", "--model", "sonnet")
-    rv(root, "run", "--round", "R1", "--role", "refuter", "--model", "sonnet")
-    rv(root, "ingest", "--round", "R1", "--role", "critic-a", "--file", "-", stdin="\n".join(batch))
-    ids = [f["id"] for f in side(root)["findings"]]
-    rv(root, "adjudicate", "--round", "R1", "--file", "-",
-       stdin="\n".join(json.dumps({"id": i, "verdict": "CONFIRMED", "note": "fixture"}) for i in ids))
-    rv(root, "decide", *[a for i in ids for a in ("--set", f"{i}=fix")])
+    def build(root):
+        rv(root, "config", "--mode", "milestone")
+        green(root)
+        rv(root, "packet", "--milestone", "m1")
+        rv(root, "run", "--round", "R1", "--role", "critic-a", "--model", "sonnet")
+        rv(root, "run", "--round", "R1", "--role", "refuter", "--model", "sonnet")
+        rv(root, "ingest", "--round", "R1", "--role", "critic-a", "--file", "-", stdin="\n".join(batch))
+        ids = [f["id"] for f in side(root)["findings"]]
+        rv(root, "adjudicate", "--round", "R1", "--file", "-",
+           stdin="\n".join(json.dumps({"id": i, "verdict": "CONFIRMED", "note": "fixture"}) for i in ids))
+        rv(root, "decide", *[a for i in ids for a in ("--set", f"{i}=fix")])
+    return ready(("fixing", *batch), name, build)
+
+
+def clean_round(name):
+    """A repo whose round R1 has one critic run without findings and is not finished."""
+    def build(root):
+        rv(root, "config", "--mode", "milestone")
+        green(root)
+        packet = rv(root, "packet", "--milestone", "m1")
+        rv(root, "run", "--round", "R1", "--role", "critic-a", "--model", "test")
+        rv(root, "ingest", "--round", "R1", "--role", "critic-a", "--file", "-", stdin="NO FINDINGS\n")
+        return packet
+    root = ready("clean", name, build)
+    rc, out = built["clean"][1]
+    check(name + " packet created", rc == 0 and [r["id"] for r in side(root)["rounds"]] == ["R1"], out)
     return root
+
+
+def put(root, rel, text):
+    (root / rel).write_text(text, encoding="utf-8", newline="\n")
+
+
+def commit(root, note="work"):
+    git(root, "add", "-A", "--", ".", ":(exclude).agent")
+    git(root, "commit", "-q", "-m", note)
+
+
+def sha(root):
+    return dc_review._git(root, "rev-parse", "HEAD").strip()
+
+
+def fresh_repo(name):
+    """a.py, b.py and c.py committed on main."""
+    def build(root):
+        put(root, "c.py", "C = 1\n")
+        commit(root, "start")
+        git(root, "branch", "-M", "main")
+        rv(root, "config", "--mode", "milestone")
+    return ready("fresh", name, build)
+
+
+def review(root, *args, mid="m1", packet_exit=0):
+    """One round, packet to finish. A set-up step that exits wrong fails by name, or later checks pass on nothing."""
+    green(root)
+    code, out = rv(root, "packet", "--milestone", mid, *args)
+    if code != packet_exit:
+        check(f"setup: review() packet exit {code}, wanted {packet_exit}", False, out)
+    if code:
+        return code, out
+    rid = side(root)["rounds"][-1]["id"]
+    for step, more, stdin in (("run", ("--model", "sonnet"), None), ("ingest", ("--file", "-"), "NO FINDINGS\n")):
+        c, o = rv(root, step, "--round", rid, "--role", "critic-a", *more, stdin=stdin)
+        if c:
+            check(f"setup: review() {step} exit {c}", False, o)
+    code, done = rv(root, "finish", "--round", rid)
+    return code, out + done
+
+
+def state(root, mid="m1"):
+    code, out = rv(root, "check", "--milestone", mid)
+    return code, out
+
+
+def listed(root, key="unreviewed"):
+    out = rv(root, "check", "--milestone", "m1", "--json")[1]
+    try:
+        return json.loads(out).get(key)
+    except ValueError:
+        return out
+
+
+def held(name, root, *files):
+    code, out = rv(root, "check", "--milestone", "m1", "--json")
+    try:
+        got = json.loads(out)
+    except ValueError:
+        got = {}
+    check(name, code == 6 and got.get("verdict") == "NOT-RUN" and got.get("unreviewed") == sorted(files),
+          f"{got.get('verdict')} {got.get('detail')} {got.get('unreviewed')}")
+
+
+def passed(name, root):
+    code, out = state(root)
+    check(name, code == 0 and "REVIEW-PASS" in out, out)
+    return out
 
 
 def transcript(name, agent_type, *messages, folder=None, usage=None):
@@ -134,3 +249,44 @@ def transcript(name, agent_type, *messages, folder=None, usage=None):
     (folder / f"agent-{name}.meta.json").write_text(
         json.dumps({"agentType": f"drainclamp-build-adhd:{agent_type}"}), encoding="utf-8")
     return path
+
+
+def on_branch(name):
+    """a.py changed in a commit on a branch ahead of main."""
+    root = fresh_repo(name)
+    git(root, "checkout", "-q", "-b", "work")
+    put(root, "a.py", A_PY + "# one\n")
+    commit(root)
+    return root
+
+
+def verify(root, *args):
+    p = subprocess.run([sys.executable, "-B", str(SCRIPTS / "dc_verify.py"), "--root", str(root),
+                        "--allow-no-state", *args], capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr
+
+
+ENTRY = {"id": "own", "argv": ["python", "check.py"], "cwd": ".", "tier": "milestone"}
+
+
+def record(root, status):
+    digest = dc_verify.digest_for(ENTRY["argv"], ".")
+    return verify(root, "--record", "own", "--digest", digest, "--status", status)
+
+
+def failing(name, sub="", crlf=False):
+    """A project with an uncommitted file and a real recorded milestone fail on it."""
+    root = make_repo(name, sub)
+    block = root / ".agent" / "verify.json"
+    block.write_text(json.dumps([ENTRY]), encoding="utf-8")
+    st(root, "--set", "VERIFY", "--file", str(block))
+    if crlf:
+        git(root, "config", "core.autocrlf", "true")
+    (root / "n.py").write_bytes(b"N = 1\r\n" if crlf else b"N = 1\n")
+    record(root, "fail")
+    verify(root, "--tier", "milestone")
+    return root
+
+
+def closes(root):
+    return set_roadmap(root, "done")

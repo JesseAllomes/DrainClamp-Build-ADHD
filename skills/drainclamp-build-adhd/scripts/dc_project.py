@@ -240,7 +240,12 @@ def close_line(root: Path, data: dict, rows: list[dict], mid: str) -> str:
     the last open one under `final`. Saying so here spares a resumed agent the refused
     roadmap write (NOT-RUN) that would otherwise be its first sign of the gate.
     Blocking findings come first in every mode but off, as they do in the guard.
+    Before all of them, as there: a `check_hold`, in every mode, so no close is offered.
     """
+    import dc_review  # deferred: dc_review imports this module
+    hold = dc_review.check_hold(root)
+    if hold:
+        return f"do not close the milestone yet: {hold}"
     review = data.get("review") if isinstance(data.get("review"), dict) else {}
     cfg = review.get("config") if isinstance(review.get("config"), dict) else {}
     mode = cfg.get("mode", "off")
@@ -254,13 +259,13 @@ def close_line(root: Path, data: dict, rows: list[dict], mid: str) -> str:
                     f"dc_review.py status), then {CLOSE}")
     if mode != "milestone" and not (mode == "final" and last_open):
         return CLOSE
-    import dc_review  # deferred: dc_review imports this module
     try:
         name = dc_review.verdict(root, data, mid)[0]
+        label = dc_review.shown_label(root, dc_review.review_of(data), mid, name)
     except DcError:
-        name = "UNREADABLE"
+        name = label = "UNREADABLE"
     if name in ("REVIEW-PASS", "REVIEW-SKIPPED"):
-        return f"Gate 6 {name}; {CLOSE}"
+        return f"Gate 6 {label}; {CLOSE}"
     return f"Gate 3 milestone tier, then Gate 6 (dc_review.py check: {name}), then {CLOSE}"
 
 
@@ -663,17 +668,20 @@ def fanout(data: dict, root: Path, mid: str, no_subagents: bool = False,
 
 
 def default_verify(root: Path) -> str:
-    """The milestone-tier DC:VERIFY runner as a command line, or a pointer to the conductor."""
-    text = _dcio.read_text(root / _dcio.AGENT_DIR_NAME / _dcio.STATE_NAME)
-    try:
-        entries = dc_state.validate_verify_block(
-            dc_state.State.parse(text).sections["VERIFY"]) if text else []
-    except DcError:
-        entries = []
-    for e in entries:
-        if e["tier"] == "milestone":
-            return " ".join(e["argv"])
-    return "(no DC:VERIFY milestone runner: ask the conductor)"
+    """The first fast-tier DC:VERIFY command as a line; without one the first milestone-tier
+    command, through dc_run.py; without either a pointer to the conductor."""
+    argv, cwd = _fast_verify_argv(root)
+    lead = ""
+    if not argv:
+        argv, cwd = _tier_verify_argv(root, "milestone")
+        lead = f'python "{_run_script()}" run -- '
+    if not argv:
+        return "(no DC:VERIFY fast or milestone runner: ask the conductor)"
+    return lead + " ".join(argv) + ("" if cwd == "." else f" (in {cwd})")
+
+
+def _run_script() -> str:
+    return (Path(__file__).resolve().parent / "dc_run.py").as_posix()
 
 
 def brief(data: dict, root: Path, mid: str, cid: str, budget: int = 40000,
@@ -703,6 +711,7 @@ def brief(data: dict, root: Path, mid: str, cid: str, budget: int = 40000,
         lines += [f"Plan: {rel} (read ## Interfaces and ### {cid})",
                   f"Test to write or pass: {_clip(planned[0].split(': ', 1)[1])}"]
     lines += [f"Verify: {verify or default_verify(root)}",
+              f'Run every check as: python "{_run_script()}" run -- <command>',
               f"Branch: {branch}",
               f"Worktree: {tree}",
               f"Token budget: {budget}",
@@ -710,8 +719,9 @@ def brief(data: dict, root: Path, mid: str, cid: str, budget: int = 40000,
               "Commits stay local on the dc/* branch; never push.",
               "Tests: pytest side by side (-n). Fails only side by side: run it alone, fix what it shares, keep -n.",
               "While working: changed tests only, last failures first; the full suite once, on the joined code.",
-              "One full run at a time per PC, and one git-heavy suite at a time.",
-              "Wait by the background task's own notice, never a sleep-and-grep loop; nothing may outlive the run.",
+              "One full run at a time per PC, and one git-heavy suite at a time: the one queue holds this.",
+              "Wait by the background task's own notice (or dc_run.py wait <log>): no sleep loops, "
+              "never a sleep-and-grep loop; nothing may outlive the run.",
               "Report: commit hashes, verify result, anything left."]
     return lines[:30]
 
@@ -853,7 +863,7 @@ def create_project(charter: dict, home: str | None, location: str | None = None,
     target = parent / slug
     if target.exists():
         raise DcError(f"{target} already exists; pick another name")
-    git = shutil.which("git")
+    git = _dcio.which("git")
     if git is None:
         raise DcError("git is not on PATH; a project needs its own repository")
     stamp = _iso(now or _now())
@@ -999,6 +1009,11 @@ def autocommit_cfg(data: dict) -> dict:
 
 def _fast_verify_argv(root: Path) -> tuple[list[str], str]:
     """First DC:VERIFY entry of the fast tier, or []."""
+    return _tier_verify_argv(root, "fast")
+
+
+def _tier_verify_argv(root: Path, tier: str) -> tuple[list[str], str]:
+    """First DC:VERIFY entry of this tier, or []."""
     text = _dcio.read_text(root / _dcio.AGENT_DIR_NAME / _dcio.STATE_NAME)
     try:
         entries = dc_state.validate_verify_block(
@@ -1006,7 +1021,7 @@ def _fast_verify_argv(root: Path) -> tuple[list[str], str]:
     except DcError:
         entries = []
     for e in entries:
-        if e["tier"] == "fast":
+        if e["tier"] == tier:
             return list(e["argv"]), e.get("cwd") or "."
     return [], "."
 
@@ -1111,10 +1126,18 @@ def commit_step(root: Path, mid: str, cid: str = "", verified: bool = False,
     if not cfg["enabled"]:
         return ["NOT COMMITTED: auto-commit is off for this project "
                 "(dc_project.py config --autocommit on)"]
-    if not verified:
-        import dc_review  # deferred: dc_review imports this module
-        vouched, why = dc_review.tier_record(root)
-        if not vouched:
+    import dc_verify
+    hold = dc_verify.record_hold(root)
+    if hold:  # --verified does not get round it, and only the hold's own way out clears it
+        return [f"NOT COMMITTED: {hold}"]
+    import dc_review  # deferred: dc_review imports this module
+    vouched, why = dc_review.tier_record(root)
+    if not vouched:
+        failed = dc_review.failed_tier(root)
+        if failed:  # a recorded fail on these very files: --verified does not get round it either
+            return [f"NOT COMMITTED: the step's DC:VERIFY tier is not verified: {why}; "
+                    f"run dc_verify.py --tier {failed} again"]
+        if not verified:
             return [f"NOT COMMITTED: the step's DC:VERIFY tier is not verified: {why}; "
                     "run dc_verify.py --tier fast, or pass --verified only after it passes"]
     chunk = _find(data["chunks"].get(mid, []), cid, f"chunk in {mid}") if cid else None

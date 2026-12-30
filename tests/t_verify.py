@@ -17,8 +17,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "skills" / "drainclamp-build-adhd" / "scripts"
 os.environ.setdefault("DRAINCLAMP_HOME", tempfile.mkdtemp(prefix="dcreg-"))  # never the real registry
+os.environ["DC_QUEUE_DIR"] = tempfile.mkdtemp(prefix="dcqueue-")  # own queue and passes
+os.environ.pop("DC_SLOT", None)
 sys.path.insert(0, str(SCRIPTS))
 import _dcio  # noqa: E402
+import dc_review  # noqa: E402
 import dc_selftest  # noqa: E402
 import dc_verify  # noqa: E402
 
@@ -321,6 +324,21 @@ with patch.object(dc_verify.subprocess, 'run', return_value=arrow_names):
     arrow_base_paths, _ = dc_verify.changed_files(unicode_repo, 'HEAD')
 check('NUL base names preserve literal arrows and spaces',
       arrow_base_paths == [' spaces .py', 'literal -> arrow.py'], repr(arrow_base_paths))
+# A committed rename lists the old name too, with a base that has a history and with a bare tree.
+moved_repo = Path(tempfile.mkdtemp(prefix='dcmoved-'))
+def git_moved(*args):
+    subprocess.run(['git', '-c', 'user.email=t@example.invalid', '-c', 'user.name=test', *args],
+                   cwd=moved_repo, check=True, capture_output=True)
+git_moved('init', '-q')
+(moved_repo / 'a.py').write_text(''.join(f'x{i} = {i}\n' for i in range(20)), encoding='utf-8')
+git_moved('add', '.')
+git_moved('commit', '-qm', 'base')
+git_moved('mv', 'a.py', 'b.txt')
+git_moved('commit', '-qm', 'moved')
+for label, base in (('a commit base', 'HEAD~1'), ('a tree base', 'HEAD~1^{tree}')):
+    moved, _ = dc_verify.changed_files(moved_repo, base)
+    check(f'a committed rename lists both names against {label}', moved == ['a.py', 'b.txt'], repr(moved))
+
 agent_utf8 = unicode_repo / '.agent'
 agent_utf8.mkdir()
 approved_entry = {'id': 'host', 'argv': ['custom-check'], 'cwd': '.', 'tier': 'fast'}
@@ -356,13 +374,13 @@ local_runner.chmod(0o755)
 for runner in (str(local_runner), './' + local_runner.name):
     with patch.object(dc_verify._dcio, 'run_sandboxed') as execution:
         local_row = dc_verify.run_entry({'id': 'local', 'argv': [runner],
-                                        'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8)
+                                        'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8, classic=True)
     check('repository executable requires approval ' + runner,
           local_row['status'] == dc_verify.APPROVAL and not execution.called)
 with patch.dict(os.environ, {'PATH': '.'}):
     with patch.object(dc_verify._dcio, 'run_sandboxed') as execution:
         local_row = dc_verify.run_entry({'id': 'path-local', 'argv': ['pytest'],
-                                        'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8)
+                                        'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8, classic=True)
     check('relative PATH resolves in execution cwd and refuses local runner',
           local_row['status'] == dc_verify.APPROVAL and not execution.called)
 external_link = Path(tempfile.mkdtemp(prefix='dc-exe-link-')) / local_runner.name
@@ -373,14 +391,14 @@ except (OSError, NotImplementedError):
 else:
     with patch.object(dc_verify._dcio, 'run_sandboxed') as execution:
         link_row = dc_verify.run_entry({'id': 'linked', 'argv': [str(external_link)],
-                                       'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8)
+                                       'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8, classic=True)
     check('external executable symlink into repository refuses',
           link_row['status'] == dc_verify.APPROVAL and not execution.called)
 external_argv = [sys.executable, '-m', 'pytest']
 with patch.object(dc_verify._dcio, 'run_sandboxed',
                   return_value=_dcio.RunResult(external_argv, '.', 0, '', '', 0.1)) as execution:
     external_row = dc_verify.run_entry({'id': 'external', 'argv': external_argv,
-                                       'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8)
+                                       'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8, classic=True)
 check('external interpreter executes pinned path but preserves original argv',
       external_row['status'] == dc_verify.PASS and external_row['argv'] == external_argv
       and execution.call_args.args[0][0] == str(Path(sys.executable).resolve()))
@@ -395,7 +413,7 @@ outside_go.write_text('package main', encoding='utf-8')
 for target in (str(outside_go), '../outside.go'):
     with patch.object(dc_verify._dcio, 'run_sandboxed') as execution:
         format_row = dc_verify.run_entry({'id': 'format', 'argv': [str(formatter), '-l', target],
-                                         'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8)
+                                         'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8, classic=True)
     check('gofmt escaping path refuses ' + target,
           format_row['status'] in (dc_verify.APPROVAL, dc_verify.UNSAFE) and not execution.called)
 escape_go = unicode_repo / 'escape.go'
@@ -406,33 +424,33 @@ except (OSError, NotImplementedError):
 else:
     with patch.object(dc_verify._dcio, 'run_sandboxed') as execution:
         format_row = dc_verify.run_entry({'id': 'format', 'argv': [str(formatter), '-l', 'escape.go'],
-                                         'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8)
+                                         'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8, classic=True)
     check('gofmt symlink escape refuses', format_row['status'] in (dc_verify.APPROVAL, dc_verify.UNSAFE)
           and not execution.called)
 with patch.object(dc_verify._dcio, 'run_sandboxed',
                   return_value=_dcio.RunResult([str(formatter), '-l', '.'], '.', 0, 'bad.go\n', '', 0.1)):
     valid_format = dc_verify.run_entry({'id': 'format', 'argv': [str(formatter), '-l', '.'],
-                                       'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8)
+                                       'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8, classic=True)
 check('valid gofmt remains output sensitive', valid_format['status'] == dc_verify.FAIL)
 
 with patch.dict(os.environ, {'PATH': str(formatter.parent)}):
     with patch.object(dc_verify._dcio, 'run_sandboxed',
                       return_value=_dcio.RunResult(['gofmt', '-l', '.'], '.', 0, '', '', 0.1)) as execution:
         pinned_row = dc_verify.run_entry({'id': 'pinned', 'argv': ['gofmt', '-l', '.'],
-                                         'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8)
+                                         'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8, classic=True)
     check('PATH runner is pinned externally in executed argv', pinned_row['status'] == dc_verify.PASS
           and execution.call_args.args[0][0] == str(formatter.resolve())
           and pinned_row['argv'] == ['gofmt', '-l', '.'])
 with patch.dict(os.environ, {'PATH': ''}):
     with patch.object(dc_verify._dcio, 'run_sandboxed') as execution:
         missing_row = dc_verify.run_entry({'id': 'missing', 'argv': ['cargo', 'test'],
-                                          'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8)
+                                          'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8, classic=True)
     check('missing configured runner retains missing verdict',
           missing_row['status'] == dc_verify.MISSING_REQUIRED and not execution.called)
 for write_flag in ('-w', '-w=true'):
     with patch.object(dc_verify._dcio, 'run_sandboxed') as execution:
         write_row = dc_verify.run_entry({'id': 'write', 'argv': [str(formatter), '-l', write_flag, '.'],
-                                        'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8)
+                                        'cwd': '.', 'tier': 'fast'}, unicode_repo, agent_utf8, classic=True)
     check('gofmt write never executes ' + write_flag,
           write_row['status'] == dc_verify.APPROVAL and not execution.called)
 
@@ -532,7 +550,7 @@ with machine(have):
         with patch.object(dc_verify._dcio, "run_sandboxed",
                           return_value=_dcio.RunResult(["pytest"], ".", rc, "", "", 0.1)):
             row = dc_verify.run_entry({"id": "p", "argv": ["pytest", *SIDE], "cwd": ".",
-                                       "tier": "milestone"}, plain, plain / ".agent")
+                                       "tier": "milestone"}, plain, plain / ".agent", classic=True)
         check(f"its exit code {rc} is read as before", row["status"] == status, row["status"])
 with machine(have, cores=2):
     check("two cores give -n 2", full_argv(plain)["pytest"][1:3] == ["-n", "2"])
@@ -640,12 +658,16 @@ with machine(have), patch.object(dc_verify, "has_xdist", side_effect=RuntimeErro
           full_argv(plain)["pytest"] == ["pytest"] and advice(plain, ["pytest"]) == "")
 
 
+import dc_run  # noqa: E402
+REAL_EXECUTE = dc_run.execute
+
+
 def run_main(root, *args):
     out, err = io.StringIO(), io.StringIO()
     with patch.object(sys, "argv", ["dc_verify.py", "--root", str(root), *args]), \
             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
-            patch.object(dc_verify._dcio, "run_sandboxed",
-                         return_value=_dcio.RunResult(["pytest"], ".", 1, "boom", "", 0.1)):
+            (contextlib.nullcontext() if dc_run.execute is not REAL_EXECUTE else patch.object(
+                dc_run, "execute", return_value=dc_run.Result("FAIL", 1, 0.0, 0.1, 1, "boom"))):
         rc = dc_verify.main()
     return rc, out.getvalue(), err.getvalue()
 
@@ -655,11 +677,17 @@ old = project("old-entry")
 set_verify(old, [{"id": "suite", "argv": ["pytest"], "cwd": ".", "tier": "milestone"}])
 state = old / ".agent" / _dcio.STATE_NAME
 before_state = state.read_bytes()
-with machine(have):
+classic = Path(tempfile.mkdtemp(prefix="dcqueue-"))
+(classic / "run.json").write_text('{"classic": true}', encoding="utf-8")
+with machine(have), patch.dict(os.environ, {"DC_QUEUE_DIR": str(classic)}), \
+        patch.object(dc_verify._dcio, "run_sandboxed",
+                     return_value=_dcio.RunResult(["pytest"], ".", 1, "boom", "", 0.1)) as plain_run:
     rc, out, _ = run_main(old, "--allow-no-state", "--tier", "milestone")
     with patch.object(dc_verify, "xdist_advice", return_value=""):
         silent_rc, silent, _ = run_main(old, "--allow-no-state", "--tier", "milestone")
 advised = [ln for ln in out.splitlines() if ln.startswith("ADVICE:")]
+check("classic adds no -n where xdist is there", plain_run.call_args.args[0][1:] == [],
+      str(plain_run.call_args.args[0]))
 check("a stored old entry gets one advice line beside two notes",
       len(advised) == 1 and out.count("NOTE:") == 2 and json.dumps(["pytest", *SIDE]) in out, str(advised))
 check("same verdict and exit code as without the advice",
@@ -671,6 +699,454 @@ with machine(lack):
     rc, out, err = run_main(plain, "--discover")
 check("--discover stays valid JSON and advises on stderr",
       rc == 0 and json.loads(out)[0]["argv"] == ["pytest"] and err.count("ADVICE:") == 1, err)
+
+# --- m58/c6: verify through the run command ---------------------------------
+import dc_run  # noqa: E402
+import dc_testrepo  # noqa: E402
+
+
+def rows_of(*statuses):
+    return [{"id": f"r{i}", "status": s, "duration": 0.0, "detail": ""} for i, s in enumerate(statuses)]
+
+
+check("PASS plus NOT-RUN is not exit 0",
+      dc_verify.exit_code_for(rows_of("PASS", "NOT-RUN")) == _dcio.EXIT_NO_CHECKS
+      and dc_verify.overall_verdict(rows_of("PASS", "NOT-RUN")) == "NOT-RUN"
+      and dc_verify.overall_verdict(rows_of("NOT-RUN")) == "NOT-RUN")
+check("a real failure beats NOT-RUN", dc_verify.exit_code_for(rows_of("FAIL", "NOT-RUN")) == 2)
+check("an unknown status is not exit 0 and not PASS",
+      all(dc_verify.exit_code_for(rows_of(*r)) != 0 and dc_verify.overall_verdict(rows_of(*r)) != "PASS"
+          for r in (("PASS", "WAT"), ("WAT",), ("SKIP", "WAT"))))
+printed = io.StringIO()
+with contextlib.redirect_stdout(printed):
+    dc_verify.emit("fast", rows_of(*["PASS"] * 8), [], "none", "x", ["NOTE: a", "NOTE: b"])
+check("the RESULT line survives the cap",
+      "RESULT: PASS" in printed.getvalue() and "TRUNCATED" in printed.getvalue()
+      and len(printed.getvalue().splitlines()) <= dc_verify.MAX_OUTPUT_LINES, printed.getvalue())
+
+nr = Path(tempfile.mkdtemp(prefix="dc-notrun-"))
+(nr / ".agent").mkdir()
+
+
+def records(data):
+    raw = data if isinstance(data, bytes) else json.dumps(data).encode("utf-8")
+    (nr / ".agent" / dc_verify.RECORDS_NAME).write_bytes(raw)
+
+
+def tiers(**found):
+    records({f"tier:{k}": {"status": v[0], "when": f"2026-01-01T00:00:0{v[1]}+00:00"}
+             for k, v in found.items()})
+    return dc_verify.open_not_run(nr)
+
+
+check("open_not_run: none without a record", dc_verify.open_not_run(nr) == [])
+check("open_not_run: a not-run tier is open",
+      tiers(milestone=("not-run", 1), fast=("pass", 2)) == ["milestone"])
+check("open_not_run: a later stronger result replaces it",
+      tiers(milestone=("not-run", 1), final=("fail", 2)) == [])
+check("open_not_run: an older or same-second stronger result does not",
+      tiers(milestone=("not-run", 2), final=("pass", 2)) == ["milestone"]
+      and tiers(fast=("not-run", 3), final=("pass", 2)) == ["fast"])
+check("open_not_run: a later not-run is not a result",
+      tiers(milestone=("not-run", 1), final=("not-run", 2)) == ["milestone", "final"])
+
+# record_hold: the one answer every reader of the records takes
+hold_of = getattr(dc_verify, "record_hold", lambda root: "record_hold is missing")
+rf = nr / ".agent" / dc_verify.RECORDS_NAME
+rf.unlink()
+check("record_hold: no records file is quiet", hold_of(nr) == "", hold_of(nr))
+tiers(milestone=("pass", 1), fast=("fail", 2))
+check("record_hold: nothing open is quiet", hold_of(nr) == "", hold_of(nr))
+tiers(milestone=("not-run", 1), fast=("pass", 2))
+got = hold_of(nr)
+check("record_hold: names the tier that never ran and the way out",
+      got == "NOT RUN: the milestone check never ran; run dc_verify.py --tier milestone again", got)
+tiers(milestone=("not-run", 1), final=("not-run", 2))
+got = hold_of(nr)
+check("record_hold: names every open tier, the strongest one to run",
+      got == "NOT RUN: the milestone and final checks never ran; run dc_verify.py --tier final again", got)
+tiers(milestone=("not-run", 1), final=("pass", 2))
+check("record_hold: a later stronger pass ends the hold", hold_of(nr) == "", hold_of(nr))
+WAY_OUT = "; move that file away, then run the tier again"
+for label, data, why in (
+        ("an empty file", b"", "is not JSON or UTF-8"), ("not JSON", b"{", "is not JSON or UTF-8"),
+        ("not UTF-8", b"\xff\xfe\x00", "is not JSON or UTF-8"),
+        ("nested too deep", b"[" * 100000, "is not JSON or UTF-8"),
+        ("a list", [], "is not an object"), ("null", None, "is not an object"),
+        ("a tier record that is text", {"tier:final": "pass"}, "holds a damaged tier:final record"),
+        ("a tier record that is null", {"tier:fast": None}, "holds a damaged tier:fast record"),
+        ("a tier record with no status", {"tier:final": {}}, "holds a damaged tier:final record"),
+        ("a tier record with an odd status", {"tier:final": {"status": "NOT-RUN"}},
+         "holds a damaged tier:final record"),
+        ("a tier record whose status is a list", {"tier:final": {"status": []}},
+         "holds a damaged tier:final record")):
+    records(data)
+    got = hold_of(nr)
+    check(f"record_hold: {label} holds and names the file",
+          got == f"DAMAGED RECORDS: .agent/{dc_verify.RECORDS_NAME} {why}{WAY_OUT}", got)
+records({"custom": "text"})
+check("record_hold: a damaged approval record alone is no hold", hold_of(nr) == "", hold_of(nr))
+rf.unlink()
+rf.mkdir()
+got = hold_of(nr)
+check("record_hold: a file that can't be opened holds, with no folder named",
+      got == f"DAMAGED RECORDS: .agent/{dc_verify.RECORDS_NAME} can't be opened{WAY_OUT}"
+      and nr.name not in got, got)
+rf.rmdir()
+
+approve = {"id": "a", "argv": ["custom-check"], "cwd": ".", "tier": "fast"}
+rec = {"digest": dc_verify.digest_for(["custom-check"], "."), "tree": "t", "status": "pass"}
+with patch.object(dc_verify, "tree_fingerprint", return_value="t"):
+    records({"a": rec})
+    check("a sound approval record passes", dc_verify.run_entry(approve, nr, nr / ".agent")["status"] == "PASS")
+    for label, data in (("not JSON", b"{"), ("not UTF-8", b"\xff\xfe\x00"), ("a list", [rec]),
+                        ("a record that is text", {"a": "pass"}),
+                        ("a not-run record", {"a": {**rec, "status": "not-run"}}),
+                        ("an unknown record status", {"a": {**rec, "status": "PASS?"}})):
+        records(data)
+        row = dc_verify.run_entry(approve, nr, nr / ".agent")
+        check(f"{label}: asks for approval, no pass and no fail", row["status"] == dc_verify.APPROVAL
+              and dc_verify.open_not_run(nr) == [], str(row))
+
+# real repositories from here on
+STUB = "import sys\nprint('ARGV', sys.argv[1:])\n"
+SUITE = [sys.executable, "-m", "pytest"]
+
+
+def real_repo(name, entries, body=STUB, **files):
+    root = dc_testrepo.copy(Path(tempfile.mkdtemp(prefix="dc-c6-")) / name,
+                            {"pytest.py": body, **files})
+    set_verify(root, entries)
+    return root
+
+
+def suite(tier="milestone", rid="suite", argv=SUITE):
+    return {"id": rid, "argv": argv, "cwd": ".", "tier": tier}
+
+
+def saved(root, key):
+    return json.loads((root / ".agent" / dc_verify.RECORDS_NAME).read_text(encoding="utf-8")).get(key)
+
+
+@contextlib.contextmanager
+def queue_dir(unusable=False, classic=False):
+    folder = Path(tempfile.mkdtemp(prefix="dcqueue-"))
+    if unusable:
+        (folder / "queue").write_text("a file where the folder goes", encoding="utf-8")
+    if classic:
+        (folder / "run.json").write_text('{"classic": true}', encoding="utf-8")
+        (folder / "passes.json").mkdir()
+    with patch.dict(os.environ, {"DC_QUEUE_DIR": str(folder)}):
+        yield folder
+
+
+# pytest passes are switched off as shipped; these runs switch them on, to keep the path tested
+REUSING = ("import sys; sys.path.insert(0, sys.argv[1]); import dc_reuse; "
+           "dc_reuse.PYTEST_REUSE = True; sys.argv = ['dc_verify.py', *sys.argv[2:]]; "
+           "import dc_verify; sys.exit(dc_verify.main())")
+
+
+def reusing(root, *args):
+    return subprocess.run([sys.executable, "-B", "-c", REUSING, str(SCRIPTS), "--root", str(root),
+                           "--allow-no-state", *args], capture_output=True, text=True)
+
+
+shipped = real_repo("shipped", [suite()])
+outs = [verify(shipped, "--tier", "milestone") for _ in range(2)]
+check("as shipped a second identical pytest run really runs",
+      all(o.returncode == 0 and "reused" not in o.stdout and "RAN: waited" in o.stdout for o in outs),
+      outs[1].stdout + outs[1].stderr)
+
+one = real_repo("reuse", [suite()])
+first = reusing(one, "--tier", "milestone")
+second = reusing(one, "--tier", "milestone")
+check("a first run really runs and says what it cost",
+      first.returncode == 0 and "reused" not in first.stdout and "RAN: waited" in first.stdout,
+      first.stdout + first.stderr)
+check("the second identical run is reused",
+      second.returncode == 0 and "reused from" in second.stdout and "RAN:" not in second.stdout,
+      second.stdout + second.stderr)
+final = reusing(one, "--tier", "final")
+check("--tier final runs again", final.returncode == 0 and "reused" not in final.stdout,
+      final.stdout + final.stderr)
+
+(one / "new.py").write_text("x = 1\n", encoding="utf-8")
+with queue_dir(unusable=True):
+    out = verify(one, "--tier", "milestone")
+rec = saved(one, "tier:milestone")
+check("NOT-RUN exits 6 and is not green",
+      out.returncode == 6 and "RESULT: NOT-RUN" in out.stdout, out.stdout + out.stderr)
+check("an older PASS does not survive a later NOT-RUN",
+      rec["status"] == "not-run" and rec["tree"] is None
+      and dc_verify.open_not_run(one) == ["milestone"], str(rec))
+streaks = one / ".agent" / dc_verify.STREAKS_NAME
+check("NOT-RUN starts no streak", json.loads(streaks.read_text(encoding="utf-8")) == {})
+
+with queue_dir(classic=True, unusable=True):
+    outs = [verify(one, "--tier", "milestone") for _ in range(2)]
+log = (one / ".agent" / "verify.log").read_text(encoding="utf-8")
+check("classic: no queue, no reuse, no added -n, even with the queue folder unusable",
+      all(o.returncode == 0 and "reused" not in o.stdout and "RAN:" not in o.stdout
+          and "DCRUN" not in o.stdout + o.stderr for o in outs) and "ARGV []" in log,
+      outs[1].stdout + outs[1].stderr + log)
+
+again = real_repo("classic-reuse", [suite()])
+with queue_dir() as folder:
+    outs = [reusing(again, "--tier", "milestone") for _ in range(2)]
+    (folder / "run.json").write_text('{"classic": true}', encoding="utf-8")
+    outs.append(reusing(again, "--tier", "milestone"))
+check("classic reuses no pass that the queue would reuse",
+      "reused from" in outs[1].stdout and outs[2].returncode == 0
+      and "reused" not in outs[2].stdout and "RAN:" not in outs[2].stdout,
+      outs[1].stdout + outs[2].stdout + outs[2].stderr)
+
+for label, entry in (("allowlisted", suite()),
+                     ("approval", suite(rid="custom", argv=[sys.executable, "check.py"]))):
+    locked = real_repo("locked-" + label, [entry], **{"check.py": "print('ok')\n"})
+    (locked / ".agent" / dc_verify.RECORDS_NAME).mkdir()
+    for extra in ([], ["--fix"]):
+        out = verify(locked, "--tier", "milestone", *extra)
+        check(f"unreadable records, {label} {extra}: no PASS and not exit 0",
+              out.returncode != 0 and "RESULT: PASS" not in out.stdout + out.stderr,
+              out.stdout + out.stderr)
+try:
+    status = dc_verify.run_entry(entry, locked, locked / ".agent", classic=True)["status"]
+except OSError as exc:
+    status = repr(exc)
+check("unreadable records: an entry that needs approval asks for it",
+      status == dc_verify.APPROVAL, status)
+line = dc_verify.ran_line([{"id": "a", "waited": 0.0, "processes": None, "duration": 1.0}])
+check("an uncounted process total is worded as planned",
+      "processes: not counted on this system" in line, line)
+
+ran, programs = [], []
+
+
+def fake_execute(argv, cwd=None, **kwargs):
+    ran.append(argv[1:])
+    programs.append(argv[0])
+    return dc_run.Result("FAIL" if "bad" in argv else "PASS", 0, 0.0, 1.0, 1, "")
+
+
+side = project("side", **{"tests/test_a.py": ""})
+set_verify(side, [suite(argv=["pytest"])])
+with machine(have), patch.object(dc_run, "execute", fake_execute):
+    rc, out, _ = run_main(side, "--allow-no-state", "--tier", "milestone")
+check("a stored full suite runs side by side, the entry stays",
+      rc == 0 and ran == [SIDE] and "ADVICE" not in out
+      and dc_verify.stored_entries(side)[0]["argv"] == ["pytest"], f"{ran} {out}")
+check("the queued run starts the pinned program", os.path.isabs(programs[0]), str(programs))
+ran.clear()
+with machine(have), patch.object(dc_run, "execute", fake_execute), \
+        patch.dict(os.environ, {"PYTEST_ADDOPTS": "-n 0"}):
+    run_main(side, "--allow-no-state", "--tier", "milestone")
+check("-n in PYTEST_ADDOPTS: none is added", ran == [[]], str(ran))
+
+fixing = real_repo("fix", [suite(rid="one", argv=[*SUITE, "bad"]), suite(rid="two")],
+                   "import sys\nprint('ARGV', sys.argv[1:])\nraise SystemExit('bad' in sys.argv)\n")
+dc_verify.save_record(fixing / ".agent", "tier:milestone", "d", "pass", "", "t")
+kept = (fixing / ".agent" / dc_verify.RECORDS_NAME).read_bytes()
+with queue_dir() as folder:
+    out = verify(fixing, "--tier", "milestone", "--fix")
+    passes = (folder / "passes.json").read_text(encoding="utf-8") if (folder / "passes.json").exists() else ""
+log = (fixing / ".agent" / "verify.log").read_text(encoding="utf-8")
+check("--fix adds --ff -x and stops at the first failing entry",
+      out.returncode == 2 and "['bad', '--ff', '-x']" in log and "== two" not in log, out.stdout + log)
+check("--fix leaves records untouched and saves no pass",
+      (fixing / ".agent" / dc_verify.RECORDS_NAME).read_bytes() == kept and '"ok": true' not in passes, passes)
+
+
+def dc_run_record(root, entry, *extra):
+    return subprocess.run(
+        [sys.executable, "-B", str(SCRIPTS / "dc_run.py"), "run", *extra, "--record", entry["id"],
+         "--digest", dc_verify.digest_for(entry["argv"], "."), "--", *entry["argv"]],
+        cwd=root, capture_output=True, text=True)
+
+
+custom = suite(rid="custom", argv=[sys.executable, "check.py"])
+hand = real_repo("approval", [custom], **{"check.py": "print('ok')\n"})
+made = dc_run_record(hand, custom)
+outs = [verify(hand, "--tier", "milestone") for _ in range(2)]
+check("a pass saved by dc_run --record reads as PASS twice, .agent not ignored",
+      made.returncode == 0 and all(o.returncode == 0 and "host-approved record" in o.stdout for o in outs)
+      and "?? .agent/" in subprocess.run(["git", "status", "--porcelain"], cwd=hand,
+                                         capture_output=True, text=True).stdout,
+      made.stdout + made.stderr + outs[1].stdout)
+out = verify(hand, "--tier", "final")
+check("an approval record without --final is refused at final",
+      out.returncode == 4 and "run --final --record" in out.stdout, out.stdout)
+dc_run_record(hand, custom, "--final")
+outs = [verify(hand, "--tier", "final") for _ in range(2)]
+check("a --final record counts at final once",
+      outs[0].returncode == 0 and outs[1].returncode == 4, outs[0].stdout + outs[1].stdout)
+check("the used record keeps its result for the other tiers",
+      saved(hand, "custom")["status"] == "pass" and verify(hand, "--tier", "milestone").returncode == 0)
+
+# --- a damaged records file is never silently replaced ------------------------
+MARKED = "open('ran.txt', 'w').close()\n"
+BREAK = "open('.agent/verify-records.json', 'w').write('{')\n"
+DAMAGE = "DAMAGED RECORDS: .agent/verify-records.json "
+
+
+def refused(out, root, raw):
+    """Non-zero, the line said, no pass said, the file byte for byte as it was."""
+    said = out.stdout + out.stderr
+    return (out.returncode != 0 and DAMAGE in said and "RESULT: PASS" not in said
+            and "RECORDED " not in said and "recorded " not in said.split(DAMAGE)[0]
+            and (root / ".agent" / dc_verify.RECORDS_NAME).read_bytes() == raw)
+
+
+bad = real_repo("damaged", [suite("fast"), custom], body=MARKED,
+                **{"check.py": MARKED, ".gitignore": "ran.txt\n"})
+target = bad / ".agent" / dc_verify.RECORDS_NAME
+with queue_dir():
+    for label, raw in (("not JSON", b'{"tier:final": {"status": "not-run"'), ("a list", b"[]\n"),
+                       ("an empty file", b""),
+                       ("a damaged tier record", b'{"tier:final": "pass"}')):
+        target.write_bytes(raw)
+        for how, out in (
+                ("a tier run", verify(bad, "--tier", "fast")),
+                ("--record", verify(bad, "--record", "custom", "--status", "pass", "--digest",
+                                    dc_verify.digest_for(custom["argv"], "."))),
+                ("dc_run --record", dc_run_record(bad, custom))):
+            check(f"{label}: {how} is refused and the file kept",
+                  refused(out, bad, raw) and not (bad / "ran.txt").exists(), out.stdout + out.stderr)
+    for label, call in (("save_record", lambda: dc_verify.save_record(bad / ".agent", "custom", "d",
+                                                                      "pass", "")),
+                        ("spend_final", lambda: dc_verify.spend_final(bad / ".agent", ["custom"]))):
+        try:
+            call()
+            got = "no refusal"
+        except _dcio.DcError as exc:
+            got = str(exc)
+        check(f"{label} refuses a damaged file and keeps it",
+              got.startswith(DAMAGE) and target.read_bytes() == b'{"tier:final": "pass"}', got)
+    target.unlink()
+    out = verify(bad, "--tier", "fast")
+    check("no records file: the run works and writes one as before",
+          out.returncode == 0 and (bad / "ran.txt").exists() and saved(bad, "tier:fast")["status"] == "pass",
+          out.stdout + out.stderr)
+
+    broke = real_repo("broke", [suite("fast"), custom], body=BREAK, **{"check.py": BREAK})
+    out = verify(broke, "--tier", "fast")
+    check("a file damaged during a tier run: no pass is printed, the file is kept",
+          refused(out, broke, b"{"), out.stdout + out.stderr)
+    (broke / ".agent" / dc_verify.RECORDS_NAME).unlink()
+    out = dc_run_record(broke, custom)
+    check("a file damaged during a dc_run --record run: no pass is recorded or printed",
+          refused(out, broke, b"{") and "recorded custom" not in out.stdout, out.stdout + out.stderr)
+
+# --- a check that never ran is not a failure, and is never forgotten -------------
+NOT_RUN_LINE = "NOT RUN: the "
+
+
+def held(root):
+    return dc_verify.record_hold(root)
+
+
+with queue_dir():
+    asks = real_repo("never-ran", [custom], **{"check.py": "print('ok')\n"})
+    out = verify(asks, "--tier", "milestone")
+    rec = saved(asks, "tier:milestone")
+    check("a check that needs approval is saved as not run, and holds",
+          out.returncode == 4 and rec["status"] == "not-run" and rec["tree"] is None
+          and held(asks).startswith(NOT_RUN_LINE), f"{out.returncode} {rec} {held(asks)}")
+    out = verify(asks, "--tier", "final")
+    check("a later run in which nothing ran does not lift the hold",
+          out.returncode == 4 and "milestone and final" in held(asks), held(asks))
+    made = dc_run_record(asks, custom, "--final")
+    out = verify(asks, "--tier", "final")
+    check("once approved, run and passed, nothing holds",
+          made.returncode == 0 and out.returncode == 0 and held(asks) == "",
+          made.stdout + out.stdout + held(asks))
+
+    red = suite(argv=[*SUITE, "bad"])
+    mixed = real_repo("mixed", [red, custom], "import sys\nraise SystemExit('bad' in sys.argv)\n",
+                      **{"check.py": "print('ok')\n"})
+    out = verify(mixed, "--tier", "milestone")
+    check("a failure beside a check that never ran holds",
+          out.returncode == 4 and held(mixed).startswith(NOT_RUN_LINE), out.stdout + held(mixed))
+    check("and still counts as failed on these files", dc_review.failed_tier(mixed) == "milestone",
+          str(saved(mixed, "tier:milestone")))
+
+    missing = real_repo("unsafe", [suite(argv=["pytest", "a;b"])])
+    out = verify(missing, "--tier", "milestone")
+    check("a refused command is not run, not failed",
+          saved(missing, "tier:milestone")["status"] == "not-run", out.stdout)
+
+records({"tier:milestone": {"status": "fail", "never_ran": True, "when": "2026-01-01T00:00:01+00:00"},
+         "tier:fast": {"status": "not-run", "when": "2026-01-01T00:00:00+00:00"}})
+check("a flagged fail holds its own tier, and lifts the weaker one's",
+      dc_verify.open_not_run(nr) == ["milestone"], str(dc_verify.open_not_run(nr)))
+
+idle = real_repo("idle", [], **{"ruff.toml": "", ".gitignore": ".agent/\n"})
+for step in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                           "commit", "-qm", "all", "--allow-empty"]):
+    subprocess.run(["git", *step], cwd=idle, capture_output=True, check=True)
+dc_verify.save_record(idle / ".agent", "tier:fast", "d", "not-run", "")
+out = verify(idle, "--tier", "fast")
+check("a run that only skipped does not lift a hold",
+      "no changed files" in out.stdout and held(idle).startswith(NOT_RUN_LINE), out.stdout + held(idle))
+
+# --- --base names where committed work starts: what is not committed still counts
+(idle / "committed.py").write_text("x = 1\n", encoding="utf-8")
+for step in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                             "commit", "-qm", "more"]):
+    subprocess.run(["git", *step], cwd=idle, capture_output=True, check=True)
+(idle / "pytest.py").write_text(STUB + "# edited\n", encoding="utf-8")
+(idle / "untracked.py").write_text("x = 1\n", encoding="utf-8")
+out = verify(idle, "--discover", "--base", "HEAD")
+check("--base HEAD scopes the tracked edit and the untracked file",
+      all(n in out.stdout for n in ("pytest.py", "untracked.py")) and "committed.py" not in out.stdout,
+      out.stdout + out.stderr)
+kept = saved(idle, "tier:fast")
+out = verify(idle, "--tier", "fast", "--base", "HEAD~1")
+check("--base scopes committed and uncommitted work, and says so",
+      "CHANGED: 3 file(s) (base HEAD~1 + working tree)" in out.stdout, out.stdout + out.stderr)
+check("a --base run still writes no tier record",
+      saved(idle, "tier:fast") == kept and held(idle).startswith(NOT_RUN_LINE), held(idle))
+for half in ("base", "working tree"):
+    with patch.object(dc_verify, "changed_files", side_effect=lambda root, base, half=half:
+                      ([], "unavailable") if bool(base) == (half == "base") else (["a.py"], "x")):
+        rc, text, _ = run_main(idle, "--allow-no-state", "--tier", "fast", "--base", "HEAD")
+    check(f"--base with an unreadable {half} half is unavailable, not the other half alone",
+          "no usable change set" in text and "CHANGED: 0 file(s) (unavailable)" in text, text)
+
+# --- files that change while the checks run ------------------------------------
+MOVED = "files changed while the checks ran"
+EDITS = "import sys\nopen('data.txt', 'a').write('x')\nraise SystemExit('bad' in sys.argv)\n"
+with queue_dir():
+    for label, argv, code, status in (("a pass", SUITE, 6, "not-run"), ("a failure", [*SUITE, "bad"], 2, "fail")):
+        moving = real_repo("moving-" + status, [suite(argv=argv)], EDITS, **{"data.txt": ""})
+        out = verify(moving, "--tier", "milestone")
+        rec = saved(moving, "tier:milestone")
+        log = (moving / ".agent" / "verify.log").read_text(encoding="utf-8")
+        check(f"{label} over files that changed is not bound to the new tree",
+              out.returncode == code and MOVED in out.stdout and MOVED in log and "RESULT: PASS" not in out.stdout
+              and rec["status"] == status and rec["tree"] is None, f"{out.returncode} {out.stdout} {rec}")
+    out = verify(moving, "--tier", "milestone", "--fix")
+    check("--fix says nothing about changed files", out.returncode == 2 and MOVED not in out.stdout, out.stdout)
+    caching = real_repo("caching", [suite()], "import os\nos.makedirs('__pycache__', exist_ok=True)\n"
+                        "open('__pycache__/a.pyc', 'a').write('x')\n")
+    out = verify(caching, "--tier", "milestone")
+    check("what a run caches is not a change",
+          out.returncode == 0 and saved(caching, "tier:milestone")["status"] == "pass", out.stdout)
+
+# --- inside another queued run nothing is reused -------------------------------
+with queue_dir():
+    nest = real_repo("nested", [suite()])
+    reusing(nest, "--tier", "milestone")
+    with patch.dict(os.environ, {"DC_SLOT": "outer"}):
+        out = reusing(nest, "--tier", "milestone")
+    check("a run inside a queued run reuses no pass",
+          out.returncode == 0 and "reused" not in out.stdout, out.stdout + out.stderr)
+
+    # --- a command the queue cannot start --------------------------------------
+    with patch.object(dc_run, "execute",
+                      return_value=dc_run.Result("FAIL", None, 0.0, 0.0, 0, "it could not start")):
+        row = dc_verify.run_entry(suite(), nest, nest / ".agent", final=True, classic=False)
+    check("a check that could not be started is refused, not failed",
+          row["status"] == dc_verify.UNSAFE and row["detail"] == "it could not start", str(row))
 
 print("FAILURES:", fails if fails else "none")
 sys.exit(1 if fails else 0)

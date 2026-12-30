@@ -28,7 +28,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -36,6 +35,8 @@ from pathlib import Path, PureWindowsPath
 
 import _dcio
 import dc_registry
+import dc_reuse
+import dc_run
 import dc_state
 from _dcio import DcError
 
@@ -53,6 +54,9 @@ UNDISCOVERED = "UNDISCOVERED"
 UNSAFE = "UNSAFE-COMMAND"
 APPROVAL = "APPROVAL-REQUIRED"
 TIMEOUT = "TIMEOUT"
+NOT_RUN = dc_run.NOT_RUN  # never got its turn in the queue: neither a pass nor a fail
+# Nothing was started for these, so the check neither passed nor failed.
+NEVER_RAN = {NOT_RUN, APPROVAL, UNSAFE, MISSING_REQUIRED}
 
 EXIT_CODE = "exit-code"
 NON_EMPTY_STDOUT = "non-empty-stdout"
@@ -203,9 +207,9 @@ def changed_files(root: Path, base: str | None) -> tuple[list[str], str]:
     rel_flag = ["--relative"] if prefix else []  # project-relative, siblings excluded
     if base:
         git_ref(base)
-        lines = git_lines(root, "diff", "--name-only", *rel_flag, "-z", f"{base}...HEAD", *scope)
+        lines = git_lines(root, "diff", "--name-only", "--no-renames", *rel_flag, "-z", f"{base}...HEAD", *scope)
         if lines is None:
-            lines = git_lines(root, "diff", "--name-only", *rel_flag, "-z", base, *scope)
+            lines = git_lines(root, "diff", "--name-only", "--no-renames", *rel_flag, "-z", base, *scope)
         if lines is None:
             return [], "unavailable"
         return sorted({ln for ln in lines if ln}), f"base {base}"
@@ -228,7 +232,7 @@ def changed_files(root: Path, base: str | None) -> tuple[list[str], str]:
     return sorted(found), "working tree"
 
 
-def tree_fingerprint(root: Path) -> str | None:
+def _tree_parts(root: Path) -> dict | None:
     """HEAD plus the content of every changed file, outside `.agent/`.
 
     A host-approved record vouches for the tree it ran against, not only the
@@ -250,8 +254,203 @@ def tree_fingerprint(root: Path) -> str | None:
             parts["files"][rel] = hashlib.sha256((root / rel).read_bytes()).hexdigest()
         except OSError:
             parts["files"][rel] = "gone"
+    return parts
+
+
+def _digest_tree(parts: dict | None) -> str | None:
+    if parts is None:
+        return None
     canonical = json.dumps(parts, sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def tree_fingerprint(root: Path) -> str | None:
+    return _digest_tree(_tree_parts(root))
+
+
+def _object_ids(root: Path, rels: list[str]) -> list[str] | None:
+    """Git object ids of the working files through git's clean filters, in order; None on failure."""
+    prefix = _dcio.git_prefix(root)
+    # hash-object reads stdin paths from the repository top, whatever folder it starts in.
+    top = root.resolve()
+    for _ in range(prefix.count("/")):
+        top = top.parent
+    try:
+        done = subprocess.run(["git", "-c", "core.safecrlf=false", "hash-object", "--stdin-paths"],
+                              cwd=str(top), capture_output=True,
+                              input="".join(f"{prefix}{p}\n" for p in rels).encode("utf-8"), timeout=60)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    ids = done.stdout.decode("ascii", errors="replace").split()
+    return ids if done.returncode == 0 and len(ids) == len(rels) else None
+
+
+def _nested_head(path: Path) -> list[str] | None:
+    """The HEAD of a repository inside this one, or None while it has no commit. OSError when
+    git cannot say: a fail must keep holding, and any value here would let it lapse."""
+    got = git_lines(path, "rev-parse", "--show-prefix", "HEAD")
+    if got and len(got) == 2 and not got[0]:  # a prefix: git answered for the repository around it
+        return got[1:]
+    # No commit yet: git reads this repository, HEAD names a branch, and no ref has that name.
+    ref = git_lines(path, "symbolic-ref", "-q", "HEAD")
+    if ref and git_lines(path, "rev-parse", "--show-prefix") == [""]:
+        try:
+            done = subprocess.run(["git", "show-ref"], cwd=str(path), capture_output=True, timeout=60)
+        except subprocess.SubprocessError:
+            done = None
+        # 1 is "no refs at all"; a ref git cannot read makes it fail otherwise.
+        if done and done.returncode in (0, 1) and ref[0].encode("utf-8") not in done.stdout.split():
+            return None
+    raise OSError("git cannot say the HEAD of a nested repository")
+
+
+def content_fingerprint(root: Path) -> str | None:
+    """The content of every tracked and new unignored file outside `.agent/`, as git would
+    store it: the same before and after a commit of it. Only a fail is matched on this; a
+    pass needs `tree_fingerprint`. None when git cannot say.
+    """
+    listed = git_lines(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ".")
+    if listed is None:
+        return None
+    files: dict = {}
+    plain: list[str] = []
+    try:
+        for rel in sorted({name.rstrip("/") for name in listed if name}):
+            if rel.split("/")[0] == _dcio.AGENT_DIR_NAME or dc_reuse._cached(rel):
+                continue
+            path = root / rel
+            if path.is_symlink():
+                files[rel] = "link " + os.readlink(path)
+            elif path.is_dir():  # a repository inside this one: its commit is its content
+                files[rel] = _nested_head(path) if (path / ".git").exists() else None
+            elif not path.is_file():
+                continue  # deleted, committed or not
+            elif "\n" in rel or rel.startswith('"'):  # git would not read the name from a list
+                files[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+            else:
+                plain.append(rel)
+    except OSError:
+        return None
+    ids = _object_ids(root, plain) if plain else []
+    if ids is None:
+        return None
+    files.update(zip(plain, ids))
+    return _digest_tree({"prefix": _dcio.git_prefix(root), "files": files})
+
+
+def fail_stands(root: Path, rec: dict, tree: str | None, content=None) -> str:
+    """Whether this fail record still counts: "" no, "same" it was on these files,
+    "unknown" git cannot say (now, or when it was saved), which holds too."""
+    if rec.get("unknown"):
+        return "unknown"
+    was, stored = rec.get("tree"), rec.get("content")
+    if not was and not stored:
+        return ""  # the files moved while it ran, or no check ran: it names no files
+    if tree is None:
+        return "unknown"
+    if was == tree:
+        return "same"
+    if not stored:
+        return ""
+    now = content() if content else content_fingerprint(root)
+    return "unknown" if now is None else "same" if now == stored else ""
+
+
+def _as_saved(item) -> bool:
+    """Whether `item` is what `_earlier_fails` writes."""
+    return (isinstance(item, dict) and set(item) <= {"tree", "content", "unknown", "when", "during"}
+            and item.get("unknown", True) is True
+            and all(isinstance(item[k], str) for k in ("content", "when", "during") if k in item)
+            and isinstance(item.get("tree"), (str, type(None)))
+            and _files_of(item) is not None)
+
+
+def _odd_marks(rec: dict) -> bool:
+    return any(k in rec and not (rec[k] and isinstance(rec[k], str)) for k in ("during", "run", "pending"))
+
+
+def _odd_earlier(rec: dict) -> bool:
+    """Whether the record holds an `earlier` that `save_record` did not write."""
+    if _odd_marks(rec) or "earlier" not in rec:
+        return _odd_marks(rec)
+    earlier = rec["earlier"]
+    return not (rec.get("status") != "pass" and isinstance(earlier, list) and earlier
+                and all(map(_as_saved, earlier)))
+
+
+def kept_fails(rec: dict) -> list[dict]:
+    """The fails a record holds, newest first: itself when it is one, then the earlier ones
+    for other files, which a tier record carries until it passes. An `earlier` that cannot be
+    read holds like an unknown fail, so that damage never lifts a hold."""
+    earlier = rec.get("earlier")
+    out = [rec] if rec.get("status") == "fail" else []
+    out += [f for f in earlier if _as_saved(f)] if isinstance(earlier, list) else []
+    if _odd_earlier(rec):  # no time to go by: no final pass counts as newer
+        when = rec.get("when")
+        out.append({"unknown": True, "when": when if isinstance(when, str) and not _odd_marks(rec) else "9999"})
+    return out
+
+
+def earlier_forged(was: dict, new: dict) -> bool:
+    """Whether the kept fails of a tier record changed as no run changes them: `was` as
+    `slim_fix` pinned it (one cut before it held `kept` cannot tell). A run only moves `when`
+    forward, so one missing or older than the pinned one (`when`, `kept_when`) was written
+    by hand; a pin without `kept_when` is checked by files alone."""
+    if _odd_earlier(new):
+        return True
+    if not isinstance(was.get("kept"), list):
+        return False
+    times = was.get("kept_when")
+    if isinstance(times, list):
+        latest: dict = {}
+        for fail in kept_fails(new):
+            files = _files_of(fail)
+            latest[files] = max(latest.get(files, ""), _when_of(fail))
+        if _when_of(new) < _when_of(was) or any(
+                latest.get(tuple(f), when) < when for f, when in zip(was["kept"], times)):
+            return True
+    old = {tuple(f) for f in was["kept"]}
+    now = {_files_of(f) for f in kept_fails(new)}
+    if all(was.get(k) == new.get(k) for k in ("tree", "status", "when")):
+        return old != now  # no run since the pin
+    return new.get("status") != "pass" and not old <= now
+
+
+def _when_of(rec: dict) -> str:
+    """A record's time, "" when it has none; all are UTC in one format, so text order is time."""
+    when = rec.get("when")
+    return when if isinstance(when, str) else ""
+
+
+def _files_of(rec: dict) -> tuple | None:
+    """Which files a fail names, as `fail_stands` reads it; None when it names none."""
+    if rec.get("unknown"):
+        return ("unknown",)
+    for key in ("content", "tree"):
+        if rec.get(key):
+            return (key, str(rec[key]))
+    return None
+
+
+def _earlier_fails(old, new: dict) -> list[dict]:
+    """What `new` carries over from `old`: each set of failed files once, with its latest time.
+    No cap, since a dropped fail would lift a hold."""
+    seen = {_files_of(new)} if new["status"] == "fail" else set()
+    out = []
+    for rec in kept_fails(old) if isinstance(old, dict) else []:
+        files = _files_of(rec)
+        if files and files not in seen:
+            seen.add(files)
+            out.append({k: rec[k] for k in ("tree", "content", "unknown", "when", "during") if k in rec})
+    return out
+
+
+def _tree_moved(before: dict | None, after: dict | None) -> bool:
+    """Whether a file changed between the two looks; what a run caches does not count."""
+    def seen(parts):
+        return parts and {**parts, "files": {k: v for k, v in parts["files"].items()
+                                             if not dc_reuse._cached(k)}}
+    return seen(before) != seen(after)
 
 
 # --------------------------------------------------------------------------
@@ -385,7 +584,7 @@ def side_by_side(root: Path, argv: list[str], cwd: str) -> tuple[bool, list[str]
     return there, [*argv, "-n", str(workers), *dist]
 
 
-def xdist_advice(root: Path, entries: list[dict]) -> str:
+def xdist_advice(root: Path, entries: list[dict], adds_n: bool = False) -> str:
     """One line naming the exact change, or "". Advice only: nothing is installed or rewritten.
 
     The first full-suite pytest entry decides: stored ones come before discovered ones.
@@ -396,7 +595,7 @@ def xdist_advice(root: Path, entries: list[dict]) -> str:
         hit = entry and side_by_side(root, entry["argv"], entry.get("cwd", "."))
     except (OSError, ValueError):
         return ""  # advice never changes a run
-    if not hit:
+    if not hit or (adds_n and hit[0]):
         return ""
     there, argv = hit
     if there:
@@ -459,10 +658,91 @@ def records_path(agent: Path) -> Path:
 
 
 def load_records(agent: Path) -> dict:
+    """The records; none from a damaged file, so that nothing in it can count as a pass."""
     try:
-        return json.loads(_dcio.read_text(records_path(agent)) or "{}")
-    except json.JSONDecodeError:
+        data = json.loads(_dcio.read_text(records_path(agent)) or "{}")
+    except ValueError:  # not JSON, or not UTF-8
         return {}
+    return data if isinstance(data, dict) else {}
+
+
+def open_not_run(root: Path) -> list[str]:
+    """Tiers last recorded as not run, with no later result of the same or a stronger tier.
+
+    Times are whole seconds, so a result in the same second does not count as later.
+    """
+    try:
+        records = load_records(Path(root) / _dcio.AGENT_DIR_NAME)
+    except OSError:
+        return []
+    return _open_tiers(records)
+
+
+def _open_tiers(records: dict) -> list[str]:
+    found = {t: records[TIER_RECORD_PREFIX + t] for t in TIER_ORDER
+             if isinstance(records.get(TIER_RECORD_PREFIX + t), dict)}
+    return [t for t, rec in found.items()
+            if (rec.get("status") == "not-run" or rec.get("never_ran")) and not any(
+        TIER_ORDER[other] >= TIER_ORDER[t] and late.get("status") in ("pass", "fail")
+        and str(late.get("when", "")) > str(rec.get("when", ""))
+        and not (rec.get("during") and late.get("run") == rec["during"])  # under way at its save
+        for other, late in found.items())]
+
+
+def record_hold(root: Path) -> str:
+    """Why the records allow no pass and no close: one line, "" when nothing holds.
+
+    A check that never ran holds, and so does a records file that can't be trusted: only
+    a missing file is quiet. Every reader that could count a pass asks here.
+    """
+    path = records_path(Path(root) / _dcio.AGENT_DIR_NAME)
+    records, damage = None, ""
+    try:
+        text = _dcio.read_text(path)
+        if text is None and not os.path.lexists(path):
+            return ""
+        records = json.loads(text) if text is not None else None
+        if text is None:
+            damage = "can't be opened"
+    except (ValueError, RecursionError):  # not JSON, or not UTF-8
+        damage = "is not JSON or UTF-8"
+    except OSError:
+        damage = "can't be opened"
+    if not damage and not isinstance(records, dict):
+        damage = "is not an object"
+    if not damage:
+        for key, rec in records.items():
+            if key.startswith(TIER_RECORD_PREFIX) and not (
+                    isinstance(rec, dict) and rec.get("status") in ("pass", "fail", "not-run")):
+                damage = f"holds a damaged {_dcio.collapse(key, 40)} record"
+                break
+    if damage:
+        return (f"DAMAGED RECORDS: {_dcio.AGENT_DIR_NAME}/{RECORDS_NAME} {damage}; "
+                "move that file away, then run the tier again")
+    tiers = _open_tiers(records)  # weakest first: running the last one covers the others
+    if not tiers:
+        return ""
+    named = " and ".join(tiers) + (" checks" if len(tiers) > 1 else " check")
+    return f"NOT RUN: the {named} never ran; run dc_verify.py --tier {tiers[-1]} again"
+
+
+def refuse_damaged(agent: Path, outcome: str) -> None:
+    """Whatever would rewrite the records asks here first: a damaged file loads as empty,
+    so a rewrite would drop, without a word, whatever it held."""
+    hold = record_hold(agent.parent)
+    if hold.startswith("DAMAGED RECORDS:"):
+        raise DcError(f"{hold}. {outcome}", _dcio.EXIT_INTERNAL)
+
+
+def spend_final(agent: Path, ids: list[str]) -> None:
+    """A --final approval record counts once at the final tier; its result stays."""
+    with _dcio.FileLock(agent):
+        refuse_damaged(agent, "Nothing was recorded.")
+        records = load_records(agent)
+        for rid in ids:
+            if isinstance(records.get(rid), dict):
+                records[rid].pop("final", None)
+        _dcio.atomic_write(records_path(agent), json.dumps(records, indent=2) + "\n")
 
 
 def stored_log(root: Path, log: str) -> str:
@@ -493,11 +773,15 @@ def _pin_hash(rec) -> str:
 
 def record_pin(root: Path, rec) -> str:
     """What a Gate 6 fix pins a record with; dropping an old log path does not move it."""
+    if isinstance(rec, dict):  # a run that only started changes nothing
+        rec = {k: v for k, v in rec.items() if k != "pending"}
     return _pin_hash(clean_record(root, rec))
 
 
 def slim_fix(root: Path, fix: dict) -> None:
-    """Cut a fix's `records_at` to what the forgery check reads: tree and status.
+    """Cut a fix's `records_at` to what the forgery check reads: tree, status, when, and for
+    a tier record `kept`, the files of the fails it holds (hashes only), with their times in
+    `kept_when`.
 
     Older sidecars hold whole records, log paths included, and may pin over them: such a
     pin is moved to the cleaned record.
@@ -510,7 +794,16 @@ def slim_fix(root: Path, fix: dict) -> None:
         if isinstance(rec, dict):
             if isinstance(pins, dict) and pins.get(rid) == _pin_hash(rec):
                 pins[rid] = record_pin(root, rec)
-            rec = {"tree": rec.get("tree"), "status": rec.get("status")}
+            when = rec.get("when")  # a pin cut before `when` was kept stays as it is
+            kept, times = rec.get("kept"), rec.get("kept_when")
+            if str(rid).startswith(TIER_RECORD_PREFIX) and "digest" in rec:  # a whole record
+                pairs = [(_files_of(f), _when_of(f)) for f in kept_fails(rec)]
+                kept = [list(files) for files, _ in pairs if files]
+                times = [at for files, at in pairs if files]
+            rec = {"tree": rec.get("tree"), "status": rec.get("status"),
+                   **({"when": when} if isinstance(when, str) else {}),
+                   **({"kept": kept} if isinstance(kept, list) else {}),
+                   **({"kept_when": times} if isinstance(times, list) else {})}
         slim[rid] = rec
     fix["records_at"] = slim
 
@@ -520,18 +813,73 @@ def fail_hash(line: str) -> str:
     return "sha256:" + hashlib.sha256(line.encode("utf-8")).hexdigest()[:12] if line else ""
 
 
-def log_failure(path: Path) -> str:
-    """The first failure line of a log, or "" when it cannot be read."""
+def log_failure(path: Path, text: str | None = None) -> str:
+    """The first failure line of a log, or "" when it cannot be read. `text` is what the log
+    is to hold, so the file is not read."""
+    if text is not None:  # line ends as reading the file back gives them
+        return _dcio.first_failure_line(text.replace("\r\n", "\n").replace("\r", "\n"))
     try:
         return _dcio.first_failure_line(_dcio.read_text(path) or "")
     except (OSError, UnicodeError):
         return ""
 
 
+def _never(rec: dict, tier: bool) -> bool:
+    """Whether the record holds a never ran; an entry's start mark (no `last` of its own) doesn't."""
+    return bool(rec.get("never_ran") or rec.get("status") == "not-run" and not rec.get("blank")
+                and (tier or not rec.get("run") or rec.get("last") == rec.get("run")))
+
+
+def why_not_saved(agent: Path, entry_id: str) -> str:
+    """Why a pass was not written, for the line that says so."""
+    rec = load_records(agent).get(entry_id)
+    rec = rec if isinstance(rec, dict) else {}
+    kinds = [k for k, there in (("a fail", kept_fails(rec)),
+             ("a never ran", _never(rec, entry_id.startswith(TIER_RECORD_PREFIX)))) if there]
+    held = f", and the record holds {' and '.join(kinds)}" if kinds else ""
+    return f"another run saved or is under way{held}; one more run after that frees it"
+
+
 def save_record(agent: Path, entry_id: str, digest: str, status: str,
-                log: str | None, tree: str | None = None, fail: str = "") -> None:
+                log: str | None, tree: str | None = None, fail: str = "",
+                final: bool = False, never_ran: bool = False,
+                content: str | None = None, unknown: bool = False,
+                run: str = "", by: str = "", log_text: str | None = None,
+                pending: tuple | None = None, seen: tuple | None = None,
+                replaced: bool = False) -> bool | tuple:
+    """`run` marks the run now under way. `by` is the mark of the run that saves, `seen` the
+    `_result_key` it saw at its start: a pass is written only if that still holds and no newer
+    run owns the record; a fail or never ran is always kept. `log_text` is written to `log` under
+    the same lock, after the record. Returns the key written, False when nothing was.
+    `pending` is what `mark_pending` gave a tier run; `replaced`: a newer run ended this one."""
     with _dcio.FileLock(agent):
+        refuse_damaged(agent, "Nothing was recorded.")
         records = load_records(agent)
+        old = records.get(entry_id)
+        now = old if isinstance(old, dict) else {}
+        mark = bool(run) and not by and not pending  # dc_run's start mark is no hold
+        newer = bool(by) and now.get("run") != by  # a newer run owns the record
+        theirs = pending and now.get("pending") or now.get("run")  # a tier run marks `pending`
+        # a pending mark names its command after the dot; a finished run, the record's digest
+        said = str(theirs).partition(".")[2] if pending and now.get("pending") else now.get("digest")
+        if replaced and theirs not in (None, pending[0] if pending else by) and said == digest:
+            return False
+        other = ""
+        if pending:
+            mine, seen = pending
+            other = now.get("pending", "")
+            if other == mine:
+                other = ""
+            # A newer run under way, or one has saved (an older release notes no `run`).
+            newer = status != "fail" if other else bool(
+                now and mine not in (now.get("pending"), now.get("run")) and _result_key(now) != seen)
+            # Its mark was taken over: this run cannot tell what was saved meanwhile.
+            newer = newer or status == "pass" and now.get("pending") != mine
+            run = mine
+        # A pass also needs a record that nothing changed since its run started.
+        if status == "pass" and (newer or seen is not None and now and _result_key(now) != seen):
+            return False
+        run = run or by
         records[entry_id] = {
             "digest": digest,
             "tree": tree,
@@ -539,9 +887,83 @@ def save_record(agent: Path, entry_id: str, digest: str, status: str,
             "when": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
             "log": log or "",
             **({"fail": fail} if fail else {}),
+            **({"final": True} if final else {}),
+            **({"never_ran": True} if never_ran else {}),
+            **({"content": content} if content else {}),
+            **({"unknown": True} if unknown else {}),
+            **({"run": run} if run else {}),
+            **({"pending": other} if other else {}),
+            **({"last": run} if run and status != "pass" and not mark else {}),
         }
+        if entry_id == TIER_RECORD_PREFIX + "milestone" and status != "pass":
+            # A final run under way now started before this hold: its result must not lift it.
+            last = records.get(TIER_RECORD_PREFIX + "final")
+            if isinstance(last, dict) and last.get("pending"):
+                records[entry_id]["during"] = last["pending"]
+        if status != "pass":  # a pass lifts them all
+            tier, new = entry_id.startswith(TIER_RECORD_PREFIX), records[entry_id]
+            never = _never(now, tier)
+            if newer and now and now.get("status") != "pass":  # that record and its log stay
+                never = never or never_ran or status == "not-run"
+                carried = {"earlier": now["earlier"]} if "earlier" in now else {}
+                earlier = _earlier_fails({**new, **carried}, now)
+                records[entry_id] = {**{k: v for k, v in now.items() if k != "earlier"},
+                                     "when": new["when"], "last": run}
+                if "during" in new:
+                    records[entry_id]["during"] = new["during"]  # the final run under way now
+                log_text = None
+            else:
+                earlier = _earlier_fails(old, new)
+            if earlier:
+                records[entry_id]["earlier"] = earlier
+            if never:
+                records[entry_id]["never_ran"] = True
         # Every record, so that paths stored by older releases go too.
         records = {k: clean_record(agent.parent, r) for k, r in records.items()}
+        _dcio.atomic_write(records_path(agent), json.dumps(records, indent=2) + "\n")
+        # Second, so that a stop in between never leaves an older record beside this log.
+        if log_text is not None:
+            _dcio.atomic_write(agent / log, log_text)
+        return _result_key(records[entry_id])
+
+
+def is_blank(rec) -> bool:
+    """A record made only to hold the mark of a tier's first run. One with a result never is."""
+    return (isinstance(rec, dict) and rec.get("blank") is True and rec.get("status") == "not-run"
+            and "last" not in rec)  # a hold added to it stays
+
+
+def _result_key(rec: dict) -> tuple:
+    return rec.get("run"), rec.get("when"), rec.get("status"), rec.get("last")
+
+
+def mark_pending(agent: Path, entry_id: str, digest: str, token: str) -> tuple:
+    """Note on a tier's record that a run is under way; the result there stays. Returns which
+    result the record holds now, so the save can tell that another run saved since."""
+    with _dcio.FileLock(agent):
+        refuse_damaged(agent, "Nothing was run.")
+        records = load_records(agent)
+        rec = records.get(entry_id)
+        if not isinstance(rec, dict):
+            rec = records[entry_id] = {
+                "digest": digest, "tree": None, "status": "not-run", "log": "", "blank": True,
+                "when": datetime.now(timezone.utc).replace(microsecond=0).isoformat()}
+        rec["pending"] = token
+        _dcio.atomic_write(records_path(agent), json.dumps(records, indent=2) + "\n")
+        return _result_key(rec)
+
+
+def drop_pending(agent: Path, entry_id: str, token: str) -> None:
+    """A run with nothing to save takes its own mark away, and the record made for it."""
+    with _dcio.FileLock(agent):
+        refuse_damaged(agent, "Nothing was recorded.")
+        records = load_records(agent)
+        rec = records.get(entry_id)
+        if not isinstance(rec, dict) or rec.get("pending") != token:
+            return
+        del rec["pending"]
+        if is_blank(rec):
+            del records[entry_id]
         _dcio.atomic_write(records_path(agent), json.dumps(records, indent=2) + "\n")
 
 
@@ -549,7 +971,8 @@ STREAKS_NAME = "verify-streaks.json"
 STREAK_STATUSES = ("FAIL", "TIMEOUT")
 
 
-def update_streaks(agent: Path, rows: list[dict], tree: str | None) -> list[str]:
+def update_streaks(agent: Path, rows: list[dict], tree: str | None,
+                   seen: dict | None = None) -> list[str]:
     """Consecutive failures per check, for the advisor gate's problem trigger.
 
     The key is the entry id plus its first failure line, so a different failing test in
@@ -557,7 +980,8 @@ def update_streaks(agent: Path, rows: list[dict], tree: str | None) -> list[str]
     attempt; a pass clears the streak. Kept apart from the verify records, which Gate 6
     pins. Each counted attempt also settles the newest answered problem consult on that
     check (`passed`), so STUCK and the trial do not hang on the agent remembering to
-    report it. Returns the lines to print.
+    report it. `seen` is the file as the tier started: a pass leaves a newer streak alone.
+    Returns the lines to print.
     """
     out: list[str] = []
     attempts: dict[str, bool] = {}     # check id -> passed, for counted attempts only
@@ -566,13 +990,15 @@ def update_streaks(agent: Path, rows: list[dict], tree: str | None) -> list[str]
         path = agent / STREAKS_NAME
         try:
             data = json.loads(_dcio.read_text(path) or "{}")
-        except json.JSONDecodeError:
+        except ValueError:
             data = {}
         data = data if isinstance(data, dict) else {}
         for row in rows:
             rid, status = row["id"], row["status"]
             was = data.get(rid) if isinstance(data.get(rid), dict) else None
             if status == PASS:
+                if was and isinstance(seen, dict) and was != seen.get(rid):
+                    continue        # another run counted it after this one started
                 if was:
                     attempts[rid] = True
                 if was and int(was.get("count") or 0) >= 2:
@@ -676,16 +1102,60 @@ def _resolved_executable(executable: str, workdir: Path) -> Path | None:
         if not candidate.is_absolute():
             candidate = workdir / candidate
         return candidate.resolve() if candidate.is_file() else None
-    search = [str((workdir / p).resolve()) if not Path(p).is_absolute() else p
-              for p in os.environ.get("PATH", "").split(os.pathsep)]
-    if os.name == "nt":
-        search.insert(0, str(workdir))
-    found = shutil.which(executable, path=os.pathsep.join(search))
+    search = [str((workdir / p.strip('"')).resolve())  # an absolute entry stays itself
+              for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    found = _dcio.which(executable, os.pathsep.join(search))
     return Path(found).resolve() if found else None
 
 
-def run_entry(entry: dict, root: Path, agent: Path) -> dict:
-    """Execute or refuse one entry. Never raises for an entry's own failure."""
+def run_queued(argv: list[str], run_argv: list[str], root: Path, cwd: str, rule: str,
+               timeout: int, final: bool, fix: bool) -> dict:
+    """One check through the run command: reuse an identical pass, else wait for a turn.
+
+    `argv` is what passes are keyed on; `run_argv` is what starts (--fix adds to it).
+    """
+    workdir = _dcio.resolve_cwd(cwd, root)
+    before = dc_reuse.key(argv, workdir, root)[0]
+    # Inside another queued run the caller may be a final check, so nothing is reused.
+    nested = os.environ.get(dc_run.SLOT_ENV)
+    when = None if final or fix or nested else dc_reuse.lookup(before)
+    seen = (dc_reuse._read() or {}).get(before)  # the entry as it was before this run
+    if when:
+        return {"status": PASS, "detail": f"reused from {when}", "output": ""}
+    result = dc_run.execute(run_argv, workdir, timeout=timeout,
+                            quick=dc_run.is_quick(run_argv, workdir))
+    lines = result.output.strip().splitlines() or [""]
+    found = {"output": result.output, "duration": result.ran, "waited": result.waited,
+             "processes": result.processes}
+    if result.status == NOT_RUN:
+        return {**found, "status": NOT_RUN, "detail": _dcio.collapse(lines[-1], 160)}
+    if result.status == TIMEOUT:
+        status = TIMEOUT
+    elif result.code is None:  # it could not be started at all
+        raise DcError(lines[-1])
+    else:
+        status = verdict_for(_dcio.RunResult(run_argv, str(workdir), result.code,
+                                             result.output, "", result.ran), rule)
+    passed = status == PASS
+    if before and not (fix and passed):
+        dc_reuse.save(dc_reuse.key(argv, workdir, root)[0], before, passed=passed, seen=seen)
+    return {**found, "status": status}
+
+
+def _content(root: Path, memo: dict | None) -> str | None:
+    """`content_fingerprint`, read once for as long as `memo` lasts."""
+    memo = {} if memo is None else memo
+    if "content" not in memo:
+        memo["content"] = content_fingerprint(root)
+    return memo["content"]
+
+
+def run_entry(entry: dict, root: Path, agent: Path, final: bool = False,
+              fix: bool = False, classic: bool | None = None, memo: dict | None = None) -> dict:
+    """Execute or refuse one entry. Never raises for an entry's own failure. `memo` holds the
+    `content_fingerprint` of the files as they are; running a check empties it."""
+    if classic is None:
+        classic = dc_run.settings()["classic"]
     argv, cwd = entry["argv"], entry.get("cwd", ".")
     row = {"id": entry["id"], "argv": argv, "cwd": cwd, "tier": entry["tier"],
            "detail": "", "duration": 0.0}
@@ -718,21 +1188,36 @@ def run_entry(entry: dict, root: Path, agent: Path) -> dict:
             row.update(status=UNSAFE, detail=_dcio.collapse(str(exc), 160))
             return row
     if known is None:
-        record = load_records(agent).get(entry["id"])
+        try:
+            record = load_records(agent).get(entry["id"])
+        except OSError:  # not inside load_records: save_record would drop the stored ones
+            record = None
         digest = digest_for(argv, cwd)
-        if record and record.get("digest") == digest:
+        if isinstance(record, dict) and record.get("digest") == digest:
             tree = tree_fingerprint(root)
-            if tree is not None and record.get("tree") == tree:
+            stands = fail_stands(root, record, tree, lambda: _content(root, memo)) \
+                if record.get("status") == "fail" else ""
+            if record.get("status") not in ("pass", "fail"):
+                row["stale"] = f"record from {record.get('when', '?')} holds no result: it was not run"
+            elif final and not classic and not record.get("final"):
+                row["stale"] = (f"record from {record.get('when', '?')} can't count at final: "
+                                "it was not made by a --final run, or has counted once")
+            elif stands or (record.get("status") == "pass" and tree is not None
+                            and record.get("tree") == tree):
                 row.update(status=PASS if record.get("status") == "pass" else FAIL,
-                           detail=f"host-approved record from {record.get('when', '?')}")
+                           detail=f"host-approved record from {record.get('when', '?')}"
+                           + ("; git could not tell whether the files changed"
+                              if stands == "unknown" else ""))
                 if record.get("status") != "pass":
                     # The streak key is the failure, not the time it was recorded.
                     line = log_failure(root / record["log"]) if record.get("log") else ""
                     if record.get("fail") and fail_hash(line) != record["fail"]:
                         line = f"failure {record['fail']}"  # the log was outside, or has changed since
                     row["fail_key"] = line or "host-approved failure"
+                row["spend"] = bool(record.get("final"))
                 return row
-            row["stale"] = f"record from {record.get('when', '?')} is for a different tree"
+            else:
+                row["stale"] = f"record from {record.get('when', '?')} is for a different tree"
         row.update(status=APPROVAL, detail=digest)
         return row
 
@@ -741,26 +1226,38 @@ def run_entry(entry: dict, root: Path, agent: Path) -> dict:
         row.update(status=MISSING_REQUIRED, runner=name,
                    detail=f"{argv[0]} is configured but not installed", output="")
         return row
+    timeout = int(entry.get("timeout_s") or _dcio.DEFAULT_TIMEOUT_SECONDS)
+    if memo is not None:
+        memo.clear()  # the check may change files
     try:
-        result = _dcio.run_sandboxed(
-            executed_argv, root, cwd, timeout=int(entry.get("timeout_s") or
-                                         _dcio.DEFAULT_TIMEOUT_SECONDS),
-        )
+        if classic:
+            result = _dcio.run_sandboxed(executed_argv, root, cwd, timeout=timeout)
+            row.update(status=verdict_for(result, rule), duration=result.duration,
+                       output=result.output)
+        else:
+            pytest = _is_pytest(argv)
+            hit = side_by_side(root, argv, cwd) if pytest else None
+            added = os.environ.get("PYTEST_ADDOPTS", "").split()
+            if hit and hit[0] and not any(_HAS_N.match(a) for a in added):
+                wide = executed_argv + hit[1][len(argv):]
+            else:
+                wide = executed_argv
+            # --ff keeps the order only on one worker, so --fix adds no -n.
+            run_argv = [*executed_argv, "--ff", "-x"] if fix and pytest else \
+                executed_argv if fix else wide
+            row.update(run_queued(wide, run_argv, root, cwd, rule, timeout, final, fix))
     except DcError as exc:
         row.update(status=UNSAFE, detail=_dcio.collapse(str(exc), 160))
         return row
 
-    status = verdict_for(result, rule)
-    row["duration"] = result.duration
-    row["status"] = status
+    status = row["status"]
     row["runner"] = name
-    row["output"] = result.output
     if status == FAIL:
-        row["detail"] = _dcio.first_failure_line(result.output) or f"{name} reported failure"
+        row["detail"] = _dcio.first_failure_line(row["output"]) or f"{name} reported failure"
     elif status == MISSING_REQUIRED:
         row["detail"] = f"{argv[0]} is configured but not installed"
     elif status == TIMEOUT:
-        row["detail"] = f"timed out after {result.duration:.0f}s; process tree killed"
+        row["detail"] = f"timed out after {row['duration']:.0f}s; process tree killed"
     return row
 
 
@@ -786,7 +1283,8 @@ def select_entries(stored: list[dict], discovered: list[dict],
 
 
 def write_log(agent: Path, tier: str, rows: list[dict], changed: list[str],
-              origin: str, notes: list[str] | None = None) -> Path:
+              origin: str, notes: list[str] | None = None,
+              write: bool = True) -> str:
     stamp = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     lines = [f"# dc_verify {tier} {stamp}",
              f"# changed: {len(changed)} file(s) ({origin})"]
@@ -803,9 +1301,10 @@ def write_log(agent: Path, tier: str, rows: list[dict], changed: list[str],
         if row.get("output"):
             lines.append(row["output"])
         lines.append("")
-    path = agent / VERIFY_LOG
-    _dcio.atomic_write(path, "\n".join(lines) + "\n")
-    return path
+    text = "\n".join(lines) + "\n"
+    if write:
+        _dcio.atomic_write(agent / VERIFY_LOG, text)
+    return text
 
 
 EXECUTED = {PASS, FAIL, MISSING_REQUIRED, TIMEOUT}
@@ -819,6 +1318,8 @@ def overall_verdict(rows: list[dict]) -> str:
     a report that stayed quiet about that would read as green.
     """
     statuses = {row["status"] for row in rows}
+    if NOT_RUN in statuses and statuses <= {NOT_RUN, SKIP}:
+        return NOT_RUN
     if not rows or not statuses & EXECUTED:
         if UNSAFE in statuses:
             return "NO-CHECKS-RUN (unsafe command)"
@@ -835,7 +1336,9 @@ def overall_verdict(rows: list[dict]) -> str:
         return TIMEOUT
     if FAIL in statuses:
         return FAIL
-    return PASS
+    if NOT_RUN in statuses:
+        return NOT_RUN
+    return PASS if statuses <= {PASS, SKIP} else FAIL  # a status not named here never passes
 
 
 def emit(tier: str, rows: list[dict], changed: list[str], change_origin: str,
@@ -858,9 +1361,9 @@ def emit(tier: str, rows: list[dict], changed: list[str], change_origin: str,
                f"log: .agent/{VERIFY_LOG}")
 
     if len(out) > MAX_OUTPUT_LINES:
-        kept = out[:MAX_OUTPUT_LINES - 1]
-        kept.append(f"TRUNCATED {len(kept)}/{len(out)} lines; full log in .agent/{VERIFY_LOG}")
-        out = kept
+        kept = out[:MAX_OUTPUT_LINES - 2]  # the RESULT line is last and is always kept
+        kept.append(f"TRUNCATED {len(kept) + 1}/{len(out)} lines; full log in .agent/{VERIFY_LOG}")
+        out = [*kept, out[-1]]
     print("\n".join(out))
 
 
@@ -876,12 +1379,27 @@ def exit_code_for(rows: list[dict]) -> int:
         return _dcio.EXIT_TIMEOUT
     if FAIL in statuses:
         return _dcio.EXIT_CHECK_FAILED
-    if statuses <= {SKIP}:
+    if NOT_RUN in statuses or statuses <= {SKIP}:
         return _dcio.EXIT_NO_CHECKS
+    if not statuses <= {PASS, SKIP}:
+        return _dcio.EXIT_CHECK_FAILED
     return _dcio.EXIT_OK
 
 
-def print_approval(rows: list[dict]) -> None:
+def ran_line(rows: list[dict]) -> str:
+    """One line for what was started: time waited, processes, the 5 slowest. "" if nothing was."""
+    ran = [r for r in rows if "waited" in r]
+    if not ran:
+        return ""
+    counts = [r["processes"] for r in ran]
+    processes = "processes: not counted on this system" if None in counts \
+        else f"processes {sum(counts)}"
+    slowest = sorted(ran, key=lambda r: -r["duration"])[:5]
+    return (f"RAN: waited {sum(r['waited'] for r in ran):.1f}s, {processes}, slowest: "
+            + ", ".join(f"{r['id']} {r['duration']:.1f}s" for r in slowest))
+
+
+def print_approval(rows: list[dict], final: bool = False) -> None:
     """One bounded record per non-allowlisted entry. Nothing was executed."""
     for row in rows:
         if row["status"] != APPROVAL:
@@ -892,6 +1410,10 @@ def print_approval(rows: list[dict]) -> None:
         print(f"  digest: {row['detail']}")
         if row.get("stale"):
             print(f"  stale:  {row['stale']}; record again after this run")
+        if final:
+            print("  Run it from that folder through the host's own approval path; this records it:")
+            print(f"  dc_run.py run --final --record {row['id']} --digest {row['detail']} -- <argv>")
+            continue
         print("  Run it through the host's own approval path, then record the outcome:")
         print(f"  dc_verify.py --record {row['id']} --digest {row['detail']} "
               "--status pass|fail --log <path>")
@@ -958,7 +1480,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog="dc_verify.py", description=__doc__)
     parser.add_argument("--root", default=None)
     parser.add_argument("--tier", choices=sorted(TIER_ORDER))
-    parser.add_argument("--base", help="verify relative to this ref instead of the work tree")
+    parser.add_argument("--base", help="also verify what was committed since this ref; such a run records no tier")
     parser.add_argument("--discover", action="store_true",
                         help="print discovered checks as a DC:VERIFY array and exit")
     parser.add_argument("--record", dest="record_id",
@@ -968,6 +1490,9 @@ def main() -> int:
     parser.add_argument("--log", help="path to the log of the approved run")
     parser.add_argument("--allow-no-state", action="store_true",
                         help="run a tier with no DrainClamp state on disk (standalone use)")
+    parser.add_argument("--fix", action="store_true",
+                        help="for a repair loop: pytest gets --ff -x, the tier stops at the first "
+                             "failing check, and no tier record or pass is saved")
     args = parser.parse_args()
 
     root = _dcio.project_root(args.root)
@@ -993,11 +1518,19 @@ def main() -> int:
         # A typed relative path is from the current folder; records keep it from the project's.
         log = str(Path(args.log).resolve()) if args.log and Path(args.log).is_file() else args.log
         fail = fail_hash(log_failure(Path(log))) if log and args.status == "fail" else ""
-        save_record(agent, args.record_id, expected, args.status, log, tree, fail)
+        content = content_fingerprint(root) if tree else None
+        save_record(agent, args.record_id, expected, args.status, log, tree, fail, content=content,
+                    unknown=args.status == "fail" and content is None)
         print(f"RECORDED {args.record_id} {args.status} {expected} tree={tree or 'unknown'}")
         return _dcio.EXIT_OK
 
     changed, origin = changed_files(root, args.base)
+    if args.base:  # --base compares commits only: what is not committed yet is this run's too
+        local, how = changed_files(root, None)
+        if "unavailable" in (origin, how):  # one half alone would miss changes without a word
+            changed, origin = [], "unavailable"
+        else:
+            changed, origin = sorted(set(changed) | set(local)), f"{origin} + {how}"
     discovered = discover(root, changed)
 
     if args.discover:
@@ -1051,7 +1584,27 @@ def main() -> int:
     # nothing to look at. Skipping them is honest; running them unscoped would
     # quietly turn the fast tier into the final one.
     idle = args.tier == "fast" and origin != "unavailable" and not changed
+    try:
+        load_records(agent)  # found now, not after a PASS is printed
+    except OSError as exc:
+        raise DcError(f"cannot read {records_path(agent)}: {_dcio.collapse(str(exc), 160)}. "
+                      "Nothing was run.", _dcio.EXIT_INTERNAL)
+    refuse_damaged(agent, "Nothing was run.")
+    classic = dc_run.settings()["classic"]  # before anything of the queue is touched
+    final = args.tier == "final"
+    records_tier = not args.fix and args.base is None
+    before = _tree_parts(root) if records_tier else None
+    token, seen = os.urandom(8).hex(), None
+    if records_tier:
+        command = verify_digest(root)
+        token = f"{token}.{command}"  # another run reads which command this mark runs
+        seen = mark_pending(agent, TIER_RECORD_PREFIX + args.tier, command, token)
     rows: list[dict] = []
+    memo: dict = {}
+    try:  # the streaks as the tier starts
+        streaks = json.loads(_dcio.read_text(agent / STREAKS_NAME) or "{}")
+    except (OSError, ValueError, RecursionError, _dcio.DcError):
+        streaks = None
     for entry in entries:
         if idle and source == "discovery":
             rows.append({"id": entry["id"], "argv": entry["argv"],
@@ -1059,21 +1612,62 @@ def main() -> int:
                          "status": SKIP, "duration": 0.0,
                          "detail": "no changed files to scope this check to"})
             continue
-        rows.append(run_entry(entry, root, agent))
+        rows.append(run_entry(entry, root, agent, final, args.fix, classic, memo))
+        if args.fix and rows[-1]["status"] in (FAIL, TIMEOUT, NOT_RUN):
+            break
 
-    write_log(agent, args.tier, rows, changed, source, notes)
+    after = _tree_parts(root)
+    tree = _digest_tree(after)
+    refuse_damaged(agent, "No result was recorded.")  # damaged while the checks ran: print no pass
+    # A run over files that moved is not a pass: a row says so, before anything prints a verdict.
+    moved = records_tier and any(row["status"] != SKIP for row in rows) and _tree_moved(before, after)
+    if moved:  # first, so that no row limit hides why
+        rows.insert(0, {"id": "tree", "argv": [], "cwd": ".", "tier": args.tier, "status": NOT_RUN,
+                        "duration": 0.0, "detail": "files changed while the checks ran; "
+                                                   f"run dc_verify.py --tier {args.tier} again"})
+    text = write_log(agent, args.tier, rows, changed, source, notes, write=not records_tier)
     emit(args.tier, rows, changed, origin, source, notes)
-    advice = xdist_advice(root, entries)  # outside emit: its line caps would drop it
+    cost = ran_line(rows)  # outside emit: its line caps would drop these two
+    if cost:
+        print(cost)
+    advice = xdist_advice(root, entries, adds_n=not classic)
     if advice:
         print(advice)
     if any(row["status"] == APPROVAL for row in rows):
-        print_approval(rows)
-    for line in update_streaks(agent, rows, tree_fingerprint(root)):
+        print_approval(rows, final and not classic)
+    for line in update_streaks(agent, rows, tree, seen=streaks):
         print(line)
     rc = exit_code_for(rows)
-    if args.base is None:
-        save_record(agent, TIER_RECORD_PREFIX + args.tier, verify_digest(root),
-                    "pass" if rc == _dcio.EXIT_OK else "fail", "verify.log", tree_fingerprint(root))
+    if args.fix:
+        return rc  # a repair run vouches for nothing
+    statuses = {row["status"] for row in rows}
+    # A record is used up only by a final run that reached a result on every check.
+    if final and not classic and not statuses & {APPROVAL, UNSAFE, NOT_RUN, MISSING_REQUIRED}:
+        spent = [row["id"] for row in rows if row.get("spend")]
+        if spent:
+            spend_final(agent, spent)
+    # A run that only skipped says nothing about the tree, and leaves the last record be.
+    if records_tier and not statuses <= {SKIP}:
+        never_ran = bool(statuses & NEVER_RAN)
+        failed = bool(statuses - NEVER_RAN - {PASS, SKIP})
+        status = "pass" if rc == _dcio.EXIT_OK else \
+            "not-run" if never_ran and not failed else "fail"
+        stamp = None if moved or status == "not-run" else tree
+        content = _content(root, memo) if stamp else None
+        unknown = status == "fail" and (before is None or after is None or bool(stamp) and not content)
+        # replaced only when every row that never ran was ended by a newer run
+        unrun = [row for row in rows if row["status"] in NEVER_RAN]
+        replaced = status == "not-run" and bool(unrun) and all(
+            row["status"] == NOT_RUN and row.get("detail") == dc_run.REPLACED for row in unrun)
+        if not save_record(agent, TIER_RECORD_PREFIX + args.tier, verify_digest(root), status,
+                    "verify.log", stamp, never_ran=never_ran and status == "fail",
+                    content=content, unknown=unknown, log_text=text,
+                    pending=(token, seen), replaced=replaced):
+            print(f"{args.tier}: its {status} is not saved, and neither is its log: "
+                  f"{why_not_saved(agent, TIER_RECORD_PREFIX + args.tier)}")
+    elif records_tier:
+        _dcio.atomic_write(agent / VERIFY_LOG, text)
+        drop_pending(agent, TIER_RECORD_PREFIX + args.tier, token)
     return rc
 
 

@@ -77,6 +77,13 @@ call from `dc_review.py config`. Subagents cannot ask the user anything, so ever
 with the main session. A host without subagents runs Gate 6 inline and the round is labelled
 `COVERAGE: partial (inline, not independent)`. Inline review is weaker, so the label stays visible.
 
+## Running checks
+
+Run a long check with `dc_run.py run` as the host's background task and wait by that task's own
+notice. A host without one uses `dc_run.py wait <log>`. No sleep loops on any host. The host's
+approval prompt shows the whole command line, so never add a blanket allow rule for
+`dc_run.py run`.
+
 ## Swarm leads (Claude Code)
 
 Use this only with one coordinator and two or more project leads. Everything else runs as before.

@@ -69,6 +69,9 @@ Refiners registered here are **check-only**. A command that would rewrite the tr
 
 ## Anything else needs the host, not a trust field
 
+A bare program name is only ever looked up on `PATH`, never in the folder the check runs from; a
+project's own wrapper is named with a path (`./gradlew`).
+
 The repository is not an authority. `shell=False` prevents shell *parsing*; it does not make a
 command safe, because `python -c` needs no metacharacter to do anything at all. So a non-allowlisted
 entry is never executed by `dc_verify.py`. It prints one bounded record instead:
@@ -86,6 +89,16 @@ it, then record the outcome:
 ```
 dc_verify.py --record <id> --digest <digest> --status pass|fail --log <path>
 ```
+
+At the `final` tier (not in classic) the printed line is this one instead. Run it from the folder
+on the `cwd:` line; it takes its turn in the queue and records the result:
+
+```
+dc_run.py run --final --record <id> --digest <digest> -- <argv>
+```
+
+The final tier counts only a record made this way, and counts it once. Never add a blanket allow
+rule for `dc_run.py run`: it runs whatever follows `--`, so each one is approved as it is shown.
 
 The record is accepted only when the digest matches the entry it was issued for, so an approved
 command cannot be swapped for another — editing the entry invalidates its record. It also stores a

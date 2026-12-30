@@ -195,8 +195,60 @@ def status(root: Path | None, home: str | None) -> tuple[bool, list[str]]:
     return ok, lines
 
 
-def check(root: Path, home: str | None) -> tuple[int, list[str]]:
-    """Gate P: scan what pushing the current branch would publish."""
+def sibling_dirs(top: Path) -> list[str]:
+    """The folders of the HEAD tree that are projects, as `_dcio.project_root` tells them.
+
+    One git call and no walk, so submodules, nested worktrees and untracked folders are left
+    out. It raises when git gives no answer: an empty list would read as "no siblings".
+    """
+    proc = subprocess.run(["git", "ls-tree", "-r", "-d", "-z", "HEAD"], cwd=top,
+                          capture_output=True, timeout=GIT_TIMEOUT)
+    if proc.returncode != 0:
+        raise DcError("git ls-tree failed")
+    found = []
+    for entry in proc.stdout.split(b"\0"):
+        meta, _, raw = entry.partition(b"\t")
+        if meta.split()[1:2] != [b"tree"]:
+            continue  # a submodule is listed too, as a commit
+        rel = os.fsdecode(raw)
+        folder = top / rel
+        if ((folder / _dcio.PROJECT_MARKER).is_file()
+                or (folder / _dcio.AGENT_DIR_NAME / _dcio.STATE_NAME).is_file()):
+            found.append(rel)
+    return found
+
+
+def _plain(rel: str) -> bool:
+    """Whether a shell and dc_pushgate.py both read this folder name as just a name."""
+    return not rel.startswith("-") and all(c.isalnum() or c in "_./- " for c in rel)
+
+
+def _shown(rel: str) -> str:
+    """A folder name is repository data: one short printable line, quoted when it has spaces."""
+    name = _dcio.collapse(rel.encode("utf-8", "replace").decode("utf-8"), 120)
+    return f'"{name}"' if " " in name else name
+
+
+def sibling_hold(top: Path, check_hold) -> str:
+    """The hold of the other projects a push of this branch publishes, "" when none holds."""
+    held = [(rel, hold) for rel in sibling_dirs(top) if (hold := check_hold(top / rel))]
+    if not held:
+        return ""
+    first, why = _shown(held[0][0]), held[0][1]
+    target = first if _plain(held[0][0]) else "set to that folder"
+    if len(held) == 1:
+        return f"sibling project {first}: {why} with --root {target}"
+    names = ", ".join(_shown(rel) for rel, _ in held[:3])
+    more = f" and {len(held) - 3} more" if len(held) > 3 else ""
+    return f"sibling projects {names}{more}; for {first}: {why} with --root {target}"
+
+
+def check(root: Path, home: str | None, project: Path | None = None) -> tuple[int, list[str]]:
+    """Gate P: scan what pushing the current branch would publish.
+
+    The check records hold it too: those of the `project` folder asked about, then the
+    repository's, then those of every other project in HEAD. It runs no checks itself.
+    """
     head = _git("rev-parse", "HEAD", cwd=root)
     if not head:
         raise DcError("no commits to push")
@@ -222,18 +274,25 @@ def check(root: Path, home: str | None) -> tuple[int, list[str]]:
             if ln.startswith("WARN")]
     if drift.returncode is None:
         out.append(f"WARN: the drift check timed out after {DRIFT_TIMEOUT}s")
-    verdict = push_verdict(scan_rc, gate_lines)
+    try:
+        import dc_review  # here only: the git hook's copy of these scripts has no dc_review
+        hold = (dc_review.check_hold(project or root) or dc_review.check_hold(root)
+                or sibling_hold(root, dc_review.check_hold))
+    except Exception as exc:  # no answer is not a yes
+        hold = f"the check records could not be read: {type(exc).__name__}"
+    verdict = push_verdict(scan_rc, gate_lines, hold)
     out.append(verdict)
     return (_dcio.EXIT_OK if verdict.startswith("PUSH: go") else _dcio.EXIT_CHECK_FAILED), out
 
 
-def push_verdict(scan_rc: int, gate_lines: list[str]) -> str:
+def push_verdict(scan_rc: int, gate_lines: list[str], hold: str = "") -> str:
     """The one line Gate P acts on: push only on `PUSH: go`.
 
     Hold when the scan found anything or failed, and when the hook is missing or its
-    copied scanner differs (the hook and this check must run the same scanner). A repo
-    with its own hooksPath may still push after a clean check: the gate covered this
-    push, not the user's manual ones.
+    copied scanner differs (the hook and this check must run the same scanner). Hold too
+    on a `hold` from the check records; the holds above are named first. A repo with its
+    own hooksPath may still push after a clean check: the gate covered this push, not the
+    user's manual ones.
     """
     text = " ".join(gate_lines)
     if scan_rc == _dcio.EXIT_CHECK_FAILED:
@@ -244,6 +303,8 @@ def push_verdict(scan_rc: int, gate_lines: list[str]) -> str:
         return "PUSH: hold (push gate not installed: the user runs dc_pushgate.py install)"
     if "differs from this plugin" in text:
         return f"PUSH: hold (installed scanner differs from this plugin: {WHERE_TO_INSTALL})"
+    if hold:
+        return f"PUSH: hold ({hold})"
     if "INACTIVE" in text:
         return "PUSH: go (manual pushes from this repo are not covered by the hook)"
     return "PUSH: go"
@@ -272,7 +333,7 @@ def main() -> int:
         ok, lines = status(root, args.home)
         print("\n".join(lines))
         return _dcio.EXIT_OK if ok else _dcio.EXIT_CHECK_FAILED
-    rc, lines = check(root, args.home)
+    rc, lines = check(root, args.home, _dcio.project_root(args.root))
     print("\n".join(lines))
     return rc
 

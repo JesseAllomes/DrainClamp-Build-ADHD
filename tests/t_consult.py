@@ -13,6 +13,7 @@ os.environ.setdefault("DRAINCLAMP_HOME", tempfile.mkdtemp(prefix="dcreg-"))  # n
 sys.path.insert(0, str(SCRIPTS))
 import dc_project  # noqa: E402
 import dc_state  # noqa: E402
+import dc_testrepo  # noqa: E402
 
 fails = []
 
@@ -30,16 +31,25 @@ ROADMAP = ("| id | goal | files | status | deps |\n|---|---|---|---|---|\n"
 A_PY = "".join(f"LINE_{n} = {n}\n" for n in range(1, 101))
 
 
-def git(root, *args):
-    subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+def unborn(root) -> Path:
+    """What `git init` and the two identity settings would leave, copied without starting git."""
+    dc_testrepo.copy(root)
+    meta = root / ".git"
+    config = meta / "config"
+    config.write_text(config.read_text(encoding="utf-8").replace(
+        dc_testrepo.CONFIG, "[user]\n\temail = t@example.com\n\tname = t\n"), encoding="utf-8", newline="\n")
+    # no commit yet and no index; the system's line endings apply, as after `git init`
+    for left in (meta / "refs" / "heads" / "main", meta / "index", meta / "COMMIT_EDITMSG"):
+        left.unlink(missing_ok=True)
+    dc_testrepo.remove(meta / "logs")
+    (meta / "hooks").mkdir()
+    (meta / "info").mkdir()
+    return root
 
 
 def make_repo(name) -> Path:
-    root = tmp / name
-    (root / ".agent").mkdir(parents=True)
-    git(root, "init", "-q")
-    git(root, "config", "user.email", "t@example.com")
-    git(root, "config", "user.name", "t")
+    root = unborn(tmp / name)
+    (root / ".agent").mkdir()
     text = dc_state.template_text().replace(
         "<!-- DC:ROADMAP -->\n| id | goal | files | status |\n|---|---|---|---|\n",
         f"<!-- DC:ROADMAP -->\n{ROADMAP}\n")

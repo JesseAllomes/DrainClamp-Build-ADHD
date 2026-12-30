@@ -273,8 +273,11 @@ rc, out = proj(gate, "chunk", "done", "--milestone", "m2", "--id", "c1")
 check("chunk boundary gives the same Gate 6 close line",
       "all chunks done: Gate 3 milestone tier, then Gate 6" in out and "--purge-check" in out, out)
 import dc_review
+(gate / "b.py").write_text("x = 1\n", encoding="utf-8")
+seen = dc_review._changed(gate)
 out = gate_capsule({"config": {"mode": "final"}, "rounds": [
-    {"id": "R1", "milestone": "m2", "finished": True, "stamp": {}, "coverage": "full",
+    {"id": "R1", "milestone": "m2", "finished": True, "stamp": dc_review._stamps(gate, seen),
+     "base_sha": dc_review._base_sha(gate, None), "changed": len(seen), "coverage": "full",
      "inventory": dc_review._inventory(gate)}]})
 check("a passed review says so instead of asking for Gate 6 again",
       "Gate 6 REVIEW-PASS; close the milestone" in out and "Gate 3 milestone tier" not in out, out)
@@ -324,6 +327,208 @@ check("large unsupported target is not sent to dc_map",
       dc_project.read_hint("big.md", sized))
 check("large supported target still indexed",
       dc_project.read_hint("big.py", sized).startswith("dc_map.py --path big.py"))
+
+# -- a check that never ran, or unreadable records: no close line says close, no commit ------------
+import dc_verify  # noqa: E402
+
+
+def records(root, *rows, raw=None):
+    """rows: (tier, status, seconds past a fixed time); a pass vouches for the tree as it is now.
+    No rows and no raw: no records file."""
+    path = root / ".agent" / "verify-records.json"
+    path.unlink(missing_ok=True)
+    if rows:
+        tree, cfg = dc_verify.tree_fingerprint(root), dc_verify.verify_digest(root)
+        raw = json.dumps({f"tier:{tier}": {"status": status, "digest": cfg,
+                                           "tree": None if status == "not-run" else tree,
+                                           "when": f"2026-01-01T00:00:{sec:02d}+00:00"}
+                          for tier, status, sec in rows})
+    if raw is not None:
+        path.write_text(raw, encoding="utf-8")
+
+
+def capsule_under(review, *rows, raw=None):
+    records(gate, *rows, raw=raw)
+    return gate_capsule(review)
+
+
+off = {"config": {"mode": "off"}}
+never = "NOT RUN: the final check never ran; run dc_verify.py --tier final again"
+out = capsule_under(off, ("final", "pass", 1))
+check("a recorded pass keeps the close line", "All chunks done: close the milestone" in out, out)
+out = capsule_under(off, ("milestone", "pass", 1), ("final", "not-run", 10))
+check("an older pass then a check that never ran: the close line names it",
+      f"All chunks done: do not close the milestone yet: {never}" in out and "--close" not in out, out)
+out = capsule_under(off, ("final", "not-run", 10), ("fast", "pass", 20))
+check("a lower tier passing later does not give the close line back",
+      never in out and "--close" not in out, out)
+rc, out = proj(gate, "chunk", "done", "--milestone", "m2", "--id", "c1")
+check("chunk boundary holds the close line too", never in out and "--close" not in out, out)
+out = capsule_under({"config": {"mode": "final"}}, ("final", "not-run", 10))
+check("with review on, the hold replaces the close line", never in out and "--close" not in out, out)
+out = capsule_under(off, raw="{")
+check("a damaged records file: the close line names it",
+      "do not close the milestone yet: DAMAGED RECORDS:" in out and "--close" not in out, out)
+out = capsule_under(off, ("final", "not-run", 10), ("final", "pass", 20))
+check("after a real pass the close line is back", "All chunks done: close the milestone" in out, out)
+records(gate)
+(gate / ".agent" / "verify-records.json").mkdir()
+out = gate_capsule(off)
+check("a records file that can't be opened: the close line names it",
+      "do not close the milestone yet: DAMAGED RECORDS:" in out and "--close" not in out, out)
+(gate / ".agent" / "verify-records.json").rmdir()
+
+
+def held_repo(name):
+    """A repo with auto-commit on and one started chunk holding an edit."""
+    root = make_repo(name, "| m1 | build | a.py | active |")
+    for key, value in (("user.name", "t"), ("user.email", "t@t")):
+        subprocess.run(["git", "-C", str(root), "config", key, value], check=True)
+    (root / ".git" / "info" / "exclude").write_text(".agent/\n", encoding="utf-8")
+    (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(root), "add", "a.py"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "start"], check=True)
+    proj(root, "config", "--autocommit", "on")
+    proj(root, "chunk", "add", "--milestone", "m1", "--goal", "edit", "--targets", "a.py")
+    proj(root, "chunk", "start", "--milestone", "m1", "--id", "c1")
+    (root / "a.py").write_text("x = 2\n", encoding="utf-8")
+    return root
+
+
+def commit_under(root, *args):
+    return proj(root, "commit", "--milestone", "m1", "--chunk", "c1", *args)
+
+
+def head_of(root):
+    return subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+held = held_repo("held")
+tip = head_of(held)
+refused = "NOT COMMITTED: NOT RUN: the milestone check never ran; run dc_verify.py --tier milestone again"
+records(held, ("fast", "pass", 1), ("milestone", "not-run", 10))
+rc, out = commit_under(held)
+check("commit under a check that never ran names the tier and only its way out",
+      out.strip().splitlines()[0] == refused and "--verified" not in out and head_of(held) == tip, out)
+records(held, ("milestone", "not-run", 10), ("fast", "pass", 20))
+rc, out = commit_under(held)
+check("a later fast pass does not get a commit round it",
+      out.strip().splitlines()[0] == refused and head_of(held) == tip, out)
+rc, out = commit_under(held, "--verified")
+check("commit --verified does not get round a hold",
+      out.strip().splitlines()[0] == refused and head_of(held) == tip, out)
+rc, out = proj(held, "chunk", "done", "--milestone", "m1", "--id", "c1", "--commit", "--verified")
+check("chunk done --commit is refused the same way", refused in out and head_of(held) == tip, out)
+records(held, raw="[]")
+rc, out = commit_under(held, "--verified")
+check("a damaged records file refuses the commit",
+      out.startswith("NOT COMMITTED: DAMAGED RECORDS:") and "--verified" not in out
+      and head_of(held) == tip, out)
+records(held)
+(held / ".agent" / "verify-records.json").mkdir()
+rc, out = commit_under(held, "--verified")
+check("a records file that can't be opened refuses the commit",
+      out.startswith("NOT COMMITTED: DAMAGED RECORDS:") and head_of(held) == tip, out)
+(held / ".agent" / "verify-records.json").rmdir()
+records(held, ("milestone", "not-run", 10), ("milestone", "pass", 20))
+rc, out = commit_under(held)
+check("after a real pass the commit goes on",
+      out.startswith("COMMITTED:") and head_of(held) != tip, out)
+quiet = held_repo("quiet")
+tip = head_of(quiet)
+rc, out = commit_under(quiet)
+check("no records file: refused as before, with the usual way out",
+      "not verified: no record; run dc_verify.py --tier fast, or pass --verified" in out
+      and head_of(quiet) == tip, out)
+rc, out = commit_under(quiet, "--verified")
+check("no records file: --verified commits as before", out.startswith("COMMITTED:"), out)
+
+# a failed stronger check on these files is not replaced by a weaker tier's pass
+def packet(root):
+    p = subprocess.run([sys.executable, "-B", str(SCRIPTS / "dc_review.py"), "--root", str(root),
+                        "packet", "--milestone", "m1"], capture_output=True, text=True)
+    return p.stdout + p.stderr
+
+
+red = held_repo("redfinal")
+tip = head_of(red)
+failed = "REVIEW GATE3-RED: the final check failed on these files; run dc_verify.py --tier final again"
+records(red, ("final", "fail", 1), ("milestone", "pass", 20))
+out = packet(red)
+check("final fail then milestone pass: the Gate 6 packet refuses and names final", failed in out, out)
+rc, out = commit_under(red)
+check("final fail then milestone pass: the commit refuses",
+      "not verified: it failed" in out and head_of(red) == tip, out)
+check("the commit names the tier that clears it, and offers no --verified",
+      "run dc_verify.py --tier final again" in out and "--verified" not in out, out)
+rc, out = commit_under(red, "--verified")
+check("commit --verified does not get round a failed final on these files",
+      "not verified: it failed" in out and head_of(red) == tip, out)
+rc, out = proj(red, "chunk", "done", "--milestone", "m1", "--id", "c1", "--commit", "--verified")
+check("chunk done --commit --verified does not either, and leaves the chunk open",
+      "not verified: it failed" in out and head_of(red) == tip and "m1/c1 not ticked" in out, out)
+data = json.loads((red / ".agent" / "verify-records.json").read_text(encoding="utf-8"))
+data["tier:final"]["digest"] = "another DC:VERIFY"
+records(red, raw=json.dumps(data))
+check("the failed final still counts after DC:VERIFY changed",
+      dc_review.tier_record(red) == (None, "it failed") and failed in packet(red),
+      dc_review.tier_record(red))
+data["tier:final"]["tree"] = "an older tree"
+records(red, raw=json.dumps(data))
+check("a final fail on an old tree lets a current milestone pass through",
+      dc_review.tier_record(red)[0].startswith("milestone PASS") and "GATE3-RED" not in packet(red),
+      dc_review.tier_record(red))
+records(red, ("final", "pass", 30), ("milestone", "fail", 20), ("fast", "fail", 40))
+check("a weaker fail does not undo a final pass",
+      dc_review.tier_record(red)[0].startswith("final PASS"), dc_review.tier_record(red))
+records(red, ("milestone", "fail", 1), ("fast", "pass", 20))
+check("a failed milestone is not replaced by a fast pass",
+      dc_review.tier_record(red) == (None, "it failed"), dc_review.tier_record(red))
+records(red, ("final", "fail", 1), ("fast", "pass", 20))
+check("a failed final counts for a caller that asks a weaker tier only",
+      dc_review.tier_record(red, ("fast",)) == (None, "it failed"), dc_review.tier_record(red, ("fast",)))
+records(red, ("final", "pass", 30), ("milestone", "pass", 20))
+check("a new final pass lets the packet go on", "GATE3-RED" not in packet(red), packet(red))
+rc, out = commit_under(red)
+check("a new final pass lets the commit go on",
+      out.startswith("COMMITTED:") and head_of(red) != tip, out)
+
+# a milestone fail not older than the final pass on these files counts
+for label, sec in (("after", 20), ("as old as", 10)):
+    records(red, ("final", "pass", 10), ("milestone", "fail", sec))
+    got = dc_review.tier_record(red), dc_review.failed_tier(red)
+    check(f"a milestone fail {label} the final pass counts, in both readers",
+          got == ((None, "it failed"), "milestone"), got)
+records(red, ("final", "pass", 30), ("milestone", "fail", 20))
+got = dc_review.failed_tier(red), dc_review.tier_record(red, ("fast",))[1]
+check("a newer final pass replaces the milestone fail, in both readers",
+      got[0] == "" and got[1] != "it failed", got)
+
+# a failed milestone or final check on these files holds the close
+open_rows, done_rows = [{"id": "m1", "status": "active"}], [{"id": "m1", "status": "done"}]
+
+
+def closing(root):
+    try:
+        dc_review.guard_roadmap(root, open_rows, done_rows)
+    except dc_review.DcError as exc:
+        return str(exc)
+    return ""
+
+
+for tier in ("milestone", "final"):
+    records(red, (tier, "fail", 1))
+    want = (f"FAILED: the {tier} check failed on these files; "
+            f"run dc_verify.py --tier {tier} until it passes")
+    check(f"a failed {tier} refuses the close with review off", closing(red) == want, closing(red))
+    got = dc_project.close_line(red, {}, open_rows, "m1")
+    check(f"a failed {tier} offers no close", got == f"do not close the milestone yet: {want}", got)
+records(red, ("fast", "fail", 1))
+check("a failed fast tier does not hold the close", closing(red) == "", closing(red))
+records(red, ("final", "fail", 1))
+(red / "moved.txt").write_text("x", encoding="utf-8")
+check("a fail on other files does not hold the close", closing(red) == "", closing(red))
 
 print()
 print("FAILURES:", fails if fails else "none")

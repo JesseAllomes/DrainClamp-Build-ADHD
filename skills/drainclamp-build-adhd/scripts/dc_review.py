@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import functools
 import hashlib
 import json
 import os
@@ -150,20 +151,7 @@ def _hash(root: Path, rel: str) -> str:
         return "absent"
 
 
-def _object_ids(root: Path, rels: list[str]) -> list[str] | None:
-    """Git object ids of the working files through git's clean filters, in order; None on failure."""
-    prefix = _dcio.git_prefix(root)
-    # hash-object reads stdin paths from the repository top, whatever folder it starts in.
-    top = root.resolve()
-    for _ in range(prefix.count("/")):
-        top = top.parent
-    try:
-        done = subprocess.run(["git", "hash-object", "--stdin-paths"], cwd=str(top), capture_output=True,
-                              input="".join(f"{prefix}{p}\n" for p in rels).encode("utf-8"), timeout=60)
-    except (OSError, subprocess.SubprocessError, UnicodeError):
-        return None
-    ids = done.stdout.decode("ascii", errors="replace").split()
-    return ids if done.returncode == 0 and len(ids) == len(rels) else None
+_object_ids = dc_verify._object_ids
 
 
 def _filtered(root: Path, rels: list[str]) -> set:
@@ -528,6 +516,30 @@ def _inventory(root: Path) -> list[str]:
                    and os.path.lexists(root / p)})
 
 
+def _unshown(rnd: dict, rounds: list[dict] = ()) -> set:
+    """What the round's packet left out or was narrowed away from, changes and all: a fix may
+    write such a file, but no agent read it."""
+    # Without --base "unchanged" only means "same as HEAD": committed work nobody was shown.
+    unchanged = set(rnd.get("narrowed_unchanged") or []) if rnd.get("base") else set()
+    out = set(rnd.get("left_out") or []) | (set(rnd.get("narrowed") or []) - unchanged)
+    # Unchanged since this round's base says nothing of what an earlier one is still owed.
+    owed: set = set()
+    for r in rounds if unchanged else ():
+        if r.get("id") == rnd.get("id"):
+            return out | (owed & unchanged)
+        if r.get("milestone") == rnd.get("milestone") and not r.get("aborted"):
+            if r.get("finished") and not r.get("skipped"):
+                owed -= set(r.get("files") or []) - set(r.get("left_out") or [])
+            owed |= _unshown(r)
+    return out
+
+
+def _claimed(rnd: dict, rounds: list[dict] = ()) -> dict:
+    """The round's stamps that stand for a review; older records also stamped unshown files."""
+    unshown = _unshown(rnd, rounds)
+    return {p: h for p, h in (rnd.get("stamp") or {}).items() if p not in unshown}
+
+
 def _introduced_unreviewed(rv: dict, milestone: str, inventory: list[str],
                           prospective: set[str] | None = None, rnd: dict | None = None) -> list[str]:
     rounds = [r for r in rv["rounds"] if r.get("milestone") == milestone
@@ -582,8 +594,388 @@ def _checked_fixes(root: Path, rv: dict, rnd: dict) -> dict:
     return {p: h for p, (h, _owned) in latest.items()}
 
 
-def verdict(root: Path, data: dict, milestone: str) -> tuple[str, int, list[str]]:
-    """(name, exit code, detail lines) for one milestone."""
+# Where main may be, most trusted first.
+MAIN_REFS = ("refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master",
+             "refs/heads/main", "refs/heads/master")
+UNREVIEWED = "not reviewed, changed since the review base: "
+OLD_UNNOTED = "old record: files changed before its base were not recorded and may never have been shown"
+OLD_UNCHECKED = " (an old record can't be checked)"
+NEVER_IGNORED = "Files git ignores are never looked at unless --only names them."
+
+
+def _names(paths: list[str], cap: int = 10) -> str:
+    return ", ".join(paths[:cap]) + (f" (+{len(paths) - cap})" if len(paths) > cap else "")
+
+
+def _base_sha(root: Path, base: str | None) -> str | None:
+    """The commit a round pins: --base, else HEAD, else (no commit yet) git's empty tree."""
+    ref = dc_verify.git_ref(base) if base else "HEAD"
+    found = (_git(root, "rev-parse", "--verify", "--quiet", ref + "^{commit}") or "").strip()
+    if found:
+        return found
+    try:
+        done = subprocess.run(["git", "hash-object", "-t", "tree", "--stdin"], cwd=str(root),
+                              input=b"", capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    empty = done.stdout.decode("ascii", errors="replace").strip()
+    # A --base that names no commit pins nothing, except the empty tree: the advice can name it.
+    return empty if empty and (not base or base in (empty, empty[:12])) else None
+
+
+def _pin(rnd: dict) -> str | None:
+    pinned = rnd.get("base_sha") if isinstance(rnd.get("base_sha"), str) else rnd.get("base")
+    return pinned if isinstance(pinned, str) and pinned else None
+
+
+def _never_committed(root: Path) -> bool:
+    """Git proves nothing was ever committed: no ref leads to a commit and only blobs and trees are
+    stored. Git failing, a lost ref or a damaged object is no such proof."""
+    if _git(root, "rev-list", "--all", "--max-count=1") != "":
+        return False
+    kinds = _git(root, "cat-file", "--batch-all-objects", "--batch-check=%(objecttype)")
+    return kinds is not None and set(kinds.splitlines()) <= {"blob", "tree"}
+
+
+def _fork(root: Path) -> tuple[str | None, str]:
+    """(merge base with main while HEAD is not in main, else None; why it cannot be told)."""
+    head = (_git(root, "rev-parse", "--verify", "--quiet", "HEAD") or "").strip()
+    found = set((_git(root, "for-each-ref", "--format=%(refname)", *MAIN_REFS) or "").split())
+    main = next((r for r in MAIN_REFS if r in found), None)
+    if not head or not main:
+        return None, ""
+    base = (_git(root, "merge-base", main, "HEAD") or "").strip()
+    if not base:
+        return None, f"no merge base of HEAD and {main}, so the committed changes are unknown"
+    return (None if base == head else base), ""
+
+
+def _change_set(root: Path, rounds: list[dict],
+                forked: tuple | None = None) -> tuple[set, str | None, tuple | None]:
+    """(committed and uncommitted changed paths, the merge base used, a problem as a verdict).
+
+    Committed: since the merge base while HEAD is ahead of main; on main, merged, or with no
+    main, since each round's pinned base, so an empty diff against main is never a pass.
+    """
+    fork, why = forked or _fork(root)
+    named = _named(rounds)
+    problem = ("NOT-RUN", _dcio.EXIT_NO_CHECKS, [why]) if why and named < 0 else None
+    bases: dict = {None: ("the working tree", named)}
+    if fork:
+        bases[fork] = ("the merge base", named)
+    else:
+        for i, r in enumerate(rounds):
+            if _pin(r):
+                bases[_pin(r)] = (f"round {r.get('id')}", i)  # the latest round to pin it
+    names: set = set()
+    for base, (who, at) in bases.items():
+        try:
+            found, how = dc_verify.changed_files(root, base)
+        except DcError:
+            found, how = [], "unavailable"
+        if how == "unavailable" and at >= named:
+            problem = ("STALE", _dcio.EXIT_TIMEOUT,
+                       [f"git cannot read the change set of {who}; review again"])
+        names.update(found)
+    return names, fork, problem
+
+
+def _counted(root: Path, names) -> tuple[set, list[str]]:
+    """(paths a review must cover, the .agent and untracked cache paths left out)."""
+    tracked = _tracked(root)
+    out = {p for p in names if p == ".agent" or p.startswith(".agent/")
+           or (_is_cache(p) and p not in tracked)}
+    return set(names) - out, sorted(out)
+
+
+def _same_as(root: Path, ref: str, paths) -> set:
+    """The paths whose working content is what `ref` holds (absent in both counts)."""
+    listing = _git(root, "ls-tree", "-r", "-z", ref) if paths else None
+    if listing is None:
+        return set()
+    tree = {rel: info.split()[2] for info, _, rel in
+            (record.partition("\t") for record in listing.split("\0")) if rel}
+    present = [p for p in paths if p in tree and (root / p).is_file()
+               and "\n" not in p and not p.startswith('"')]
+    ids = dict(zip(present, _object_ids(root, present) or [])) if present else {}
+    return {p for p in paths
+            if (ids.get(p) == tree[p] if p in tree else not os.path.lexists(root / p))}
+
+
+def _holds(root: Path, commit: str, rel: str, stamp: str) -> bool | None:
+    """Is rel at `commit` byte for byte what a round stamped? None: git cannot read it."""
+    listing = _git(root, "ls-tree", "-z", commit, "--", rel)
+    if listing is None:
+        return None
+    info = listing.partition("\t")[0].split()
+    if not info or info[0] not in ("100644", "100755"):  # an "absent" stamp links nothing
+        return False
+    if stamp.startswith("git:"):
+        return stamp == f"git:{info[2]}"
+    try:
+        blob = subprocess.run(["git", "cat-file", "blob", info[2]], cwd=str(root),
+                              capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None if blob.returncode else hashlib.sha256(blob.stdout).hexdigest()[:16] == stamp
+
+
+def _untouched(root: Path, head, start: str, rel: str, stamp: str) -> bool:
+    """Did every commit to rel from a round's HEAD up to `start` keep what it stamped (A, B, A
+    is a change)? Cannot tell is no."""
+    if not isinstance(head, str) or _git(root, "merge-base", "--is-ancestor", head, start) is None:
+        return False
+    commits = _git(root, "--literal-pathspecs", "rev-list", "--full-history", f"{head}..{start}", "--", rel)
+    return commits is not None and all(_holds(root, c, rel, stamp) for c in commits.split())
+
+
+def _start_before(root: Path, at, base: str) -> str | None:
+    """For an earlier pin git can no longer use: the newest ancestor of base committed by the time
+    of its round (`at` has whole seconds, so one is added). None committed by then (the history
+    was rewritten): base's root, so everything is asked for. None: no usable time."""
+    try:
+        when = datetime.fromisoformat(at)
+    except (TypeError, ValueError):
+        return None
+    if not when.tzinfo:
+        return None
+    found = _git(root, "rev-list", "-1", f"--min-age={int(when.timestamp()) + 1}", base)
+    if found is not None and not found.strip():
+        found = _git(root, "rev-list", "-1", "--max-parents=0", base)
+    return (found or "").strip() or None
+
+
+def _needed_base(root: Path, earlier: list[dict], base: str, fork: str | None) -> str | None:
+    """Where the diff of a --base round had to reach back to: the merge base (or a base that
+    lies on main), else the oldest earlier pin of this milestone, else its own base (a release
+    names the start itself). A pin counts through what it shares with HEAD; one that is gone or
+    shares nothing, through its round's time."""
+    if not fork:
+        pins = []
+        for r in earlier:
+            pin = _pin(r)
+            if not pin:
+                continue
+            if (_git(root, "cat-file", "-t", pin) or "").strip() == "tree":
+                return pin  # pinned before the first commit
+            start = ((_git(root, "merge-base", pin, "HEAD") or "").strip()
+                     or _start_before(root, r.get("at"), base))
+            if start:
+                pins.append(start)
+        if not pins:
+            return base
+        fork = (_git(root, "merge-base", "--octopus", *pins) or "").strip()
+        if not fork or _git(root, "cat-file", "-t", fork) is None:
+            return None
+    else:  # a commit main holds has none of this work before it
+        found = set((_git(root, "for-each-ref", "--format=%(refname)", *MAIN_REFS) or "").split())
+        main = next((r for r in MAIN_REFS if r in found), None)
+        if main and _git(root, "merge-base", "--is-ancestor", base, main) is not None:
+            return base
+    return (_git(root, "merge-base", fork, base) or "").strip() or None
+
+
+def _base_counts(root: Path, rounds: list[dict], rnd: dict, rel: str, fork: str | None,
+                 shown, cache: dict) -> bool:
+    """Does this own round's base count for rel? Not when --base came after commits to rel that
+    no earlier review showed: its diff of an uncommitted edit would stamp them unseen."""
+    base = rnd.get("base") and _pin(rnd)
+    if not base:
+        return True
+    at = next((i for i, r in enumerate(rounds) if r.get("id") == rnd.get("id")), len(rounds))
+    earlier = [r for r in rounds[:at] if r.get("finished") and not r.get("aborted")
+               and not r.get("skipped")]
+    mine = [r for r in earlier if r.get("milestone") == rnd.get("milestone")]
+    asked = ("need", at, base, fork)  # git runs for it, and this is asked once per file
+    if asked not in cache:
+        cache[asked] = _needed_base(root, mine, base, fork)
+    need = cache[asked]
+    if (need, base) not in cache:
+        diff = need and _git(root, "diff", "--name-only", "--no-renames", "--relative", "-z", need, base)
+        cache[need, base] = None if diff is None else set(diff.split("\0"))
+    if cache[need, base] is None:
+        return False  # git cannot tell
+    if rel not in cache[need, base]:
+        return True
+    for q in reversed(earlier):
+        stamp = str(_claimed(q, rounds).get(rel) or "")
+        if not stamp or not (_holds(root, base, rel, stamp) or stamp == "absent"
+                             and _git(root, "--literal-pathspecs", "ls-tree", base, "--", rel) == ""):
+            continue
+        if (_base_counts(root, rounds, q, rel, fork, shown, cache) if q in mine else shown(q, rel)):
+            return True
+    return False
+
+
+def _shown_from(root: Path, own: list[dict], forked: tuple | None = None,
+                rounds: list[dict] = (), findings: list[dict] | None = None):
+    """A test for a path in another milestone's round: was it diffed from the needed base or earlier?
+    Needed: the merge base, else every base this milestone's rounds pinned. A round's diff
+    starts at diffed_from for the paths listed there, else at base_sha; unknown is no.
+    Also yes when it started from exactly what this milestone's own passed review stamped
+    (`linked`); `shown.why` then says why a path could not be told."""
+    known: dict = {}
+    tip: list = []
+    needed: list = []
+    seen: dict = {}
+    why: dict = {}
+    diffs: dict = {}
+    working: set = set()
+
+    def forks() -> str | None:
+        if not tip:
+            tip.append((forked or _fork(root))[0])
+            needed.extend([tip[0]] if tip[0] else sorted({_pin(r) for r in own if _pin(r)}))
+        return tip[0]
+
+    def counted(r: dict, rel: str) -> bool:
+        """Does this milestone's own stamp count by its base? Asking can lead back here through
+        `shown`: a (round, file) still being worked out is a no."""
+        key = (r.get("id"), rel)
+        if key in working:
+            return False
+        working.add(key)
+        try:
+            return _base_counts(root, rounds, r, rel, forks(), shown, diffs)
+        finally:
+            working.discard(key)
+
+    def sound(r: dict, rel: str) -> bool:
+        """A finished, passed round that saw rel whole and had nothing on it waived."""
+        link = r.get("link")  # rounds saved without it cannot say what was cut short
+        return (findings is not None and isinstance(link, dict) and isinstance(link.get("clipped"), list)
+                and bool(r.get("finished")) and r.get("verdict") == "REVIEW-PASS"
+                and not r.get("aborted") and not r.get("skipped")
+                and rel not in link["clipped"] and rel not in _unshown(r, rounds)
+                and not any(f.get("status") == "waived" and f.get("file") == rel
+                            and f.get("milestone") == r.get("milestone") for f in findings))
+
+    def source(r: dict, rel: str) -> bool:  # head-only: its earlier commits were never shown
+        return sound(r, rel) and not r.get("head_only") and rel in _claimed(r, rounds)
+
+    def linked(rnd: dict, rel: str) -> bool:
+        """rnd's diff of rel started from the bytes this milestone's last review of it stamped,
+        or from those of a later round that counts by itself (a chain)."""
+        order = [r.get("id") for r in rounds]
+        # from all rounds, not `own`: a later round still open is the last one, and links nothing
+        last = next((r for r in reversed(rounds) if own and r.get("milestone") == own[0].get("milestone")
+                     and not r.get("aborted")
+                     and any(rel in (r.get(k) or ()) for k in ("stamp", "files", "left_out"))), None)
+        if (not last or not source(last, rel) or not counted(last, rel)
+                or last.get("id") not in order or rnd.get("id") not in order):
+            return False
+        first, at = order.index(last.get("id")), order.index(rnd.get("id"))
+        if at <= first:
+            return False
+        link = rnd.get("link") if isinstance(rnd.get("link"), dict) else {}
+        start = ((link.get("from") or {}).get(rel)  # on main an older start is only recorded here
+                 or (rnd.get("diffed_from") or {}).get(rel) or rnd.get("base_sha"))
+        if not isinstance(start, str) or not start:
+            why[rel] = f"the other review recorded no commit its diff of {rel} started from"
+            return False
+        if not sound(rnd, rel):
+            return False
+        for q in [last, *(r for r in rounds[first + 1:at] if r.get("milestone") != last.get("milestone")
+                          and source(r, rel))]:
+            stamp = str(q["stamp"][rel])
+            held = _holds(root, start, rel, stamp)
+            if held is None:
+                why[rel] = f"git cannot read {rel} at {start[:12]}, where the other review's diff started"
+                return False
+            if held and _untouched(root, q["link"].get("head"), start, rel, stamp):
+                if q is last or shown(q, rel):
+                    return True
+        return False
+
+    def starts(rel: str) -> list:
+        """Where this milestone's own diffs of a file it only ever dropped would have started."""
+        real = [r for r in own if not r.get("skipped")]
+        if any(rel in _claimed(r, rounds) for r in real):
+            return []
+        return [((r.get("link") or {}).get("from") or {}).get(rel) or (r.get("diffed_from") or {}).get(rel)
+                or (r.get("base") and r.get("base_sha")) for r in real if rel in _unshown(r, rounds)]
+
+    def shown(rnd: dict, rel: str) -> bool:
+        if rel in _unshown(rnd, rounds):  # never in that packet, though an old record may stamp it
+            return False
+        diffed = rnd.get("diffed_from")
+        base = (diffed.get(rel) if isinstance(diffed, dict) else None) or rnd.get("base_sha")
+        if not isinstance(base, str) or not base:
+            return linked(rnd, rel)  # never true without a start: says why
+        forks()
+
+        def early(n) -> bool:
+            if (base, n) not in known:
+                known[base, n] = bool(n) and (
+                    base == n or _git(root, "merge-base", "--is-ancestor", base, n) is not None)
+            return known[base, n]
+        # In main a pin is only the HEAD of its day: a HEAD-only round counts for no other
+        # milestone there, and a dropped file needs a base from where its own diff would start.
+        in_main = not tip[0]
+        if (not (in_main and rnd.get("head_only")) and needed and all(map(early, needed))
+                and (not in_main or all(map(early, starts(rel))))):
+            return True
+        key = (rnd.get("id"), rel)  # per round and file, so not in `known`
+        if key not in seen:
+            seen[key] = linked(rnd, rel)
+        return seen[key]
+
+    shown.why = why
+    return shown
+
+
+def _coverage(root: Path, rv: dict, milestone: str) -> dict:
+    """What the milestone changed that no valid stamp covers. Never raises.
+
+    problem: a verdict when the change set cannot be told; unreviewed: the paths; skip: the
+    skip round that alone covers some path; not_counted: .agent and cache paths.
+    """
+    finished = [r for r in rv["rounds"] if r.get("finished") and not r.get("aborted")]
+    own = [r for r in finished if r.get("milestone") == milestone]
+    names, fork, problem = _change_set(root, own)
+    required, not_counted = _counted(root, names)
+    # What a packet left out stays required until stamped, or put back as the round's base had it.
+    revertable: dict = {}
+    for r in own:
+        narrowed = set(r.get("narrowed") or [])
+        fixed = narrowed if not _pin(r) else narrowed & set(r.get("narrowed_unchanged") or [])
+        required |= fixed
+        if narrowed - fixed:
+            revertable.setdefault(_pin(r), set()).update(narrowed - fixed)
+    for pin, paths in revertable.items():
+        required |= paths - _same_as(root, pin, sorted(paths))
+    if not problem and not fork and own and not any(r.get("base") or r.get("changed") for r in own):
+        problem = ("NOT-RUN", _dcio.EXIT_NO_CHECKS,
+                   ["the change set is unknown: run the packet with --base <commit>"])
+    rest = set(required)
+
+    shown = _shown_from(root, own, (fork, ""), rv["rounds"], rv["findings"])
+
+    cache: dict = {}
+
+    def cover(rnd: dict) -> bool:
+        stamp = {p: h for p, h in _claimed(rnd, rv["rounds"]).items()
+                 if p in rest and (shown(rnd, p) if rnd.get("milestone") != milestone else
+                                   # a skip is the user's call, not a review: never a pass
+                                   rnd.get("skipped")
+                                   or _base_counts(root, rv["rounds"], rnd, p, fork, shown, cache))}
+        good = set(stamp) - set(_moved(root, stamp)) if stamp else set()
+        rest.difference_update(good)
+        return bool(good)
+
+    for r in reversed(finished):
+        if not r.get("skipped") and rest & set(r.get("stamp") or {}):
+            cover(r)
+    skip = None
+    for r in reversed(own):
+        if rest and r.get("skipped") and cover(r):
+            skip = skip or r
+    return {"problem": problem, "unreviewed": sorted(rest), "skip": skip, "not_counted": not_counted}
+
+
+def verdict(root: Path, data: dict, milestone: str,
+            cover: dict | None = None) -> tuple[str, int, list[str]]:
+    """(name, exit code, detail lines) for one milestone; `cover` when the caller already has it."""
     rv = review_of(data)
     block = blocking(rv["findings"], milestone)
     if block:
@@ -613,29 +1005,73 @@ def verdict(root: Path, data: dict, milestone: str) -> tuple[str, int, list[str]
     # fix-diff round (--only) must not hide edits to files an earlier round reviewed.
     stamp: dict = {}
     for r in done:
-        stamp.update(r.get("stamp") or {})
+        stamp.update(_claimed(r, rv["rounds"]))
     moved = _moved(root, {p: h for p, h in stamp.items() if not (_is_cache(p) and p not in tracked)})
+
+    shown = _shown_from(root, [r for r in done if not r.get("aborted")], None, rv["rounds"], rv["findings"])
+
+    def elsewhere(paths) -> set:
+        """The paths another milestone's review stamped as they are now, as in _coverage."""
+        rest = set(paths)
+        for r in rv["rounds"]:
+            if (r.get("milestone") != milestone and r.get("finished") and not r.get("aborted")
+                    and not r.get("skipped") and rest & set(r.get("stamp") or {})):
+                theirs = {p: h for p, h in (r.get("stamp") or {}).items() if p in rest and shown(r, p)}
+                rest -= set(theirs) - set(_moved(root, theirs))
+        return set(paths) - rest
+
+    seen_elsewhere = elsewhere(moved)
+    moved = [p for p in moved if p not in seen_elsewhere]
     if moved:
         return "STALE", _dcio.EXIT_TIMEOUT, ["changed since review: " + ", ".join(moved[:5])
-                                             + (f" (+{len(moved) - 5})" if len(moved) > 5 else "")]
+                                             + (f" (+{len(moved) - 5})" if len(moved) > 5 else ""),
+                                             *[shown.why[p] for p in moved[:5] if p in shown.why]]
     # Files a packet left out at its line cap were never read by any agent. They stay
     # unreviewed until a later round's stamp covers them (packet --only <files>).
-    seen = {p for r in done for p in (r.get("stamp") or {})}
-    unseen = sorted({p for r in done for p in (r.get("left_out") or [])} - seen)
+    seen = {p for r in done for p in _claimed(r, rv["rounds"])}
+    unseen = {p for r in done for p in (r.get("left_out") or [])} - seen
+    unseen = sorted(unseen - elsewhere(unseen))
     if unseen:
-        return "NOT-RUN", _dcio.EXIT_NO_CHECKS, ["not reviewed, left out at the packet cap: "
+        return "NOT-RUN", _dcio.EXIT_NO_CHECKS, ["not reviewed, left out at the packet cap, with no diff or with no usable base (the packet says which --base): "
                                                  + ", ".join(unseen[:5])
-                                                 + (f" (+{len(unseen) - 5})" if len(unseen) > 5 else "")]
-    if last.get("skipped"):
+                                                 + (f" (+{len(unseen) - 5})" if len(unseen) > 5 else ""),
+                                                 *filter(None, [_fork(root)[1]])]  # why they were left out
+    cover = cover or _coverage(root, rv, milestone)
+    if cover["problem"]:
+        return cover["problem"]
+    if cover["unreviewed"]:
+        need = _fork(root)[0]
+        if not need:
+            own = [r for r in done if r.get("milestone") == milestone]
+            starts = _since(root, rv["rounds"], own, cover["unreviewed"], findings=rv["findings"])[0]
+            bases = sorted({b for b in starts.values() if b})
+            need = (_git(root, "merge-base", "--octopus", *bases) or "").strip() if bases else ""
+        return "NOT-RUN", _dcio.EXIT_NO_CHECKS, [UNREVIEWED + _names(cover["unreviewed"])
+                                                 + (f"; run the packet with --base {need[:12]}" if need else "")]
+    skip = last if last.get("skipped") else cover["skip"]
+    if skip:
         # The user's call, recorded with its reason: never shown as a pass.
-        return "REVIEW-SKIPPED", _dcio.EXIT_OK, [f"round {last['id']} skipped by the user: {last['skipped']}"]
-    tag = "" if last.get("coverage") == "full" else f" COVERAGE: {last.get('coverage')}"
+        return "REVIEW-SKIPPED", _dcio.EXIT_OK, [f"round {skip['id']} skipped by the user: {skip['skipped']}"]
+    owing = _unpaid(root, rv, milestone)
+    if owing and pass_label(root, rv, milestone, "REVIEW-PASS", old=False) == "REVIEW-PASS":
+        paths = sorted(owing)
+        need = owing[paths[0]]
+        return "NOT-RUN", _dcio.EXIT_NO_CHECKS, [
+            "not reviewed, left out by an earlier round: " + _names(paths, 5) + "; run the packet with --base "
+            + (need[:12] if need else "<a commit before the milestone's work>")]
+    tag ="" if last.get("coverage") == "full" else f" COVERAGE: {last.get('coverage')}"
     return "REVIEW-PASS", _dcio.EXIT_OK, [f"round {last['id']}{tag}"]
 
 
 def guard_roadmap(root: Path, old_rows: list[dict], new_rows: list[dict]) -> None:
-    """Refuse a roadmap write that closes a milestone Gate 6 has not cleared."""
+    """Refuse a roadmap write that closes a milestone on a check that never ran or failed, or on
+    records that can't be read (review on or off), or that Gate 6 has not cleared."""
     agent = root / _dcio.AGENT_DIR_NAME
+    before = {r["id"]: r["status"] for r in old_rows}
+    closing = [r["id"] for r in new_rows if r["status"] == "done" and before.get(r["id"]) != "done"]
+    hold = check_hold(root) if closing else ""
+    if hold:
+        raise DcError(hold, _dcio.EXIT_CHECK_FAILED if hold.startswith("FAILED:") else _dcio.EXIT_NO_CHECKS)
     # Read the mode leniently first: a project that never turned review on must not lose
     # roadmap writes to a damaged sidecar (dc_state.review_blocking is tolerant the same way).
     try:
@@ -651,8 +1087,6 @@ def guard_roadmap(root: Path, old_rows: list[dict], new_rows: list[dict]) -> Non
     mode = rv["config"].get("mode", "off")
     if mode == "off":
         return
-    before = {r["id"]: r["status"] for r in old_rows}
-    closing = [r["id"] for r in new_rows if r["status"] == "done" and before.get(r["id"]) != "done"]
     if not closing:
         return
     finishing = all(r["status"] == "done" for r in new_rows)
@@ -669,9 +1103,324 @@ def guard_roadmap(root: Path, old_rows: list[dict], new_rows: list[dict]) -> Non
         if code != _dcio.EXIT_OK:
             raise DcError(f"REVIEW {name} for {mid}: {'; '.join(detail)}. Run Gate 6 "
                           "(references/phase6-review.md) before closing it", code)
+        label = shown_label(root, rv, mid, name)
+        if label != name:  # the close itself must say what the pass did not see
+            print(f"REVIEW {mid}: {label}", file=sys.stderr)
 
 
 # -- packet ----------------------------------------------------------------------
+def _head_reviewed(root: Path, rounds: list[dict], paths: list[str], own: list[dict], shown,
+                   fork: str | None = None) -> set:
+    """The paths whose HEAD content (or absence) a finished, real round has stamped; another
+    milestone's round only where `shown` accepts it, or commits would drop out unseen."""
+    listing = _git(root, "ls-tree", "-r", "-z", "HEAD")
+    if listing is None:
+        return set()
+    tree = {rel: info.split()[2] for info, _, rel in
+            (record.partition("\t") for record in listing.split("\0")) if rel}
+    stamps: dict = {}
+    cache: dict = {}
+    for r in rounds:
+        if r.get("finished") and not r.get("aborted") and not r.get("skipped"):
+            for p, h in _claimed(r, rounds).items():
+                if p in paths and (_base_counts(root, rounds, r, p, fork, shown, cache)
+                                   if r in own else shown(r, p)):
+                    stamps.setdefault(p, set()).add(str(h))
+
+    def stamped(p: str) -> bool:
+        had = stamps.get(p, set())
+        if p not in tree:
+            return "absent" in had
+        if f"git:{tree[p]}" in had:
+            return True
+        if all(h.startswith("git:") or h == "absent" for h in had):
+            return False
+        try:
+            blob = subprocess.run(["git", "cat-file", "blob", tree[p]], cwd=str(root),
+                                  capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return blob.returncode == 0 and hashlib.sha256(blob.stdout).hexdigest()[:16] in had
+
+    return {p for p in paths if stamped(p)}
+
+
+
+def _named(rounds: list[dict]) -> int:
+    """The last real round run with --base (-1: none): it answers for what older rounds cannot
+    tell. A skip is no review, so it never counts."""
+    return max((i for i, r in enumerate(rounds) if r.get("base") and not r.get("skipped")), default=-1)
+
+
+def _base_shown(rounds: list[dict], after: int = -1) -> set:
+    """The paths a real --base round later than `after` really showed (stamped)."""
+    return {p for i, r in enumerate(rounds) if i > after and r.get("base") and not r.get("skipped")
+            for p in (r.get("stamp") or {})}
+
+
+def _base_missed(root: Path, rounds: list[dict], after: int = -1, every: list[dict] = ()) -> set:
+    """The paths a real --base round later than `after` left out or was narrowed away from, and
+    no later one showed: it does not answer for those. A narrowed path that no commit since that
+    round's base touched had nothing committed to show. Only a stamp that stands for a review
+    answers: older records stamped unshown files, and whole files behind a late --base."""
+    every = every or rounds
+    cache: dict = {}
+    missed: set = set()
+    for i, r in enumerate(rounds):
+        if i > after and r.get("base") and not r.get("skipped"):
+            narrowed = set(r.get("narrowed") or [])
+            diff = narrowed and _pin(r) and _git(root, "diff", "--name-only", "--no-renames", "--relative",
+                                                 "-z", _pin(r), "HEAD")
+            if isinstance(diff, str):
+                narrowed &= set(diff.split("\0"))
+            missed |= set(r.get("left_out") or []) | narrowed
+            missed -= {p for p in missed & set(_claimed(r, every))  # another milestone's: not asked, no
+                       if _base_counts(root, every, r, p, None, lambda q, rel: False, cache)}
+    return missed
+
+
+HEAD_ONLY = " (uncommitted changes only; earlier commits were not shown, give --base to include them)"
+HEAD_ONLY_NOTE = ("compared with HEAD only, commits made before this round are not shown, "
+                  "give --base <the commit before the milestone's work> to include them")
+
+
+# Every round record this version makes carries it; a record without it is from an older one.
+MARK = "record"
+
+
+def _based_on_head(rnd: dict) -> bool:
+    """A record from before such a --base was labelled, only where it proves it: the name
+    HEAD, or the HEAD it noted. `unbased` marks a branch round, which named what it left out."""
+    link = rnd.get("link") if isinstance(rnd.get("link"), dict) else {}
+    pin = rnd.get("base_sha")
+    return bool(rnd.get("base") and pin and not rnd.get("unbased")
+                and (rnd["base"] == "HEAD" or link.get("head") == pin))
+
+
+def _showed(root: Path, rv: dict, rnd: dict, rel: str, claimed: dict, fork: str, shown,
+            cache: dict) -> bool:
+    """Did this own, finished round's packet really hold rel, and do its bytes still stand?
+    What its own fix wrote counts only when the scope check passed and each ticket on rel is fixed."""
+    # A skip has no packet; a round that saw HEAD only held no commit.
+    if rnd.get("skipped") or rnd.get("head_only") or rnd.get("head_base"):
+        return False
+    if rel not in (rnd.get("files") or []) or rel in (rnd.get("left_out") or []):
+        return False
+    if (rel in (rnd.get("owed") or {}) or not claimed.get(rel)
+            or not _holds(root, "HEAD", rel, str(rnd["stamp"][rel]))
+            or not _base_counts(root, rv["rounds"], rnd, rel, fork, shown, cache)):
+        return False
+    return _own_fix_stands(rv["findings"], rnd, rel)
+
+
+def _own_fix_stands(findings: list[dict], rnd: dict, rel: str) -> bool:
+    """A file this round's fix wrote counts only when the scope check passed and each ticket on it
+    is fixed; a file the fix did not touch counts."""
+    batches = [*(rnd.get("accepted_fix_batches") or []), rnd.get("fix") or {}]
+    if not any(rel in (b.get("modified") or []) for b in batches):
+        return True
+    status = {f["id"]: f.get("status") for f in findings}
+    return all(b.get("scope") == "ok" for b in batches if b) and all(
+        status.get(fid) == "fixed"
+        for b in batches for fid, paths in (b.get("allow") or {}).items() if rel in paths)
+
+
+def _unpaid(root: Path, rv: dict, milestone: str) -> dict:
+    """{path: needed base or None} still owed. The round notes the debt, because after a merge
+    it cannot be worked out again."""
+    rounds = rv["rounds"]
+
+    def before(a, b) -> bool:
+        return a == b or _git(root, "merge-base", "--is-ancestor", a, b) is not None
+
+    def paid(rel: str, need, r: dict) -> bool:
+        if need and _same_as(root, need, [rel]):
+            return True
+        for q in rounds:
+            if (not q.get("finished") or q.get("aborted") or q.get("skipped")
+                    or rel not in (q.get("files") or []) or rel in (q.get("left_out") or [])):
+                continue
+            h = _claimed(q, rounds).get(rel)
+            if not h or _moved(root, {rel: h}):
+                continue
+            if not _own_fix_stands(rv["findings"], q, rel):
+                continue
+            start = (((q.get("link") or {}).get("from") or {}).get(rel)
+                     or (q.get("diffed_from") or {}).get(rel) or q.get("base_sha"))
+            if not isinstance(start, str):
+                continue
+            if need:
+                if before(start, need):
+                    return True
+            elif isinstance(r.get("base_sha"), str) and start != r["base_sha"] and before(start, r["base_sha"]):
+                return True
+        return False
+
+    owing: dict = {}
+    for r in rounds:
+        if r.get("milestone") == milestone and r.get("finished") and not r.get("aborted"):
+            for rel, need in (r.get("owed") or {}).items():
+                if rel not in owing and not paid(rel, need, r):
+                    owing[rel] = need
+    return owing
+
+
+def pass_label(root: Path, rv: dict, milestone: str, name: str, old: bool = True) -> str:
+    """The verdict as printed: a pass says on the same line when its first round saw HEAD only,
+    until a real --base round, from before the commit it saw, has covered what it showed."""
+    if name != "REVIEW-PASS":
+        return name
+    hard, soft = _unshowable(root, rv, milestone) if old else (set(), set())
+    if hard:
+        return name + HEAD_ONLY
+    own = [r for r in rv["rounds"] if r.get("milestone") == milestone and r.get("finished")
+           and not r.get("aborted") and not r.get("skipped")]
+    for i, r in enumerate(own):
+        if not (r.get("head_only") or r.get("head_base") or not i and _based_on_head(r)):
+            continue
+        pin = r.get("base_sha")
+        # A base at that commit or after it shows nothing committed before; one git cannot judge, too.
+        earlier = [x for x in own[i + 1:] if x.get("base") and isinstance(x.get("base_sha"), str)
+                   and x["base_sha"] != pin
+                   and _git(root, "merge-base", "--is-ancestor", x["base_sha"], str(pin)) is not None]
+        if not earlier or _base_missed(root, earlier, every=rv["rounds"]):
+            return name + HEAD_ONLY
+    return name + (OLD_UNCHECKED if soft else "")
+
+
+def _unshowable(root: Path, rv: dict, milestone: str) -> tuple[set, set]:
+    """(lost, soft) files of records without MARK that git cannot confirm were shown from the start:
+    no base, base HEAD, a base after the fork or gone, or no fork left (merged, main gone). A later
+    round that started before that base and showed the file settles it.
+    A commit in base..fork that touched any claimed file, or git unable to say, loses the whole record.
+    soft: the base commit cannot be found and a later marked round with a real base claimed the file."""
+    rounds, lost, fork = rv["rounds"], {}, None  # lost: (file, pin) -> soft
+    for r in rounds:
+        if r.get("milestone") != milestone or not r.get("finished") or r.get("aborted") or r.get("skipped"):
+            continue
+        claimed, pin = _claimed(r, rounds), _pin(r)
+        real = r.get("base") not in (None, "", "HEAD")
+        for rel, old in list(lost):
+            if not (claimed.get(rel) and r.get("base") and pin and old):
+                continue
+            if (pin != old and not _based_on_head(r)
+                    and _git(root, "merge-base", "--is-ancestor", pin, old) is not None):
+                del lost[rel, old]
+            elif MARK in r and real and _git(root, "cat-file", "-e", old + "^{commit}") is None:
+                lost[rel, old] = True
+        # Nothing an old record says of itself is trusted: git must confirm its base, now.
+        if MARK not in r:
+            fork = fork or _fork(root)[0]
+            files = {rel for rel, h in claimed.items() if h}
+            ok = (real and pin and fork
+                  and _git(root, "merge-base", "--is-ancestor", pin, fork) is not None)
+            log = _git(root, "log", "--format=", "--name-only", "-m", "--no-renames", "--relative", "-z",
+                       f"{pin}..{fork}") if ok else None
+            if log is None and not real and pin == _base_sha(root, None) and _never_committed(root):
+                continue  # from git's empty tree, and still no commit: its packet showed every file
+            if log is None or files & {p.lstrip("\n") for p in log.split("\0")}:
+                lost.update({(rel, pin): False for rel in files | set(r.get("left_out") or [])})
+    hard = {rel for (rel, _), soft in lost.items() if not soft}
+    return hard, {rel for rel, _ in lost} - hard
+
+
+def shown_label(root: Path, rv: dict, milestone: str, name: str) -> str:
+    """pass_label for printing: a labelled pass also names the files still owed."""
+    label = pass_label(root, rv, milestone, name)
+    if label == name:
+        return label
+    owing = sorted(_unpaid(root, rv, milestone))
+    hard = _unshowable(root, rv, milestone)[0]
+    lost = sorted(hard - set(owing))
+    if lost:
+        more = f" +{len(lost) - 5}" if len(lost) > 5 else ""
+        label += f" (can't be shown, old record: {', '.join(lost[:5])}{more})"
+    if hard:
+        label += f" ({OLD_UNNOTED})"
+    if not owing:
+        return label
+    more = f" +{len(owing) - 5}" if len(owing) > 5 else ""
+    return f"{label} (still owed: {', '.join(owing[:5])}{more})"
+
+
+def _since(root: Path, rounds: list[dict], own: list[dict], paths: list[str],
+           forked: tuple | None = None, findings: list[dict] | None = None) -> tuple[dict, str]:
+    """Without --base: ({path: where to diff its unreviewed commits from; None: cannot tell},
+    for the None ones: why, and which --base to give)."""
+    fork, why = forked or _fork(root)
+    shown = _shown_from(root, own, (fork, why), rounds, findings)
+    rest = sorted(set(paths) - _head_reviewed(root, rounds, paths, own, shown, fork))
+    if fork:
+        return dict.fromkeys(rest, fork), ""
+    find = "the last commit before this milestone's work (find it: git log --oneline)"
+
+    def cannot(reason: str) -> tuple[dict, str]:  # a new file is shown whole: it stays in
+        held = _git(root, "ls-tree", "-r", "-z", "--name-only", "HEAD")
+        held = None if held is None else set(held.split("\0"))
+        return {p: None for p in rest
+                if held is None or p in held or not os.path.lexists(root / p)}, reason
+
+    named = _named(own)
+    missed = _base_missed(root, own, every=rounds)
+    held_back: dict = {}  # left out though other paths can be told
+    reasons: list[str] = []
+
+    def unusable(reason: str, at: int) -> bool:
+        """True: nothing answers for any path. Else only what a later --base round missed is left out."""
+        if at >= named:
+            return True
+        lost = _base_missed(root, own, at, rounds) & set(rest)
+        if lost:
+            held_back.update({p: None for p in cannot(reason)[0] if p in lost})
+            reasons.append(reason)
+        return False
+
+    no_base = f"{why}; run the packet with --base <commit>, {find}"
+    if why:  # no merge base: whatever HEAD holds may never have been shown
+        if named < 0:
+            return cannot(no_base)
+        if missed & set(rest):
+            held_back.update({p: None for p in cannot(no_base)[0] if p in missed})
+            reasons.append(no_base)
+    moved: set = set()
+    commits: list[str] = []
+    gone = stray = ""
+    tree = None
+    for i, r in enumerate(own):
+        pin = _pin(r)
+        if not pin:
+            continue
+        diff = _git(root, "diff", "--name-only", "--no-renames", "--relative", "-z", pin, "HEAD")
+        if diff is None:
+            text = f"round {r.get('id')} pinned {pin[:12]}, which is gone"
+            if unusable(f"{text}; run the packet with --base <commit>, {find}", i):
+                gone = text
+            continue
+        if (_git(root, "cat-file", "-t", pin) or "").strip() == "tree":
+            tree = pin  # pinned before the first commit: everything since
+        elif _git(root, "merge-base", "--is-ancestor", pin, "HEAD") is not None:
+            commits.append(pin)
+        else:
+            text = f"round {r.get('id')} pinned {pin[:12]}, which is no ancestor of HEAD"
+            if unusable(f"{text}; run the packet with --base <commit>, {find}", i):
+                stray = text
+            continue
+        moved.update(diff.split("\0"))
+    if gone:
+        return cannot(f"{gone}; run the packet with --base <commit>, {find}")
+    if stray:
+        pins = [_pin(r) for r in own if _pin(r)
+                and (_git(root, "cat-file", "-t", _pin(r)) or "").strip() == "commit"]
+        fit = (_git(root, "merge-base", "--octopus", "HEAD", *pins) or "").strip()
+        head = (_git(root, "rev-parse", "HEAD") or "").strip()
+        hint = f"--base {fit[:12]}" if fit and fit != head else f"--base <commit>, {find}"
+        return cannot(f"{stray}; run the packet with {hint}")
+    # The oldest pin, not the last: earlier commits may be unreviewed too.
+    start = tree or (_git(root, "merge-base", "--octopus", *commits) or "").strip() or None
+    lost = f"git cannot tell where the unreviewed commits start; run the packet with --base <commit>, {find}"
+    return ({**{p: start for p in rest if p in moved}, **held_back},
+            "; ".join(reasons) or ("" if start else lost))
+
 
 def annotate(diff_text: str) -> tuple[list[str], set[int], list[str]]:
     """Unified diff -> (numbered lines, changed new-side lines, removed lines)."""
@@ -794,7 +1543,8 @@ def _callers(root: Path, records: dict, name: str, home: str, span: tuple[int, i
 
 def build_packet(root: Path, rid: str, ms: dict, depth: str, base: str | None,
                  files: list[str], decisions: list[str], suppressed: list[dict],
-                 gate3: str) -> tuple[str, dict]:
+                 gate3: str, since: dict | None = None, no_base: str = "",
+                 head_only: bool = False) -> tuple[str, dict]:
     """The text every review agent reads, plus counts for the round record."""
     tracked_out = _git(root, "ls-files") or ""
     tracked = set(tracked_out.splitlines())
@@ -806,9 +1556,22 @@ def build_packet(root: Path, rid: str, ms: dict, depth: str, base: str | None,
     shown = truncated = 0
     left_out: list[str] = []
     clipped_files: list[str] = []
+    undiffed: list[str] = []
+    unbased: list[str] = []
+    since = since or {}
     records = dc_map.refresh(root)
     for rel in files:
-        lines, changed, removed = annotate(file_diff(root, rel, base, rel in tracked))
+        path = root / rel
+        if rel in since and not since[rel]:
+            unbased.append(rel)  # a diff from HEAD could hide commits: never let finish stamp it
+            continue
+        start_at = since.get(rel)  # a committed deletion is no longer listed, but git can diff it
+        raw = file_diff(root, rel, base or start_at,
+                        rel in tracked or bool(start_at) and not os.path.lexists(path))
+        if not raw and not path.is_symlink() and _source(root, rel) is not None:
+            undiffed.append(rel)   # nothing to show: never let finish stamp it
+            continue
+        lines, changed, removed = annotate(raw)
         removed_by_file[rel] = removed
         if not lines:
             body.append(f"### FILE {rel}  (no textual diff: binary, deleted or mode-only)")
@@ -851,6 +1614,17 @@ def build_packet(root: Path, rid: str, ms: dict, depth: str, base: str | None,
         # The agents can read the rest, but nothing guarantees they did: say so.
         coverage = "partial"
         notes.append(f"TRUNCATED: diff cut at {FILE_CAP} lines in {', '.join(clipped_files[:4])}")
+    if undiffed:
+        coverage = "partial"
+        left_out += undiffed
+        notes.append(f"NO DIFF: {_names(undiffed)}: left out, not reviewed; "
+                     "run the packet with an earlier --base <commit>")
+    if head_only:
+        notes.append(HEAD_ONLY_NOTE)
+    if unbased:
+        coverage = "partial"
+        left_out += unbased
+        notes.append(f"NO BASE: {_names(unbased)}: left out, not reviewed: {no_base}")
     unsupported = [f for f in files if (records.get(f) or [None, "UNSUPPORTED"])[1] != "OK"]
     if unsupported:
         notes.append(f"COVERAGE: partial symbol index ({len(unsupported)} file(s) without a grammar; "
@@ -860,7 +1634,9 @@ def build_packet(root: Path, rid: str, ms: dict, depth: str, base: str | None,
     head = [
         f"# DrainClamp Gate 6 review packet {rid}",
         f"milestone: {ms['id']} - {ms['goal']}",
-        f"depth: {depth} | base: {base or 'HEAD + working tree'} | gate3: {gate3}",
+        f"depth: {depth} | base: {base or 'HEAD + working tree'}"
+        + (f" (unreviewed commits: from {', '.join(sorted({v[:12] for v in since.values() if v}))})"
+           if any(since.values()) else "") + f" | gate3: {gate3}",
         f"SHOWING {shown}/{len(files)} changed file(s) | COVERAGE: {coverage}",
         *notes,
         "",
@@ -885,22 +1661,40 @@ def build_packet(root: Path, rid: str, ms: dict, depth: str, base: str | None,
     text = "\n".join(head + body) + "\n"
     removed_lines = {k: v[:200] for k, v in removed_by_file.items() if v}
     return text, {"coverage": coverage, "lines": len(head) + len(body), "files_shown": shown,
-                  "symbols": len(symbols), "callers": len(callers), "removed": removed_lines, "left_out": left_out}
+                  "symbols": len(symbols), "callers": len(callers), "removed": removed_lines, "left_out": left_out,
+            "unbased": unbased, "clipped": clipped_files}
 
 
 def tier_record(root: Path, tiers: tuple[str, ...] = ("final", "milestone", "fast")) -> tuple[str | None, str]:
     """("<tier> PASS <tree>", "") when a passing tier record vouches for the current tree,
-    else (None, why): "no record", "it failed" or "files changed since the check"."""
+    else (None, why): "no record", "it failed" or "files changed since the check".
+    A `record_hold` comes first and is the why: no other tier's pass stands in. The strongest
+    tier goes first, and its fail on these files ends it, even after DC:VERIFY changed and even
+    for a caller that asks weaker `tiers` only. A milestone fail counts beside a final pass
+    unless that pass is strictly newer."""
+    hold = dc_verify.record_hold(root)
+    if hold:
+        return None, hold
     agent = root / _dcio.AGENT_DIR_NAME
     records = dc_verify.load_records(agent)
     tree = dc_verify.tree_fingerprint(root)
     cfg = dc_verify.verify_digest(root)
     seen: set[str] = set()
-    for tier in tiers:
+    standing = _standing_fails(root, records, tree)
+    unsure = ", and git could not tell whether the files changed"
+    first = next(iter(standing), "")
+    if first and first != "fast":  # no pass stands in, not even a final one
+        return None, "it failed" + (unsure if standing[first] == "unknown" else "")
+    for tier in sorted(dc_verify.TIER_ORDER, key=dc_verify.TIER_ORDER.get, reverse=True):
         rec = records.get(dc_verify.TIER_RECORD_PREFIX + tier)
         if not isinstance(rec, dict):
             continue
-        if not tree or rec.get("tree") != tree:
+        current = bool(tree) and rec.get("tree") == tree
+        if tier in standing:
+            return None, "it failed" + (unsure if standing[tier] == "unknown" else "")
+        if tier not in tiers or (current and rec.get("status") == "fail"):
+            continue
+        if not current:
             seen.add("changed")
         elif rec.get("digest") != cfg:
             seen.add("config")
@@ -913,6 +1707,62 @@ def tier_record(root: Path, tiers: tuple[str, ...] = ("final", "milestone", "fas
     if "changed" in seen:
         return None, "files changed since the check"
     return None, "DC:VERIFY changed since the check" if seen else "no record"
+
+
+def failed_tier(root: Path) -> str:
+    """The strongest tier with a fail that still counts, or ""."""
+    return next(iter(_fails_now(root)), "")
+
+
+def _fails_now(root: Path) -> dict[str, str]:
+    records = dc_verify.load_records(root / _dcio.AGENT_DIR_NAME)
+    if not any(isinstance(r, dict) and dc_verify.kept_fails(r) for r in records.values()):
+        return {}   # nothing failed: no need to fingerprint the tree
+    return _standing_fails(root, records, dc_verify.tree_fingerprint(root))
+
+
+def _standing_fails(root: Path, records: dict, tree: str | None) -> dict[str, str]:
+    """{tier: `fail_stands`} for the fails that still count, strongest first. Only a final pass
+    on these files (or on the files that fail ran on), strictly newer and not dated in the
+    future, replaces a milestone fail."""
+    content = functools.cache(lambda: dc_verify.content_fingerprint(root))
+    final = records.get(dc_verify.TIER_RECORD_PREFIX + "final")
+    final = final if isinstance(final, dict) else {}
+    out = {}
+    for tier in sorted(dc_verify.TIER_ORDER, key=dc_verify.TIER_ORDER.get, reverse=True):
+        rec = records.get(dc_verify.TIER_RECORD_PREFIX + tier)
+        if not isinstance(rec, dict):
+            continue
+        for fail in dc_verify.kept_fails(rec):  # any one of them holds the tier
+            how = dc_verify.fail_stands(root, fail, tree, content)
+            if not how or (tier == "milestone" and final.get("status") == "pass"
+                           and not (fail.get("during") and final.get("run") == fail["during"])
+                           and str(final.get("when", "")) > str(fail.get("when", ""))
+                           and str(final.get("when", "")) <= _now()
+                           and (bool(tree) and final.get("tree") == tree
+                                or bool(fail.get("content")) and final.get("content") == fail["content"])):
+                continue
+            out[tier] = how
+            if how == "same":
+                break
+    return out
+
+
+def check_hold(root: Path) -> str:
+    """Why nothing may be closed or pushed: one line, "" when nothing holds. That is a
+    `record_hold`, or a milestone or final check that failed on these files. With a fail and
+    a never ran both on record the fail is named."""
+    hold = dc_verify.record_hold(root)
+    if hold.startswith("DAMAGED"):
+        return hold
+    standing = _fails_now(root)
+    red = next(iter(standing), "")
+    if red not in ("milestone", "final"):
+        return hold
+    how = standing[red]
+    what = (", and git could not tell whether the files changed" if how == "unknown"
+            else " on these files")
+    return f"FAILED: the {red} check failed{what}; run dc_verify.py --tier {red} until it passes"
 
 
 def gate3_status(root: Path) -> str | None:
@@ -1244,7 +2094,8 @@ def record_pins(root: Path) -> dict:
     """Each verify record -> a hash of its entry, pinned at the first ticket."""
     records = dc_verify.load_records(root / _dcio.AGENT_DIR_NAME)
     return {str(k): dc_verify.record_pin(root, v)
-            for k, v in (records.items() if isinstance(records, dict) else [])}
+            for k, v in (records.items() if isinstance(records, dict) else [])
+            if not dc_verify.is_blank(v)}
 
 
 def record_breach(root: Path, pins: dict, old: dict) -> list[str]:
@@ -1254,17 +2105,32 @@ def record_breach(root: Path, pins: dict, old: dict) -> list[str]:
     the fixer and a later scope check (the documented order is scope, then tests)
     moves a record legitimately. A record is accepted when it vouches for the current
     tree, which only a real run can compute, and either the tree moved or the status
-    held. A flipped status on an unchanged tree is a breach.
+    held. A flipped status on an unchanged tree is a breach. A `not-run` record with
+    no tree, or a `fail` with none from a run where a check never ran (`never_ran`), is
+    accepted: it vouches for nothing and holds until a real run. A real one is
+    written after the pin, so its `when` is not older than the newest pinned `when`;
+    a pin that holds no `when` cannot tell, and takes it.
     """
     tree = dc_verify.tree_fingerprint(root)
     records = dc_verify.load_records(root / _dcio.AGENT_DIR_NAME)
     records = records if isinstance(records, dict) else {}
     now = record_pins(root)
+    latest = max((r["when"] for r in old.values()
+                  if isinstance(r, dict) and isinstance(r.get("when"), str)), default=None)
     out = []
     for rid in sorted(set(pins) | set(now)):
         if pins.get(rid) == now.get(rid):
             continue
         new, was = records.get(rid), old.get(rid)
+        if (rid.startswith(dc_verify.TIER_RECORD_PREFIX) and isinstance(new, dict)
+                and dc_verify.earlier_forged(was if isinstance(was, dict) else {}, new)):
+            out.append(rid)
+            continue
+        if (isinstance(new, dict) and "tree" in new and new["tree"] is None
+                and (new.get("status") == "not-run"
+                     or new.get("status") == "fail" and new.get("never_ran") is True)
+                and (latest is None or (isinstance(new.get("when"), str) and new["when"] >= latest))):
+            continue
         fresh = isinstance(new, dict) and tree is not None and new.get("tree") == tree
         held = isinstance(was, dict) and isinstance(new, dict) and (
             was.get("tree") != new.get("tree") or was.get("status") == new.get("status"))
@@ -2267,17 +3133,47 @@ def main() -> int:
         gate3 = gate3_status(root)
         if gate3 is None:
             if not args.no_gate3:
+                hold = dc_verify.record_hold(root)
+                if hold:
+                    print(f"REVIEW GATE3-RED: {hold}. Nothing reviewed.")
+                    return _dcio.EXIT_NO_CHECKS
+                red = failed_tier(root)
+                if red in ("milestone", "final"):  # a weaker tier's pass would not clear it
+                    print(f"REVIEW GATE3-RED: the {red} check failed on these files; run "
+                          f"dc_verify.py --tier {red} again until it passes. Nothing reviewed.")
+                    return _dcio.EXIT_NO_CHECKS
                 print("REVIEW GATE3-RED: no passing `dc_verify.py --tier milestone` (or final) "
                       "record for the current tree. Nothing reviewed.")
                 print("Run Gate 3 first; a model review of code the tests already fail wastes tokens.")
                 return _dcio.EXIT_NO_CHECKS
             gate3 = f"skipped: {_clip(args.no_gate3, 120)}"
         files = _changed(root, args.base)
+        if args.base:  # --base compares commits only: what is not committed yet is this round's too
+            files = sorted(set(files) | set(_changed(root)))
+        changed = len(_counted(root, files)[0])
+        own = [r for r in rv["rounds"] if r.get("milestone") == ms["id"]
+               and r.get("finished") and not r.get("aborted")]
+        forked = _fork(root)  # asked once: nothing in this command moves a ref
+        names, fork, _ = _change_set(root, own, forked)
+        whole = _counted(root, names | set(files))[0]
+        if fork:  # what main already holds came from main, not from this work
+            whole -= _same_as(root, fork, sorted(whole))
+        changed = max(changed, len(whole))  # committed files count: after a merge they are still known
+        shown, cache = _shown_from(root, own, forked, rv["rounds"], rv["findings"]), {}
+        if args.base:  # what was left out for want of a base is this round's, committed or not
+            stamped = {p: h for r in own for p, h in _claimed(r, rv["rounds"]).items()
+                       if _base_counts(root, rv["rounds"], r, p, fork, shown, cache)}
+            good = set(stamped) - set(_moved(root, stamped))
+            files = sorted(set(files) | {p for r in own for p in (r.get("unbased") or [])} - good)
         if args.only:
             only = {_rel(root, p) for p in args.only.split(";") if p.strip()}
             files = [p for p in files if p in only] + sorted(only - set(files))
+        # With or without --only: whatever the packet does not hold must not be forgotten.
+        narrowed = sorted(whole - set(files))
+        pinned = _base_sha(root, args.base)
+        unchanged = sorted(_same_as(root, pinned, narrowed)) if pinned else []
         if not files:
-            print(f"REVIEW NOT-RUN: no changed files to review for {ms['id']}.")
+            print(f"REVIEW NOT-RUN: no changed files to review for {ms['id']}. {NEVER_IGNORED}")
             return _dcio.EXIT_NO_CHECKS
         open_round = [r for r in rv["rounds"] if not r.get("finished") and not r.get("aborted")
                       and r.get("milestone") == ms["id"]]
@@ -2289,27 +3185,70 @@ def main() -> int:
         rid = dc_project._next_id(rv["rounds"], "R")
         inventory = _inventory(root)
         packet_stamp = {p: _hash(root, p) for p in files}
+        # HEAD alone would hide what was committed and never reviewed.
+        if args.base:  # a file with unshown commits before --base is left out, never stamped
+            this = {"milestone": ms["id"], "base": args.base, "base_sha": pinned}
+            since = {p: None for p in files
+                     if not _base_counts(root, rv["rounds"], this, p, fork, shown, cache)}
+            need = since and _needed_base(root, own, pinned or args.base, fork)
+            no_base = (f"commits before --base {args.base} were never shown; run the packet with "
+                       + (f"--base {need[:12]}" if need else "an earlier --base <commit>")) if since else ""
+        else:
+            since, no_base = _since(root, rv["rounds"], own, files, forked, rv["findings"])
+        # A first round on main (or with no main) shows nothing committed before it: say so.
+        first = not fork and not forked[1] and not any(not r.get("skipped") for r in own)
+        # With no commit yet, no commit is left unshown.
+        first = first and _git(root, "rev-parse", "--verify", "--quiet", "HEAD") is not None
+        head_only = not args.base and first
+        # A --base that is HEAD by any name shows no commit either. Its own key: the label only,
+        # so the round still counts wherever a --base round did.
+        head_base = bool(args.base) and first and pinned == _base_sha(root, None)
         text, meta = build_packet(root, rid, ms, depth, args.base, files, _decision_lines(root),
-                                  suppressed, gate3)
+                                  suppressed, gate3, since, no_base,
+                                  head_only or head_base)
+        # On a branch base_sha is only HEAD: keep where each file's diff really started.
+        diffed = {p: since[p] for p in files if since.get(p) and p not in meta["left_out"]} if fork else {}
+        # Committed work this packet does not hold is noted now, with the base that would show it.
+        need = _needed_base(root, own, pinned or args.base, fork) if args.base else fork
+        missed = set(meta["left_out"]) | set(meta["unbased"]) | set(narrowed)
+        diff = need and _git(root, "diff", "--name-only", "--no-renames", "--relative", "-z", need, "HEAD")
+        missed &= set(diff.split("\0")) if isinstance(diff, str) else set(meta["unbased"])
+        if need:  # back at the needed base: no debt
+            missed -= _same_as(root, need, sorted(missed))
+        had = [(r, _claimed(r, rv["rounds"])) for r in own]
+        owed = {p: need for p in sorted(missed)
+                if not any(_showed(root, rv, r, p, claimed, fork, shown, cache)
+                           for r, claimed in had)}
+        # What a later rule needs to link rounds: HEAD now, the files cut short, older diff starts.
+        link = {"head": (_git(root, "rev-parse", "--verify", "--quiet", "HEAD") or "").strip() or None,
+                "clipped": meta["clipped"], "from": {p: since[p] for p in files if since.get(p)}}
         folder = agent / REVIEW_DIR / rid
         folder.mkdir(parents=True, exist_ok=True)
         _dcio.atomic_write(folder / "packet.md", text)
 
         def apply_round(rv2: dict) -> None:
             rv2["rounds"].append({
-                "id": rid, "milestone": ms["id"], "depth": depth, "base": args.base,
-                "base_sha": (_git(root, "rev-parse", "--verify", "--quiet",
-                                  (dc_verify.git_ref(args.base) if args.base else "HEAD") + "^{commit}") or "").strip() or None,
+                "id": rid, MARK: 2, "milestone": ms["id"], "depth": depth, "base": args.base,
+                "base_sha": pinned, "changed": changed,
+                "narrowed": narrowed, "narrowed_unchanged": unchanged,
                 "at": _now(), "gate3": gate3, "files": files, "runs": [],
                 "coverage": meta["coverage"], "packet_lines": meta["lines"],
-                "left_out": meta["left_out"], "inventory": inventory, "packet_stamp": packet_stamp,
+                "left_out": meta["left_out"], "unbased": meta["unbased"], "inventory": inventory, "packet_stamp": packet_stamp,
                 "removed": meta["removed"], "fix": None, "finished": None, "stamp": None,
-                "verdict": "RUNNING"})
+                "verdict": "RUNNING", **({"head_only": True} if head_only else {}),
+                **({"head_base": True} if head_base else {}),
+                "link": link, **({"diffed_from": diffed} if diffed else {}),
+                **({"owed": owed} if owed else {})})
         change(apply_round)
         rel = (folder / "packet.md").relative_to(root).as_posix()
         print(f"REVIEW {rid} {ms['id']} depth {depth}: packet {rel} | {meta['lines']} lines | "
               f"SHOWING {meta['files_shown']}/{len(files)} files | symbols {meta['symbols']} | "
-              f"callers {meta['callers']} | COVERAGE: {meta['coverage']}")
+              f"callers {meta['callers']} | COVERAGE: {meta['coverage']}"
+              + (f" | --only left out {len(narrowed)} files" if args.only else ""))
+        named = sorted(only) if args.only else []
+        ignored = (_git(root, "check-ignore", "--", *named) or "").splitlines() if named else []
+        if ignored:
+            print(f"ignored by git: {_names(ignored)}. {NEVER_IGNORED}")
         print(f"roles: {' '.join(DEPTH_ROLES[depth])} (register each: dc_review.py run "
               f"--round {rid} --role <r> --model <m>)")
         print(f"codex: dc_review.py codex --round {rid} (run it alongside the finders)"
@@ -2739,20 +3678,29 @@ def main() -> int:
             if changed:
                 raise DcError("STALE: changed since packet outside checked fixes: "
                               + ", ".join(changed[:5]), _dcio.EXIT_TIMEOUT)
-            # Files left out at the packet cap were never read: never stamp them as reviewed.
-            files = sorted((set(rnd["files"]) - set(rnd.get("left_out") or []))
-                           | set(permitted))
+            # What the packet did not hold was never read: not even a fix to it stamps it.
+            unread = _unshown(rnd, rv["rounds"])
+            files = sorted((set(rnd["files"]) | set(permitted)) - unread)
             missing = _introduced_unreviewed(rv, rnd["milestone"], inventory, set(files), rnd)
             rnd["inventory"] = inventory
             rnd["stamp"] = _stamps(root, files)
             rnd["finished"] = _now()
             still = blocking(mine)
+            cover = _coverage(root, rv, rnd["milestone"])
             rnd["verdict"] = (f"FINDINGS {len(still)}" if still else
-                              "NOT-RUN" if missing else "REVIEW-PASS")
-            result["rnd"] = rnd
+                              cover["problem"][0] if cover["problem"] else
+                              "NOT-RUN" if missing or cover["unreviewed"] else
+                              "SKIPPED" if cover["skip"] else "REVIEW-PASS")
+            result["rnd"], result["cover"] = rnd, cover
+            result["unread"] = sorted(set(permitted) & unread & set(cover["unreviewed"]))
         data = change(apply_finish)
-        name, rc, detail = verdict(root, data, result["rnd"]["milestone"])
+        name, rc, detail = verdict(root, data, result["rnd"]["milestone"], result["cover"])
+        name = shown_label(root, review_of(data), result["rnd"]["milestone"], name)
         print(f"REVIEW {args.round} finished: {name} ({'; '.join(detail)})")
+        unread = result["unread"]
+        if unread:  # the verdict line may name only findings, or cut its list short
+            print(f"STILL TO REVIEW: SHOWING {min(len(unread), 10)}/{len(unread)} (a fix wrote them, "
+                  f"the packet did not hold them): {_names(unread)}")
         if not result["rnd"].get("codex") and dc_codex.executable():
             print(f"NOTE: Codex was on PATH but not run in {args.round} "
                   "(every round adds it: dc_review.py codex --round <R>).")
@@ -2990,6 +3938,8 @@ def main() -> int:
             raise DcError("skip needs the user's reason (--reason)")
         ms = _milestone(root, args.milestone)
         files = _changed(root, args.base)
+        if args.base:  # as in `packet`: what is not committed yet is skipped, so stamped, too
+            files = sorted(set(files) | set(_changed(root)))
         if not files:
             print(f"REVIEW NOT-RUN: no changed files to skip for {ms['id']}; pass --base <commit> to name the release.")
             return _dcio.EXIT_NO_CHECKS
@@ -3010,7 +3960,8 @@ def main() -> int:
                 "id": rid, "milestone": ms["id"], "depth": "skipped", "base": args.base, "at": now,
                 "gate3": gate3, "files": files, "runs": [], "coverage": "skipped", "packet_lines": 0,
                 "removed": {}, "fix": None, "finished": now, "stamp": _stamps(root, files),
-                "inventory": inventory,
+                "base_sha": _base_sha(root, args.base), "changed": len(_counted(root, files)[0]),
+                "inventory": inventory, MARK: 2,
                 "verdict": "SKIPPED", "skipped": _clip(args.reason, TEXT_CAP["reason"]),
                 "decided_by": "user"})
             out.append(f"REVIEW {rid} {ms['id']} SKIPPED by the user ({len(files)} changed file(s) "
@@ -3023,11 +3974,18 @@ def main() -> int:
         data = dc_project.load(agent)
         rv = review_of(data)
         ms = _milestone(root, args.milestone)
-        name, rc, detail = verdict(root, data, ms["id"])
+        cover = _coverage(root, rv, ms["id"])
+        name, rc, detail = verdict(root, data, ms["id"], cover)
         cfg = rv["config"]
         mine = [f for f in rv["findings"] if args.all or f.get("milestone") == ms["id"]]
+        # Also beside STALE or FINDINGS: the next round's --only needs these names.
+        reviewed = any(r.get("milestone") == ms["id"] and r.get("finished") and not r.get("aborted")
+                       for r in rv["rounds"])
+        unreviewed = cover["unreviewed"] if reviewed else []
         if args.json:
             print(json.dumps({"milestone": ms["id"], "verdict": name, "mode": cfg["mode"],
+                              "limit": shown_label(root, rv, ms["id"], name)[len(name):].strip(),
+                              "unreviewed": unreviewed, "not_counted": cover["not_counted"],
                               "detail": detail, "findings": mine, "precision": precision(rv),
                               "tokens": round_tokens(rv, None if args.all else ms["id"])},
                              indent=2, sort_keys=True))
@@ -3035,7 +3993,13 @@ def main() -> int:
         counts = {s: sum(1 for f in mine if f.get("status") == s)
                   for s in ("candidate", "open", "fixing", "fixed", "waived", "dismissed", "refuted", "withdrawn")}
         tally = " ".join(f"{k} {v}" for k, v in counts.items() if v) or "no findings"
-        print(f"REVIEW {ms['id']}: {name} | mode {cfg['mode']} | {tally} | {'; '.join(detail)}")
+        print(f"REVIEW {ms['id']}: {shown_label(root, rv, ms['id'], name)} | mode {cfg['mode']} | {tally} | {'; '.join(detail)}")
+        if unreviewed:
+            print(f"UNREVIEWED: SHOWING {len(unreviewed[:60])}/{len(unreviewed)}: {';'.join(unreviewed[:60])}")
+        if cover["not_counted"]:
+            dropped = cover["not_counted"]
+            print(f"NOT COUNTED (cache or .agent): SHOWING {len(dropped[:10])}/{len(dropped)}: "
+                  + ", ".join(dropped[:10]))
         shown = mine if args.all else blocking(mine)
         print("\n".join(table(shown)))
         prec = precision(rv)
