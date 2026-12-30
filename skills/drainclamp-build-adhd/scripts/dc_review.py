@@ -1051,7 +1051,7 @@ def verdict(root: Path, data: dict, milestone: str,
         # The user's call, recorded with its reason: never shown as a pass.
         return "REVIEW-SKIPPED", _dcio.EXIT_OK, [f"round {skip['id']} skipped by the user: {skip['skipped']}"]
     owing = _unpaid(root, rv, milestone)
-    if owing and pass_label(root, rv, milestone, "REVIEW-PASS") == "REVIEW-PASS":
+    if owing and pass_label(root, rv, milestone, "REVIEW-PASS", old=False) == "REVIEW-PASS":
         paths = sorted(owing)
         need = owing[paths[0]]
         return "NOT-RUN", _dcio.EXIT_NO_CHECKS, [
@@ -1263,12 +1263,12 @@ def _unpaid(root: Path, rv: dict, milestone: str) -> dict:
     return owing
 
 
-def pass_label(root: Path, rv: dict, milestone: str, name: str) -> str:
+def pass_label(root: Path, rv: dict, milestone: str, name: str, old: bool = True) -> str:
     """The verdict as printed: a pass says on the same line when its first round saw HEAD only,
     until a real --base round, from before the commit it saw, has covered what it showed."""
     if name != "REVIEW-PASS":
         return name
-    hard, soft = _unshowable(root, rv, milestone)
+    hard, soft = _unshowable(root, rv, milestone) if old else (set(), set())
     if hard:
         return name + HEAD_ONLY
     own = [r for r in rv["rounds"] if r.get("milestone") == milestone and r.get("finished")
