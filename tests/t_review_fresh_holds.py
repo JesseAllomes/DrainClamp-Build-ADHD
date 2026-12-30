@@ -163,7 +163,8 @@ put(u, "a.py", A_PY + "# one\n# two\n")
 code, out = review(u, "--base", "HEAD")
 last = side(u)["rounds"][-1]
 check("a late base leaves the file out despite an uncommitted edit",
-      last["left_out"] == ["a.py"] and "a.py" not in (last["stamp"] or {}) and "REVIEW-PASS" not in out, last)
+      code == 6 and last.get("finished") and last["left_out"] == ["a.py"]
+      and "a.py" not in (last["stamp"] or {}) and "REVIEW-PASS" not in out, f"{code} {last}")
 check("the packet says which --base to give", f"--base {fork[:12]}" in packet_of(u), packet_of(u))
 # the record an older version wrote for that round: the whole file stamped, nothing left out
 sidecar = dc_review.dc_project.sidecar_path(u / ".agent")

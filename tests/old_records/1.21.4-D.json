@@ -1,0 +1,90 @@
+{
+  "chunks": {},
+  "errors": [],
+  "rev": 5,
+  "review": {
+    "advice": [],
+    "config": {
+      "advisor": "final",
+      "depth": "milestone",
+      "host_models": {
+        "codex": {
+          "advisor": "gpt-6-astra/high",
+          "checker": "gpt-6-luna/medium",
+          "critic": "gpt-6.1-sol/high",
+          "fixer": "gpt-6.1-sol/medium",
+          "refuter": "gpt-6.1-sol/high"
+        },
+        "grok": {
+          "advisor": "grok-4.7/high",
+          "checker": "grok-4.7-build-fast/medium",
+          "critic": "grok-4.6/high",
+          "fixer": "grok-4.6/medium",
+          "refuter": "grok-4.6/high"
+        }
+      },
+      "max_agents": 6,
+      "max_findings_per_agent": 8,
+      "mode": "milestone",
+      "models": {
+        "adjudicator": "opus/high",
+        "advisor": "opus/high",
+        "checker": "haiku/medium",
+        "critic": "sonnet/high",
+        "fixer": "sonnet/medium",
+        "refuter": "sonnet/high"
+      }
+    },
+    "consults": [],
+    "findings": [],
+    "ideas": [],
+    "rounds": [
+      {
+        "at": "2026-12-30T00:58:48+00:00",
+        "base": "29bed81470da891f872ff3355d60dbd01ff82955",
+        "base_sha": "29bed81470da891f872ff3355d60dbd01ff82955",
+        "coverage": "full",
+        "depth": "milestone",
+        "files": [
+          "a.py"
+        ],
+        "finished": "2026-12-30T00:58:49+00:00",
+        "fix": null,
+        "gate3": "milestone PASS sha256:3d84d4ace436b6df",
+        "id": "R1",
+        "inventory": [
+          "a.py",
+          "b.py",
+          "c.py"
+        ],
+        "left_out": [],
+        "milestone": "m1",
+        "packet_lines": 28,
+        "packet_stamp": {
+          "a.py": "c6dc55e8c4208846"
+        },
+        "removed": {
+          "a.py": [
+            "    return sum(items[:-1])"
+          ]
+        },
+        "runs": [
+          {
+            "at": "2026-12-30T00:58:48+00:00",
+            "found": 0,
+            "model": "sonnet",
+            "role": "critic-a"
+          }
+        ],
+        "stamp": {
+          "a.py": "c6dc55e8c4208846"
+        },
+        "verdict": "REVIEW-PASS"
+      }
+    ]
+  },
+  "schema": 1,
+  "time": [],
+  "todos": [],
+  "tokens": null
+}

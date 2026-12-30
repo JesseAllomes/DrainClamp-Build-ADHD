@@ -598,6 +598,8 @@ def _checked_fixes(root: Path, rv: dict, rnd: dict) -> dict:
 MAIN_REFS = ("refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master",
              "refs/heads/main", "refs/heads/master")
 UNREVIEWED = "not reviewed, changed since the review base: "
+OLD_UNNOTED = "old record: files changed before its base were not recorded and may never have been shown"
+OLD_UNCHECKED = " (an old record can't be checked)"
 NEVER_IGNORED = "Files git ignores are never looked at unless --only names them."
 
 
@@ -622,6 +624,15 @@ def _base_sha(root: Path, base: str | None) -> str | None:
 def _pin(rnd: dict) -> str | None:
     pinned = rnd.get("base_sha") if isinstance(rnd.get("base_sha"), str) else rnd.get("base")
     return pinned if isinstance(pinned, str) and pinned else None
+
+
+def _never_committed(root: Path) -> bool:
+    """Git proves nothing was ever committed: no ref leads to a commit and only blobs and trees are
+    stored. Git failing, a lost ref or a damaged object is no such proof."""
+    if _git(root, "rev-list", "--all", "--max-count=1") != "":
+        return False
+    kinds = _git(root, "cat-file", "--batch-all-objects", "--batch-check=%(objecttype)")
+    return kinds is not None and set(kinds.splitlines()) <= {"blob", "tree"}
 
 
 def _fork(root: Path) -> tuple[str | None, str]:
@@ -1027,7 +1038,14 @@ def verdict(root: Path, data: dict, milestone: str,
     if cover["problem"]:
         return cover["problem"]
     if cover["unreviewed"]:
-        return "NOT-RUN", _dcio.EXIT_NO_CHECKS, [UNREVIEWED + _names(cover["unreviewed"])]
+        need = _fork(root)[0]
+        if not need:
+            own = [r for r in done if r.get("milestone") == milestone]
+            starts = _since(root, rv["rounds"], own, cover["unreviewed"], findings=rv["findings"])[0]
+            bases = sorted({b for b in starts.values() if b})
+            need = (_git(root, "merge-base", "--octopus", *bases) or "").strip() if bases else ""
+        return "NOT-RUN", _dcio.EXIT_NO_CHECKS, [UNREVIEWED + _names(cover["unreviewed"])
+                                                 + (f"; run the packet with --base {need[:12]}" if need else "")]
     skip = last if last.get("skipped") else cover["skip"]
     if skip:
         # The user's call, recorded with its reason: never shown as a pass.
@@ -1164,6 +1182,10 @@ HEAD_ONLY_NOTE = ("compared with HEAD only, commits made before this round are n
                   "give --base <the commit before the milestone's work> to include them")
 
 
+# Every round record this version makes carries it; a record without it is from an older one.
+MARK = "record"
+
+
 def _based_on_head(rnd: dict) -> bool:
     """A record from before such a --base was labelled, only where it proves it: the name
     HEAD, or the HEAD it noted. `unbased` marks a branch round, which named what it left out."""
@@ -1246,6 +1268,9 @@ def pass_label(root: Path, rv: dict, milestone: str, name: str) -> str:
     until a real --base round, from before the commit it saw, has covered what it showed."""
     if name != "REVIEW-PASS":
         return name
+    hard, soft = _unshowable(root, rv, milestone)
+    if hard:
+        return name + HEAD_ONLY
     own = [r for r in rv["rounds"] if r.get("milestone") == milestone and r.get("finished")
            and not r.get("aborted") and not r.get("skipped")]
     for i, r in enumerate(own):
@@ -1258,25 +1283,43 @@ def pass_label(root: Path, rv: dict, milestone: str, name: str) -> str:
                    and _git(root, "merge-base", "--is-ancestor", x["base_sha"], str(pin)) is not None]
         if not earlier or _base_missed(root, earlier, every=rv["rounds"]):
             return name + HEAD_ONLY
-    return name
+    return name + (OLD_UNCHECKED if soft else "")
 
 
-def _unshowable(root: Path, rv: dict, milestone: str) -> set:
-    """Files of a record from before rounds noted what they left out, whose --base saw HEAD only:
-    it holds no needed base, so after a merge their earlier commits cannot be worked out. A later
-    round that started before that HEAD and showed the file settles it."""
-    rounds, lost = rv["rounds"], {}
+def _unshowable(root: Path, rv: dict, milestone: str) -> tuple[set, set]:
+    """(lost, soft) files of records without MARK that git cannot confirm were shown from the start:
+    no base, base HEAD, a base after the fork or gone, or no fork left (merged, main gone). A later
+    round that started before that base and showed the file settles it.
+    A commit in base..fork that touched any claimed file, or git unable to say, loses the whole record.
+    soft: the base commit cannot be found and a later marked round with a real base claimed the file."""
+    rounds, lost, fork = rv["rounds"], {}, None  # lost: (file, pin) -> soft
     for r in rounds:
         if r.get("milestone") != milestone or not r.get("finished") or r.get("aborted") or r.get("skipped"):
             continue
         claimed, pin = _claimed(r, rounds), _pin(r)
-        for rel, old in list(lost.items()):
-            if (claimed.get(rel) and r.get("base") and pin and pin != old and not _based_on_head(r)
+        real = r.get("base") not in (None, "", "HEAD")
+        for rel, old in list(lost):
+            if not (claimed.get(rel) and r.get("base") and pin and old):
+                continue
+            if (pin != old and not _based_on_head(r)
                     and _git(root, "merge-base", "--is-ancestor", pin, old) is not None):
-                del lost[rel]
-        if "left_out" not in r and _based_on_head(r):
-            lost.update({rel: _pin(r) for rel, h in claimed.items() if h})
-    return set(lost)
+                del lost[rel, old]
+            elif MARK in r and real and _git(root, "cat-file", "-e", old + "^{commit}") is None:
+                lost[rel, old] = True
+        # Nothing an old record says of itself is trusted: git must confirm its base, now.
+        if MARK not in r:
+            fork = fork or _fork(root)[0]
+            files = {rel for rel, h in claimed.items() if h}
+            ok = (real and pin and fork
+                  and _git(root, "merge-base", "--is-ancestor", pin, fork) is not None)
+            log = _git(root, "log", "--format=", "--name-only", "-m", "--no-renames", "--relative", "-z",
+                       f"{pin}..{fork}") if ok else None
+            if log is None and not real and pin == _base_sha(root, None) and _never_committed(root):
+                continue  # from git's empty tree, and still no commit: its packet showed every file
+            if log is None or files & {p.lstrip("\n") for p in log.split("\0")}:
+                lost.update({(rel, pin): False for rel in files | set(r.get("left_out") or [])})
+    hard = {rel for (rel, _), soft in lost.items() if not soft}
+    return hard, {rel for rel, _ in lost} - hard
 
 
 def shown_label(root: Path, rv: dict, milestone: str, name: str) -> str:
@@ -1285,10 +1328,13 @@ def shown_label(root: Path, rv: dict, milestone: str, name: str) -> str:
     if label == name:
         return label
     owing = sorted(_unpaid(root, rv, milestone))
-    lost = sorted(_unshowable(root, rv, milestone) - set(owing))
+    hard = _unshowable(root, rv, milestone)[0]
+    lost = sorted(hard - set(owing))
     if lost:
         more = f" +{len(lost) - 5}" if len(lost) > 5 else ""
         label += f" (can't be shown, old record: {', '.join(lost[:5])}{more})"
+    if hard:
+        label += f" ({OLD_UNNOTED})"
     if not owing:
         return label
     more = f" +{len(owing) - 5}" if len(owing) > 5 else ""
@@ -3174,7 +3220,7 @@ def main() -> int:
 
         def apply_round(rv2: dict) -> None:
             rv2["rounds"].append({
-                "id": rid, "milestone": ms["id"], "depth": depth, "base": args.base,
+                "id": rid, MARK: 2, "milestone": ms["id"], "depth": depth, "base": args.base,
                 "base_sha": pinned, "changed": changed,
                 "narrowed": narrowed, "narrowed_unchanged": unchanged,
                 "at": _now(), "gate3": gate3, "files": files, "runs": [],
@@ -3907,7 +3953,7 @@ def main() -> int:
                 "gate3": gate3, "files": files, "runs": [], "coverage": "skipped", "packet_lines": 0,
                 "removed": {}, "fix": None, "finished": now, "stamp": _stamps(root, files),
                 "base_sha": _base_sha(root, args.base), "changed": len(_counted(root, files)[0]),
-                "inventory": inventory,
+                "inventory": inventory, MARK: 2,
                 "verdict": "SKIPPED", "skipped": _clip(args.reason, TEXT_CAP["reason"]),
                 "decided_by": "user"})
             out.append(f"REVIEW {rid} {ms['id']} SKIPPED by the user ({len(files)} changed file(s) "

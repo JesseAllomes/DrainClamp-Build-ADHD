@@ -206,10 +206,12 @@ put(u, "a.py", A_PY + "# one\n")
 commit(u)
 put(u, "n.py", "N = 1\n")  # new, so the plain round shows it whole
 review(u)
-rv(u, "skip", "--milestone", "m1", "--reason", "later", "--base", start)
+scode, sout = rv(u, "skip", "--milestone", "m1", "--reason", "later", "--base", start)
+last = side(u)["rounds"][-1]
 code, out = state(u)
 check("a skip with --base does not lift the no-merge-base verdict",
-      code != 0 and "REVIEW-SKIPPED" not in out and "merge base" in out, out)
+      scode == 0 and last["verdict"] == "SKIPPED" and last["milestone"] == "m1"
+      and code != 0 and "REVIEW-SKIPPED" not in out and "merge base" in out, sout + out)
 review(u)
 code, out = state(u)
 check("after a skip with --base no merge base still gives no pass",
