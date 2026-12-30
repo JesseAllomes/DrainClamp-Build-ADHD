@@ -61,8 +61,9 @@ def child_env(env: dict | None = None) -> dict:
     return out
 
 
-def which(name: str, path: str | None = None) -> str | None:
+def which(name: str, path: str | list[str] | None = None) -> str | None:
     """`name` in an absolute folder of `path` (default: PATH), never in the current folder.
+    A list is taken as the folders themselves, so one holding `os.pathsep` stays whole.
 
     `shutil.which` before Python 3.12 looks there first on Windows, whatever the variable says.
     """
@@ -72,7 +73,9 @@ def which(name: str, path: str | None = None) -> str | None:
         names = [name + s for s in suffixes]
         if any(name.lower().endswith(s.lower()) for s in suffixes):
             names.insert(0, name)
-    for folder in (os.environ.get("PATH", os.defpath) if path is None else path).split(os.pathsep):
+    if not isinstance(path, list):
+        path = (os.environ.get("PATH", os.defpath) if path is None else path).split(os.pathsep)
+    for folder in path:
         folder = folder.strip('"')
         if not os.path.isabs(folder):
             continue

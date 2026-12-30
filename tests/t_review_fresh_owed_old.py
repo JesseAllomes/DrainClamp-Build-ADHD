@@ -291,5 +291,38 @@ check("case y the record's base is a commit, the repository was started again: t
       "b.py" in unproven(u), unproven(u))
 
 
+# z: a first round before any commit, then a debt from git's empty tree: the advised --base pays it
+EMPTY = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+for name, main, spelt in (("z-main", "main", EMPTY[:12]), ("z-nomain", "trunk", EMPTY)):
+    u = fresh_repo(name)
+    git(u, "update-ref", "-d", "HEAD")
+    git(u, "rm", "-q", "-r", "--cached", ".")
+    (u / "b.py").unlink(missing_ok=True)
+    git(u, "symbolic-ref", "HEAD", "refs/heads/" + main)
+    review(u)
+    commit(u, "a")
+    put(u, "b.py", "b = 1\n")
+    commit(u, "b")
+    put(u, "a.py", (u / "a.py").read_text(encoding="utf-8") + "z = 1\n")
+    review(u, "--base", "HEAD", "--only", "a.py")
+    commit(u, "a again")
+    r = side(u)["rounds"][-1]
+    check(f"case {name} set-up: b.py is owed from the empty tree", r.get("owed") == {"b.py": EMPTY}, r)
+    review(u, "--base", spelt)
+    r = side(u)["rounds"][-1]
+    check(f"case {name}: the round pins the whole empty tree", r.get("base_sha") == EMPTY and not r.get("owed"), r)
+    code, out = state(u)
+    check(f"case {name}: and the debt is paid", code == 0 and "REVIEW-PASS" in out, out)
+
+# z0: a first round before any commit with git's empty tree as --base shows every file: a plain pass
+u = fresh_repo("z0")
+git(u, "update-ref", "-d", "HEAD")
+git(u, "rm", "-q", "-r", "--cached", ".")
+review(u, "--base", EMPTY)
+code, out = state(u)
+check("case z0: a pass from the empty tree before any commit has no head-only label",
+      code == 0 and "REVIEW-PASS" in out and "uncommitted changes only" not in out, out)
+
+
 print(f"\n{len(fails)} failed" + (": " + "; ".join(fails) if fails else ""))
 sys.exit(1 if fails else 0)

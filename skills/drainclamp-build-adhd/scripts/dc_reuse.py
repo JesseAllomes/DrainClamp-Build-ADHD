@@ -26,6 +26,7 @@ import dc_registry
 
 QUEUE_ENV = "DC_QUEUE_DIR"
 STORE_NAME = "passes.json"
+VOID_NAME = "passes.void"  # while it is there, the store holds no pass, only fails
 MAX_AGE_SECONDS = 24 * 3600
 MAX_IGNORED = 500
 MAX_HASHED_BYTES = 100 * 1024 * 1024
@@ -468,15 +469,25 @@ def _folder() -> Path:
     return Path(override).expanduser().resolve() if override else dc_registry.home_dir()
 
 
-def _read() -> dict | None:
-    """{key: {"at", "ok"}}; empty with no store, None when it cannot be trusted."""
+def _void(folder: Path) -> bool:
+    """For 24 h after a fail that could not be written, no pass is given or kept."""
     try:
-        text = _dcio.read_text(_folder() / STORE_NAME)
+        return time.time() - (folder / VOID_NAME).stat().st_mtime <= MAX_AGE_SECONDS
+    except FileNotFoundError:
+        return False
+
+
+def _read() -> dict | None:
+    """{key: {"at", "ok"}}; empty with no store, no pass in a void one, None when it cannot be trusted."""
+    try:
+        folder = _folder()
+        void = _void(folder)
+        text = _dcio.read_text(folder / STORE_NAME)
         if text is None:
             return {}
         runs = json.loads(text)["runs"]
         if all(isinstance(r["at"], (int, float)) and isinstance(r["ok"], bool) for r in runs.values()):
-            return dict(runs)
+            return {k: r for k, r in runs.items() if not (void and r["ok"])}
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         pass
     return None
@@ -509,11 +520,15 @@ def lookup(key: str | None) -> str | None:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(run["at"]))
 
 
-def save(key: str | None, before: str | None, passed: bool = True) -> bool:
+_UNSEEN = object()  # `seen` left out: nothing is compared
+
+
+def save(key: str | None, before: str | None, passed: bool = True, seen=_UNSEEN) -> bool:
     """Record a run from its keys taken after and before it. True when written.
 
     A pass is kept only if the two are the same key: otherwise something changed during the
     run. A failure (`passed=False`) is kept against both, and ends any earlier pass.
+    `seen` is the entry before the run: a pass does not replace a fail written since.
     """
     if passed:
         if not key or key != before:
@@ -528,14 +543,20 @@ def save(key: str | None, before: str | None, passed: bool = True) -> bool:
         folder.mkdir(parents=True, exist_ok=True)
         with _dcio.FileLock(folder, "passes.lock", timeout=10):
             now = time.time()
+            if passed and _void(folder):  # a fail since may be lost: not a pass
+                return False
             runs = {k: r for k, r in (_read() or {}).items() if now - r["at"] <= MAX_AGE_SECONDS}
+            old = runs.get(key)
+            if passed and seen is not _UNSEEN and old and not old["ok"] and old != seen:
+                return False
             runs.update({k: {"at": now, "ok": passed} for k in keys})
             _dcio.atomic_write(folder / STORE_NAME, json.dumps({"v": 1, "runs": runs}))
         return True
     except (OSError, _dcio.DcError):
         if not passed:  # an old pass must not outlive a failure that could not be written
-            try:
-                (folder / STORE_NAME).unlink()
-            except OSError:
-                pass
+            for end in ((folder / VOID_NAME).touch, (folder / STORE_NAME).unlink):  # both: one may be refused
+                try:
+                    end()
+                except OSError:
+                    pass
         return False

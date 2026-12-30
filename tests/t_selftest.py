@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "skills" / "drainclamp-build-adhd" / "scripts"
@@ -663,6 +664,51 @@ for mode, config in (("queued", '{"floor_gb": 0}'), ("classic", '{"classic": tru
           code == 0 and bool(seen) and Path(seen).resolve() != queue.resolve() and not Path(seen).exists(),
           f"rc={code} seen={Path(seen).name if seen else '(none)'}")
     (out / "queue-seen").unlink(missing_ok=True)
+
+
+# A part run skips the queue, so its fail can be saved while a full run is under way.
+def full_run(fail_during):
+    """run_queued around a run that passes; is there a pass to reuse after it?"""
+    def execute(*_args, **_kwargs):
+        if fail_during:
+            dc_selftest.dc_reuse.save(same, same, passed=False)
+        return SimpleNamespace(status=dc_run.PASS, code=0, output="RESULT: PASS (1/1 suites)",
+                               waited=0.0, ran=0.0, processes=1)
+
+    with patch.object(dc_run, "execute", execute), contextlib.redirect_stdout(io.StringIO()), \
+            patch.object(dc_selftest, "full_run_key", lambda _root: ({}, lambda: same)):
+        code = dc_selftest.run_queued(ROOT / "tests", SimpleNamespace(only=None, fix=False, keep=False, final=True))
+    return code, bool(dc_selftest.dc_reuse.lookup(same))
+
+
+same = "a" * 64
+with patch.dict(os.environ, {"DC_QUEUE_DIR": tempfile.mkdtemp(prefix="dcseen-")}):
+    got = [full_run(True), full_run(False)]
+check("a full run's pass does not replace a fail saved since it began", got[0] == (0, False), str(got))
+check("a full run begun after that fail does", got[1] == (0, True), str(got))
+
+
+# A run stopped at the time limit is a fail, even when its child had already printed a pass.
+repo, out, queue, env = checkout(t_a="")
+(repo / dc_selftest.dc_reuse.SELFTEST).write_text(
+    'import time\nprint("the child ran\\nRESULT: PASS (1/1 suites)", flush=True)\ntime.sleep(120)\n', encoding="utf-8")
+with patch.dict(os.environ, {"DC_QUEUE_DIR": str(queue)}), \
+        patch.object(dc_selftest, "suite_dir", return_value=repo / "tests"), \
+        patch.object(dc_selftest, "RUN_TIMEOUT", 10), \
+        patch.object(sys, "argv", ["dc_selftest.py", "--final"]):
+    same = dc_selftest.full_run_key(repo)[1]()
+    dc_selftest.dc_reuse.save(same, same)  # an older pass, which the stopped run has to end
+    older = bool(dc_selftest.dc_reuse.lookup(same))
+    stdout = io.StringIO()
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stdout):
+        code = dc_selftest.main()
+    kept = bool(dc_selftest.dc_reuse.lookup(same))
+text = stdout.getvalue()
+check("a run stopped at the time limit says so and gives no pass",
+      code not in (0, None) and "the child ran" in text and "RESULT: PASS" not in text
+      and "RESULT: FAIL (stopped at the time limit)" in text, f"rc={code} {flat(text)}")
+check("a run stopped at the time limit leaves no pass to reuse", older and not kept,
+      f"before={older} after={kept}")
 
 
 # One fixture repository is built per process and copied, byte for byte.

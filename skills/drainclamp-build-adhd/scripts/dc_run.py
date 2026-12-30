@@ -34,7 +34,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -139,7 +138,9 @@ def _resolve(argv: list[str], cwd: str, env: dict) -> list[str] | None:
     _dcio.check_argv(argv)
     name = argv[0]
     if os.path.dirname(name):
-        found = shutil.which(os.path.normpath(os.path.join(cwd, name)))
+        # not shutil.which: before Python 3.12 it adds no suffix to a name with a folder
+        folder, base = os.path.split(os.path.normpath(os.path.join(cwd, name)))
+        found = _dcio.which(base, [folder])
     else:  # a relative PATH entry counts from the command's folder, as in dc_reuse
         found = _dcio.which(name, os.pathsep.join(os.path.join(cwd, p.strip('"'))
                                                   for p in env.get("PATH", os.defpath).split(os.pathsep) if p))
@@ -147,10 +148,23 @@ def _resolve(argv: list[str], cwd: str, env: dict) -> list[str] | None:
         return None
     found = os.path.abspath(found)
     if os.name == "nt" and found.lower().endswith((".cmd", ".bat")):
+        if "%" in found:  # cmd.exe expands it even inside quotes
+            raise DcError(f"{name!r} is a batch file, and its path holds '%', which cmd.exe "
+                          "would expand", _dcio.EXIT_UNSAFE_COMMAND)
         if any(CMD_META & set(part) for part in argv[1:]):
             raise DcError(f"{name!r} is a batch file, and an argument holds a character "
                           "cmd.exe would read as its own", _dcio.EXIT_UNSAFE_COMMAND)
     return [found, *argv[1:]]
+
+
+def _command(argv: list[str]) -> list[str] | str:
+    """What Popen gets. A batch file is run by cmd.exe, and Windows quotes its path only for a
+    space, so `&` or `(` in a folder name would split it: call cmd.exe with the path quoted."""
+    if os.name != "nt" or not argv[0].lower().endswith((".cmd", ".bat")):
+        return argv
+    shell = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
+    line = " ".join([f'"{argv[0]}"', *([subprocess.list2cmdline(argv[1:])] if argv[1:] else [])])
+    return f'"{shell}" /d /e:on /v:off /s /c "{line}"'  # /s drops only the outer quotes
 
 
 # -- quick or full ------------------------------------------------------------
@@ -486,6 +500,7 @@ def _kernel():
             ("OpenProcess", handle, [dword, wintypes.BOOL, dword]),
             ("GetProcessId", dword, [handle]),
             ("GetProcessTimes", wintypes.BOOL, [handle, pointer, pointer, pointer, pointer]),
+            ("QueryFullProcessImageNameW", wintypes.BOOL, [handle, dword, wintypes.LPWSTR, pointer]),
             ("WaitForSingleObject", dword, [handle, dword]),
             ("CreateToolhelp32Snapshot", handle, [dword, dword]),
             ("Process32FirstW", wintypes.BOOL, [handle, pointer]),
@@ -664,8 +679,10 @@ class _Host:
             chain = chain[:1] + [session]
         self.pids = [p for p in chain if p > 1 and self._alive(p)]
 
-    @staticmethod
-    def _alive(pid: int) -> bool:
+    _asked: dict = {}  # pid -> (when ps was asked, alive)
+
+    @classmethod
+    def _alive(cls, pid: int) -> bool:
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
@@ -675,7 +692,17 @@ class _Host:
         try:  # a zombie still answers
             return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
         except (OSError, IndexError):
-            return True
+            pass
+        # no /proc (macOS): ask ps, at most once a second a pid, since the watch is frequent
+        when, alive = cls._asked.get(pid, (None, True))
+        if when is None or time.monotonic() - when >= 1:
+            try:
+                got = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, timeout=10)
+                alive = not got.stdout.strip().startswith(b"Z")
+            except (OSError, subprocess.SubprocessError):
+                alive = True
+            cls._asked[pid] = (time.monotonic(), alive)
+        return alive
 
     def _open_windows(self, session: int) -> None:
         import ctypes
@@ -728,8 +755,21 @@ class _Host:
             if pid == session:
                 break
             pid = parents.get(pid, 0)
+        def launcher(handle) -> bool:
+            """Whether it is this venv's python.exe, which only starts the real one and waits."""
+            path, size = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
+            if sys.prefix == sys.base_prefix or not self.kernel.QueryFullProcessImageNameW(
+                    handle, 0, path, ctypes.byref(size)):
+                return False
+            with contextlib.suppress(OSError):
+                return os.path.samefile(path.value, sys.executable)
+            return False
+
         if session not in chain:
-            for pid in list(chain)[1:]:
+            found, keep = list(chain), 1  # the parent; past a launcher, the one who called it too
+            while keep < len(found) and launcher(chain[found[keep - 1]]):
+                keep += 1
+            for pid in found[keep:]:
                 self.kernel.CloseHandle(chain.pop(pid))
             handle = open_(session) if session else None
             if handle:
@@ -776,15 +816,17 @@ def _read(pipe, parts: list) -> None:
 
 
 def _run_child(argv: list[str], cwd: str, env: dict, timeout: float,
-               waited: float, host: _Host, stop: Path | None = None) -> Result:
+               waited: float, host: _Host, stop: Path | None = None, on_start=None) -> Result:
     if host.gone():
         return Result(NOT_RUN, None, waited, 0.0, NONE_STARTED, ORPHANED)
     started = time.monotonic()
     group = _dcio.own_group()
     if os.name == "nt":  # nothing may start before it is in the job
         group["creationflags"] |= SUSPENDED
+    if on_start:
+        on_start()  # the wait is over: the program starts now
     try:
-        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen(_command(argv), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 bufsize=0, **group)  # a raw pipe: a reader left behind can't break the exit
         try:
@@ -834,7 +876,7 @@ def _run_child(argv: list[str], cwd: str, env: dict, timeout: float,
 
 def execute(argv: list[str], cwd: str | Path | None = None, env: dict | None = None,
             timeout: float = DEFAULT_TIMEOUT, max_wait: float = DEFAULT_MAX_WAIT,
-            quick: bool = False) -> Result:
+            quick: bool = False, on_start=None) -> Result:
     """Run `argv` (never a shell string) and report it. A refused argv raises DcError."""
     cwd = os.path.abspath(cwd or os.getcwd())
     env = _dcio.child_env(env)
@@ -842,20 +884,20 @@ def execute(argv: list[str], cwd: str | Path | None = None, env: dict | None = N
     if resolved is None:
         return Result(FAIL, None, 0.0, 0.0, NONE_STARTED, f"command not found: {argv[0]}")
     host = _host(env)  # before the queue, so a session that ends during the wait starts nothing
-    result = _take_turn(argv, resolved, cwd, env, timeout, max_wait, quick, host)
+    result = _take_turn(argv, resolved, cwd, env, timeout, max_wait, quick, host, on_start)
     _note_time(argv, cwd, result)
     return result
 
 
 def _take_turn(argv: list[str], resolved: list[str], cwd: str, env: dict, timeout: float,
-               max_wait: float, quick: bool, host: _Host) -> Result:
+               max_wait: float, quick: bool, host: _Host, on_start=None) -> Result:
     config = settings()
     if quick or config["classic"]:  # classic is read before the queue is touched
-        return _run_child(resolved, cwd, env, timeout, 0.0, host)
+        return _run_child(resolved, cwd, env, timeout, 0.0, host, on_start=on_start)
     folder = base_dir() / "queue"
     try:
         if _slot_is_live(env.get(SLOT_ENV), folder):
-            return _run_child(resolved, cwd, env, timeout, 0.0, host)
+            return _run_child(resolved, cwd, env, timeout, 0.0, host, on_start=on_start)
         folder.mkdir(parents=True, exist_ok=True)
         info = {"project": dc_registry.display_name(cwd), "folder": cwd, "argv": argv,
                 "session": env.get("CLAUDE_CODE_SESSION_ID") or env.get("CLAUDE_PID") or ""}
@@ -864,7 +906,7 @@ def _take_turn(argv: list[str], resolved: list[str], cwd: str, env: dict, timeou
             if why:
                 return Result(NOT_RUN, None, waited, 0.0, NONE_STARTED, why)
             return _run_child(resolved, cwd, {**env, SLOT_ENV: str(mine)}, timeout, waited, host,
-                              _stop_file(mine))
+                              _stop_file(mine), on_start=on_start)
     except OSError as exc:
         return Result(NOT_RUN, None, 0.0, 0.0, NONE_STARTED,
                       f"NOT RUN: the queue can't be used ({exc.strerror or exc}); "
@@ -912,8 +954,15 @@ class _Record:
 
     def start(self) -> None:
         """An older result goes now, so a run that is stopped or killed leaves no pass."""
-        self.verify.save_record(self.agent, self.id, self.digest, "not-run", "")
+        self.token = os.urandom(8).hex()  # tells this run from one that starts after it
+        self.seen = None
+        self.mark()
         self.before = self.verify.tree_fingerprint(self.root)
+
+    def mark(self) -> None:
+        """At asking, and again when the program starts: the run that started last is the one
+        that saves."""
+        self.seen = self.verify.save_record(self.agent, self.id, self.digest, "not-run", "", run=self.token)
 
     def save(self, result: Result) -> None:
         status = {PASS: "pass", FAIL: "fail", TIMEOUT: "fail"}.get(result.status, "not-run")
@@ -924,20 +973,25 @@ class _Record:
         if tree != self.before:
             _say("the tree changed while it ran (or while it waited), so no pass is saved")
             status, tree = "not-run" if status == "pass" else status, None
-        log, fail = "", ""
+        log, fail, text = "", "", None
         if status == "not-run":
             tree = None  # a record with no tree is neither a pass nor a fail
         else:
             path = self.agent / f"dcrun-{re.sub(r'[^A-Za-z0-9_-]', '_', self.id)}.log"
-            _dcio.atomic_write(path, result.output + "\n")
-            log = str(path)
+            log, text = str(path), result.output + "\n"
             if status == "fail":
-                fail = self.verify.fail_hash(self.verify.log_failure(path))
+                fail = self.verify.fail_hash(self.verify.log_failure(path, text))
         content = self.verify.content_fingerprint(self.root) if tree else None
         unknown = status == "fail" and (unknown or bool(tree) and not content)
-        self.verify.save_record(self.agent, self.id, self.digest, status, log, tree, fail, self.final,
-                                content=content, unknown=unknown)
-        _say(f"recorded {self.id}: {status}")
+        if self.verify.save_record(self.agent, self.id, self.digest, status, log, tree, fail, self.final,
+                                   content=content, unknown=unknown, by=self.token,
+                                   log_text=text, seen=self.seen,
+                                   # the runner's own exit, never what the program printed
+                                   replaced=result.status == NOT_RUN and result.code is None
+                                   and (result.output or "").splitlines()[-1:] == [REPLACED]):
+            _say(f"recorded {self.id}: {status}")
+        else:
+            _say(f"{self.id}: its {status} is not saved: {self.verify.why_not_saved(self.agent, self.id)}")
 
 
 def cmd_run(args, argv: list[str]) -> int:
@@ -948,7 +1002,8 @@ def cmd_run(args, argv: list[str]) -> int:
             record = _Record(args.record, args.digest, args.final, argv)
             record.start()
         result = execute(argv, timeout=args.timeout, max_wait=args.max_wait,
-                         quick=is_quick(argv, os.getcwd()))
+                         quick=is_quick(argv, os.getcwd()),
+                         on_start=record.mark if record else None)
         if result.output.strip():
             print(result.output.rstrip("\n"))
         if result.status == FAIL and result.code is not None:
@@ -1013,11 +1068,16 @@ def main() -> int:
     wait.add_argument("-t", "--time", type=_seconds, default=DEFAULT_WAIT, help="time limit in seconds")
     wait.add_argument("--every", type=_seconds, default=LOOK_SECONDS, help="seconds between looks")
     wait.add_argument("files", nargs="+", metavar="FILE[=TEXT]")
-    args = parser.parse_args(words)
-    if args.action == "wait":
-        return cmd_wait(args)
-    if not command:
-        parser.error("put the command after --")
+    try:
+        args = parser.parse_args(words)
+        if args.action == "wait":
+            return cmd_wait(args)
+        if not command:
+            parser.error("put the command after --")
+    except SystemExit as exc:  # `wait` ends on the last line, so a refused run needs one too
+        if exc.code and words[:1] == ["run"]:
+            print(_summary(exc.code), flush=True)
+        raise
     return cmd_run(args, command)
 
 

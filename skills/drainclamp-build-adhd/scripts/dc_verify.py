@@ -358,17 +358,21 @@ def fail_stands(root: Path, rec: dict, tree: str | None, content=None) -> str:
 
 def _as_saved(item) -> bool:
     """Whether `item` is what `_earlier_fails` writes."""
-    return (isinstance(item, dict) and set(item) <= {"tree", "content", "unknown", "when"}
+    return (isinstance(item, dict) and set(item) <= {"tree", "content", "unknown", "when", "during"}
             and item.get("unknown", True) is True
-            and all(isinstance(item[k], str) for k in ("content", "when") if k in item)
+            and all(isinstance(item[k], str) for k in ("content", "when", "during") if k in item)
             and isinstance(item.get("tree"), (str, type(None)))
             and _files_of(item) is not None)
 
 
+def _odd_marks(rec: dict) -> bool:
+    return any(k in rec and not (rec[k] and isinstance(rec[k], str)) for k in ("during", "run", "pending"))
+
+
 def _odd_earlier(rec: dict) -> bool:
     """Whether the record holds an `earlier` that `save_record` did not write."""
-    if "earlier" not in rec:
-        return False
+    if _odd_marks(rec) or "earlier" not in rec:
+        return _odd_marks(rec)
     earlier = rec["earlier"]
     return not (rec.get("status") != "pass" and isinstance(earlier, list) and earlier
                 and all(map(_as_saved, earlier)))
@@ -383,7 +387,7 @@ def kept_fails(rec: dict) -> list[dict]:
     out += [f for f in earlier if _as_saved(f)] if isinstance(earlier, list) else []
     if _odd_earlier(rec):  # no time to go by: no final pass counts as newer
         when = rec.get("when")
-        out.append({"unknown": True, "when": when if isinstance(when, str) else "9999"})
+        out.append({"unknown": True, "when": when if isinstance(when, str) and not _odd_marks(rec) else "9999"})
     return out
 
 
@@ -392,7 +396,7 @@ def earlier_forged(was: dict, new: dict) -> bool:
     `slim_fix` pinned it (one cut before it held `kept` cannot tell). A run only moves `when`
     forward, so one missing or older than the pinned one (`when`, `kept_when`) was written
     by hand; a pin without `kept_when` is checked by files alone."""
-    if "earlier" in new and _odd_earlier(new):
+    if _odd_earlier(new):
         return True
     if not isinstance(was.get("kept"), list):
         return False
@@ -437,7 +441,7 @@ def _earlier_fails(old, new: dict) -> list[dict]:
         files = _files_of(rec)
         if files and files not in seen:
             seen.add(files)
-            out.append({k: rec[k] for k in ("tree", "content", "unknown", "when") if k in rec})
+            out.append({k: rec[k] for k in ("tree", "content", "unknown", "when", "during") if k in rec})
     return out
 
 
@@ -681,6 +685,7 @@ def _open_tiers(records: dict) -> list[str]:
             if (rec.get("status") == "not-run" or rec.get("never_ran")) and not any(
         TIER_ORDER[other] >= TIER_ORDER[t] and late.get("status") in ("pass", "fail")
         and str(late.get("when", "")) > str(rec.get("when", ""))
+        and not (rec.get("during") and late.get("run") == rec["during"])  # under way at its save
         for other, late in found.items())]
 
 
@@ -768,6 +773,8 @@ def _pin_hash(rec) -> str:
 
 def record_pin(root: Path, rec) -> str:
     """What a Gate 6 fix pins a record with; dropping an old log path does not move it."""
+    if isinstance(rec, dict):  # a run that only started changes nothing
+        rec = {k: v for k, v in rec.items() if k != "pending"}
     return _pin_hash(clean_record(root, rec))
 
 
@@ -806,22 +813,73 @@ def fail_hash(line: str) -> str:
     return "sha256:" + hashlib.sha256(line.encode("utf-8")).hexdigest()[:12] if line else ""
 
 
-def log_failure(path: Path) -> str:
-    """The first failure line of a log, or "" when it cannot be read."""
+def log_failure(path: Path, text: str | None = None) -> str:
+    """The first failure line of a log, or "" when it cannot be read. `text` is what the log
+    is to hold, so the file is not read."""
+    if text is not None:  # line ends as reading the file back gives them
+        return _dcio.first_failure_line(text.replace("\r\n", "\n").replace("\r", "\n"))
     try:
         return _dcio.first_failure_line(_dcio.read_text(path) or "")
     except (OSError, UnicodeError):
         return ""
 
 
+def _never(rec: dict, tier: bool) -> bool:
+    """Whether the record holds a never ran; an entry's start mark (no `last` of its own) doesn't."""
+    return bool(rec.get("never_ran") or rec.get("status") == "not-run" and not rec.get("blank")
+                and (tier or not rec.get("run") or rec.get("last") == rec.get("run")))
+
+
+def why_not_saved(agent: Path, entry_id: str) -> str:
+    """Why a pass was not written, for the line that says so."""
+    rec = load_records(agent).get(entry_id)
+    rec = rec if isinstance(rec, dict) else {}
+    kinds = [k for k, there in (("a fail", kept_fails(rec)),
+             ("a never ran", _never(rec, entry_id.startswith(TIER_RECORD_PREFIX)))) if there]
+    held = f", and the record holds {' and '.join(kinds)}" if kinds else ""
+    return f"another run saved or is under way{held}; one more run after that frees it"
+
+
 def save_record(agent: Path, entry_id: str, digest: str, status: str,
                 log: str | None, tree: str | None = None, fail: str = "",
                 final: bool = False, never_ran: bool = False,
-                content: str | None = None, unknown: bool = False) -> None:
+                content: str | None = None, unknown: bool = False,
+                run: str = "", by: str = "", log_text: str | None = None,
+                pending: tuple | None = None, seen: tuple | None = None,
+                replaced: bool = False) -> bool | tuple:
+    """`run` marks the run now under way. `by` is the mark of the run that saves, `seen` the
+    `_result_key` it saw at its start: a pass is written only if that still holds and no newer
+    run owns the record; a fail or never ran is always kept. `log_text` is written to `log` under
+    the same lock, after the record. Returns the key written, False when nothing was.
+    `pending` is what `mark_pending` gave a tier run; `replaced`: a newer run ended this one."""
     with _dcio.FileLock(agent):
         refuse_damaged(agent, "Nothing was recorded.")
         records = load_records(agent)
         old = records.get(entry_id)
+        now = old if isinstance(old, dict) else {}
+        mark = bool(run) and not by and not pending  # dc_run's start mark is no hold
+        newer = bool(by) and now.get("run") != by  # a newer run owns the record
+        theirs = pending and now.get("pending") or now.get("run")  # a tier run marks `pending`
+        # a pending mark names its command after the dot; a finished run, the record's digest
+        said = str(theirs).partition(".")[2] if pending and now.get("pending") else now.get("digest")
+        if replaced and theirs not in (None, pending[0] if pending else by) and said == digest:
+            return False
+        other = ""
+        if pending:
+            mine, seen = pending
+            other = now.get("pending", "")
+            if other == mine:
+                other = ""
+            # A newer run under way, or one has saved (an older release notes no `run`).
+            newer = status != "fail" if other else bool(
+                now and mine not in (now.get("pending"), now.get("run")) and _result_key(now) != seen)
+            # Its mark was taken over: this run cannot tell what was saved meanwhile.
+            newer = newer or status == "pass" and now.get("pending") != mine
+            run = mine
+        # A pass also needs a record that nothing changed since its run started.
+        if status == "pass" and (newer or seen is not None and now and _result_key(now) != seen):
+            return False
+        run = run or by
         records[entry_id] = {
             "digest": digest,
             "tree": tree,
@@ -833,13 +891,79 @@ def save_record(agent: Path, entry_id: str, digest: str, status: str,
             **({"never_ran": True} if never_ran else {}),
             **({"content": content} if content else {}),
             **({"unknown": True} if unknown else {}),
+            **({"run": run} if run else {}),
+            **({"pending": other} if other else {}),
+            **({"last": run} if run and status != "pass" and not mark else {}),
         }
-        if entry_id.startswith(TIER_RECORD_PREFIX) and status != "pass":  # a pass lifts them all
-            earlier = _earlier_fails(old, records[entry_id])
+        if entry_id == TIER_RECORD_PREFIX + "milestone" and status != "pass":
+            # A final run under way now started before this hold: its result must not lift it.
+            last = records.get(TIER_RECORD_PREFIX + "final")
+            if isinstance(last, dict) and last.get("pending"):
+                records[entry_id]["during"] = last["pending"]
+        if status != "pass":  # a pass lifts them all
+            tier, new = entry_id.startswith(TIER_RECORD_PREFIX), records[entry_id]
+            never = _never(now, tier)
+            if newer and now and now.get("status") != "pass":  # that record and its log stay
+                never = never or never_ran or status == "not-run"
+                carried = {"earlier": now["earlier"]} if "earlier" in now else {}
+                earlier = _earlier_fails({**new, **carried}, now)
+                records[entry_id] = {**{k: v for k, v in now.items() if k != "earlier"},
+                                     "when": new["when"], "last": run}
+                if "during" in new:
+                    records[entry_id]["during"] = new["during"]  # the final run under way now
+                log_text = None
+            else:
+                earlier = _earlier_fails(old, new)
             if earlier:
                 records[entry_id]["earlier"] = earlier
+            if never:
+                records[entry_id]["never_ran"] = True
         # Every record, so that paths stored by older releases go too.
         records = {k: clean_record(agent.parent, r) for k, r in records.items()}
+        _dcio.atomic_write(records_path(agent), json.dumps(records, indent=2) + "\n")
+        # Second, so that a stop in between never leaves an older record beside this log.
+        if log_text is not None:
+            _dcio.atomic_write(agent / log, log_text)
+        return _result_key(records[entry_id])
+
+
+def is_blank(rec) -> bool:
+    """A record made only to hold the mark of a tier's first run. One with a result never is."""
+    return (isinstance(rec, dict) and rec.get("blank") is True and rec.get("status") == "not-run"
+            and "last" not in rec)  # a hold added to it stays
+
+
+def _result_key(rec: dict) -> tuple:
+    return rec.get("run"), rec.get("when"), rec.get("status"), rec.get("last")
+
+
+def mark_pending(agent: Path, entry_id: str, digest: str, token: str) -> tuple:
+    """Note on a tier's record that a run is under way; the result there stays. Returns which
+    result the record holds now, so the save can tell that another run saved since."""
+    with _dcio.FileLock(agent):
+        refuse_damaged(agent, "Nothing was run.")
+        records = load_records(agent)
+        rec = records.get(entry_id)
+        if not isinstance(rec, dict):
+            rec = records[entry_id] = {
+                "digest": digest, "tree": None, "status": "not-run", "log": "", "blank": True,
+                "when": datetime.now(timezone.utc).replace(microsecond=0).isoformat()}
+        rec["pending"] = token
+        _dcio.atomic_write(records_path(agent), json.dumps(records, indent=2) + "\n")
+        return _result_key(rec)
+
+
+def drop_pending(agent: Path, entry_id: str, token: str) -> None:
+    """A run with nothing to save takes its own mark away, and the record made for it."""
+    with _dcio.FileLock(agent):
+        refuse_damaged(agent, "Nothing was recorded.")
+        records = load_records(agent)
+        rec = records.get(entry_id)
+        if not isinstance(rec, dict) or rec.get("pending") != token:
+            return
+        del rec["pending"]
+        if is_blank(rec):
+            del records[entry_id]
         _dcio.atomic_write(records_path(agent), json.dumps(records, indent=2) + "\n")
 
 
@@ -847,7 +971,8 @@ STREAKS_NAME = "verify-streaks.json"
 STREAK_STATUSES = ("FAIL", "TIMEOUT")
 
 
-def update_streaks(agent: Path, rows: list[dict], tree: str | None) -> list[str]:
+def update_streaks(agent: Path, rows: list[dict], tree: str | None,
+                   seen: dict | None = None) -> list[str]:
     """Consecutive failures per check, for the advisor gate's problem trigger.
 
     The key is the entry id plus its first failure line, so a different failing test in
@@ -855,7 +980,8 @@ def update_streaks(agent: Path, rows: list[dict], tree: str | None) -> list[str]
     attempt; a pass clears the streak. Kept apart from the verify records, which Gate 6
     pins. Each counted attempt also settles the newest answered problem consult on that
     check (`passed`), so STUCK and the trial do not hang on the agent remembering to
-    report it. Returns the lines to print.
+    report it. `seen` is the file as the tier started: a pass leaves a newer streak alone.
+    Returns the lines to print.
     """
     out: list[str] = []
     attempts: dict[str, bool] = {}     # check id -> passed, for counted attempts only
@@ -871,6 +997,8 @@ def update_streaks(agent: Path, rows: list[dict], tree: str | None) -> list[str]
             rid, status = row["id"], row["status"]
             was = data.get(rid) if isinstance(data.get(rid), dict) else None
             if status == PASS:
+                if was and isinstance(seen, dict) and was != seen.get(rid):
+                    continue        # another run counted it after this one started
                 if was:
                     attempts[rid] = True
                 if was and int(was.get("count") or 0) >= 2:
@@ -991,6 +1119,7 @@ def run_queued(argv: list[str], run_argv: list[str], root: Path, cwd: str, rule:
     # Inside another queued run the caller may be a final check, so nothing is reused.
     nested = os.environ.get(dc_run.SLOT_ENV)
     when = None if final or fix or nested else dc_reuse.lookup(before)
+    seen = (dc_reuse._read() or {}).get(before)  # the entry as it was before this run
     if when:
         return {"status": PASS, "detail": f"reused from {when}", "output": ""}
     result = dc_run.execute(run_argv, workdir, timeout=timeout,
@@ -1009,7 +1138,7 @@ def run_queued(argv: list[str], run_argv: list[str], root: Path, cwd: str, rule:
                                              result.output, "", result.ran), rule)
     passed = status == PASS
     if before and not (fix and passed):
-        dc_reuse.save(dc_reuse.key(argv, workdir, root)[0], before, passed=passed)
+        dc_reuse.save(dc_reuse.key(argv, workdir, root)[0], before, passed=passed, seen=seen)
     return {**found, "status": status}
 
 
@@ -1154,7 +1283,8 @@ def select_entries(stored: list[dict], discovered: list[dict],
 
 
 def write_log(agent: Path, tier: str, rows: list[dict], changed: list[str],
-              origin: str, notes: list[str] | None = None) -> Path:
+              origin: str, notes: list[str] | None = None,
+              write: bool = True) -> str:
     stamp = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     lines = [f"# dc_verify {tier} {stamp}",
              f"# changed: {len(changed)} file(s) ({origin})"]
@@ -1171,9 +1301,10 @@ def write_log(agent: Path, tier: str, rows: list[dict], changed: list[str],
         if row.get("output"):
             lines.append(row["output"])
         lines.append("")
-    path = agent / VERIFY_LOG
-    _dcio.atomic_write(path, "\n".join(lines) + "\n")
-    return path
+    text = "\n".join(lines) + "\n"
+    if write:
+        _dcio.atomic_write(agent / VERIFY_LOG, text)
+    return text
 
 
 EXECUTED = {PASS, FAIL, MISSING_REQUIRED, TIMEOUT}
@@ -1463,8 +1594,17 @@ def main() -> int:
     final = args.tier == "final"
     records_tier = not args.fix and args.base is None
     before = _tree_parts(root) if records_tier else None
+    token, seen = os.urandom(8).hex(), None
+    if records_tier:
+        command = verify_digest(root)
+        token = f"{token}.{command}"  # another run reads which command this mark runs
+        seen = mark_pending(agent, TIER_RECORD_PREFIX + args.tier, command, token)
     rows: list[dict] = []
     memo: dict = {}
+    try:  # the streaks as the tier starts
+        streaks = json.loads(_dcio.read_text(agent / STREAKS_NAME) or "{}")
+    except (OSError, ValueError, RecursionError, _dcio.DcError):
+        streaks = None
     for entry in entries:
         if idle and source == "discovery":
             rows.append({"id": entry["id"], "argv": entry["argv"],
@@ -1485,7 +1625,7 @@ def main() -> int:
         rows.insert(0, {"id": "tree", "argv": [], "cwd": ".", "tier": args.tier, "status": NOT_RUN,
                         "duration": 0.0, "detail": "files changed while the checks ran; "
                                                    f"run dc_verify.py --tier {args.tier} again"})
-    write_log(agent, args.tier, rows, changed, source, notes)
+    text = write_log(agent, args.tier, rows, changed, source, notes, write=not records_tier)
     emit(args.tier, rows, changed, origin, source, notes)
     cost = ran_line(rows)  # outside emit: its line caps would drop these two
     if cost:
@@ -1495,7 +1635,7 @@ def main() -> int:
         print(advice)
     if any(row["status"] == APPROVAL for row in rows):
         print_approval(rows, final and not classic)
-    for line in update_streaks(agent, rows, tree):
+    for line in update_streaks(agent, rows, tree, seen=streaks):
         print(line)
     rc = exit_code_for(rows)
     if args.fix:
@@ -1507,7 +1647,7 @@ def main() -> int:
         if spent:
             spend_final(agent, spent)
     # A run that only skipped says nothing about the tree, and leaves the last record be.
-    if args.base is None and not statuses <= {SKIP}:
+    if records_tier and not statuses <= {SKIP}:
         never_ran = bool(statuses & NEVER_RAN)
         failed = bool(statuses - NEVER_RAN - {PASS, SKIP})
         status = "pass" if rc == _dcio.EXIT_OK else \
@@ -1515,9 +1655,19 @@ def main() -> int:
         stamp = None if moved or status == "not-run" else tree
         content = _content(root, memo) if stamp else None
         unknown = status == "fail" and (before is None or after is None or bool(stamp) and not content)
-        save_record(agent, TIER_RECORD_PREFIX + args.tier, verify_digest(root), status,
+        # replaced only when every row that never ran was ended by a newer run
+        unrun = [row for row in rows if row["status"] in NEVER_RAN]
+        replaced = status == "not-run" and bool(unrun) and all(
+            row["status"] == NOT_RUN and row.get("detail") == dc_run.REPLACED for row in unrun)
+        if not save_record(agent, TIER_RECORD_PREFIX + args.tier, verify_digest(root), status,
                     "verify.log", stamp, never_ran=never_ran and status == "fail",
-                    content=content, unknown=unknown)
+                    content=content, unknown=unknown, log_text=text,
+                    pending=(token, seen), replaced=replaced):
+            print(f"{args.tier}: its {status} is not saved, and neither is its log: "
+                  f"{why_not_saved(agent, TIER_RECORD_PREFIX + args.tier)}")
+    elif records_tier:
+        _dcio.atomic_write(agent / VERIFY_LOG, text)
+        drop_pending(agent, TIER_RECORD_PREFIX + args.tier, token)
     return rc
 
 

@@ -611,14 +611,16 @@ def _base_sha(root: Path, base: str | None) -> str | None:
     """The commit a round pins: --base, else HEAD, else (no commit yet) git's empty tree."""
     ref = dc_verify.git_ref(base) if base else "HEAD"
     found = (_git(root, "rev-parse", "--verify", "--quiet", ref + "^{commit}") or "").strip()
-    if found or base:
-        return found or None
+    if found:
+        return found
     try:
         done = subprocess.run(["git", "hash-object", "-t", "tree", "--stdin"], cwd=str(root),
                               input=b"", capture_output=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
         return None
-    return done.stdout.decode("ascii", errors="replace").strip() or None
+    empty = done.stdout.decode("ascii", errors="replace").strip()
+    # A --base that names no commit pins nothing, except the empty tree: the advice can name it.
+    return empty if empty and (not base or base in (empty, empty[:12])) else None
 
 
 def _pin(rnd: dict) -> str | None:
@@ -1721,7 +1723,8 @@ def _fails_now(root: Path) -> dict[str, str]:
 
 def _standing_fails(root: Path, records: dict, tree: str | None) -> dict[str, str]:
     """{tier: `fail_stands`} for the fails that still count, strongest first. Only a final pass
-    on these files (or on the files that fail ran on), strictly newer, replaces a milestone fail."""
+    on these files (or on the files that fail ran on), strictly newer and not dated in the
+    future, replaces a milestone fail."""
     content = functools.cache(lambda: dc_verify.content_fingerprint(root))
     final = records.get(dc_verify.TIER_RECORD_PREFIX + "final")
     final = final if isinstance(final, dict) else {}
@@ -1733,7 +1736,9 @@ def _standing_fails(root: Path, records: dict, tree: str | None) -> dict[str, st
         for fail in dc_verify.kept_fails(rec):  # any one of them holds the tier
             how = dc_verify.fail_stands(root, fail, tree, content)
             if not how or (tier == "milestone" and final.get("status") == "pass"
+                           and not (fail.get("during") and final.get("run") == fail["during"])
                            and str(final.get("when", "")) > str(fail.get("when", ""))
+                           and str(final.get("when", "")) <= _now()
                            and (bool(tree) and final.get("tree") == tree
                                 or bool(fail.get("content")) and final.get("content") == fail["content"])):
                 continue
@@ -1745,14 +1750,15 @@ def _standing_fails(root: Path, records: dict, tree: str | None) -> dict[str, st
 
 def check_hold(root: Path) -> str:
     """Why nothing may be closed or pushed: one line, "" when nothing holds. That is a
-    `record_hold`, or a milestone or final check that failed on these files."""
+    `record_hold`, or a milestone or final check that failed on these files. With a fail and
+    a never ran both on record the fail is named."""
     hold = dc_verify.record_hold(root)
-    if hold:
+    if hold.startswith("DAMAGED"):
         return hold
     standing = _fails_now(root)
     red = next(iter(standing), "")
     if red not in ("milestone", "final"):
-        return ""
+        return hold
     how = standing[red]
     what = (", and git could not tell whether the files changed" if how == "unknown"
             else " on these files")
@@ -2088,7 +2094,8 @@ def record_pins(root: Path) -> dict:
     """Each verify record -> a hash of its entry, pinned at the first ticket."""
     records = dc_verify.load_records(root / _dcio.AGENT_DIR_NAME)
     return {str(k): dc_verify.record_pin(root, v)
-            for k, v in (records.items() if isinstance(records, dict) else [])}
+            for k, v in (records.items() if isinstance(records, dict) else [])
+            if not dc_verify.is_blank(v)}
 
 
 def record_breach(root: Path, pins: dict, old: dict) -> list[str]:
@@ -3190,8 +3197,9 @@ def main() -> int:
             since, no_base = _since(root, rv["rounds"], own, files, forked, rv["findings"])
         # A first round on main (or with no main) shows nothing committed before it: say so.
         first = not fork and not forked[1] and not any(not r.get("skipped") for r in own)
-        head_only = (not args.base and first
-                     and _git(root, "rev-parse", "--verify", "--quiet", "HEAD") is not None)
+        # With no commit yet, no commit is left unshown.
+        first = first and _git(root, "rev-parse", "--verify", "--quiet", "HEAD") is not None
+        head_only = not args.base and first
         # A --base that is HEAD by any name shows no commit either. Its own key: the label only,
         # so the round still counts wherever a --base round did.
         head_base = bool(args.base) and first and pinned == _base_sha(root, None)

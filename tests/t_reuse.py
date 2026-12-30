@@ -485,10 +485,225 @@ check("a pass that cannot be written says so and leaves the older one",
 check("a failure that cannot be written takes the older pass with it",
       dc_reuse.save(base, base, passed=False) is False and not store.exists())
 _dcio.atomic_write = real_write
+
+# r377: a fail that can neither be written nor remove the store (Windows: a handle held open).
+real_unlink, real_touch = Path.unlink, Path.touch
+marker, other_key = store.with_name("passes.void"), "f" * 64
+
+
+def held(path, *args, **kwargs):
+    if path.name == "passes.json":
+        raise PermissionError("held open")
+    return real_unlink(path, *args, **kwargs)
+
+
+def late(*args, **kwargs):
+    real_touch(marker)  # another run voids the store while this save holds the lock
+    real_write(*args, **kwargs)
+
+
+def save_with(write, unlink, touch, passed):
+    _dcio.atomic_write, Path.unlink, Path.touch = write, unlink, touch
+    try:
+        return dc_reuse.save(base, base, passed=passed)
+    finally:
+        _dcio.atomic_write, Path.unlink, Path.touch = real_write, real_unlink, real_touch
+
+
+marker.unlink(missing_ok=True)  # the fail above that could not be written left one
+dc_reuse.save(other_key, other_key)
+dc_reuse.save(base, base)
+ready = bool(dc_reuse.lookup(other_key) and dc_reuse.lookup(base))
+said = save_with(unwritable, held, real_touch, False)
+check("r377 a fail that cannot be written or remove the store still ends the older pass",
+      ready and said is False and store.exists() and not dc_reuse.lookup(base)
+      and not dc_reuse.lookup(other_key), f"ready={ready} said={said}")
+check("r377 while the marker is under 24 h old no pass is kept or found, and no save removes it",
+      not dc_reuse.save(base, base) and dc_reuse.save("e" * 64, "e" * 64, passed=False)
+      and marker.exists() and not dc_reuse.lookup(base) and not dc_reuse.lookup(other_key))
+old = time.time() - dc_reuse.MAX_AGE_SECONDS - 5
+real_touch(marker)
+os.utime(marker, (old, old))
+store.write_text(json.dumps({"v": 1, "runs": {other_key: {"at": old - 1, "ok": True}}}), encoding="utf-8")
+check("r377 a marker over 24 h old voids nothing, and a pass older than it stays unusable",
+      not dc_reuse.lookup(other_key) and dc_reuse.save(base, base) and dc_reuse.lookup(base)
+      and not dc_reuse.lookup(other_key))
+check("r377 with no marker either, the fail is not claimed as written",
+      save_with(unwritable, held, unwritable, False) is False)
+save_with(late, real_unlink, real_touch, True)
+check("r377 a marker made during a save is not removed by it",
+      marker.stat().st_mtime > old + 60 and not dc_reuse.lookup(base))
+
+
+def found_after(state, content, since, passed):
+    """Run B begins and saves; `content` came before it began or since. Is there a pass at the end?"""
+    for path in (store, marker):
+        path.unlink(missing_ok=True)
+    seen = None
+    if content != "nothing":
+        dc_reuse.save(base, base, passed=content == "pass")
+        seen = None if since else dc_reuse._read()[base]
+    if state == "none":
+        store.unlink(missing_ok=True)
+    elif state in ("empty", "damaged"):
+        store.write_text('{"v": 1, "runs": {}}' if state == "empty" else "{", encoding="utf-8")
+    elif state != "good":  # another run's fail that could not be written
+        _dcio.atomic_write, Path.unlink = unwritable, held if state == "void, held" else real_unlink
+        dc_reuse.save(other_key, other_key, passed=False)
+        _dcio.atomic_write, Path.unlink = real_write, real_unlink
+    dc_reuse.save(base, base, passed=passed, seen=seen)
+    return bool(dc_reuse.lookup(base))
+
+
+cells = {(state, content, since, passed): found_after(state, content, since, passed)
+         for state in ("none", "good", "empty", "damaged", "void", "void, held")
+         for content in ("nothing", "pass", "fail") for since in (False, True) for passed in (False, True)}
+check("r377 a void store gives no pass, and neither does a run that failed",
+      not any(found for (state, _, _, passed), found in cells.items() if state[:4] == "void" or not passed))
+check("r377 a fail written since a run began is not replaced by its pass", not cells["good", "fail", True, True])
+# KNOWN LIMIT, not right: a store deleted, emptied or damaged from outside during the run has lost the fail.
+check("r377 known limit: a false pass only where the store was changed from outside",
+      {state for (state, content, since, _), found in cells.items() if found and content == "fail" and since}
+      == {"none", "empty", "damaged"})
 del os.environ["DC_QUEUE_DIR"]
 os.environ["DRAINCLAMP_HOME"] = str(tmp / "home")
 dc_reuse.save(base, base)
 check("without DC_QUEUE_DIR the store is in the DrainClamp home", (tmp / "home" / "passes.json").is_file())
+
+# r371, r372: what another run wrote after this one started is not overwritten by its pass.
+import contextlib  # noqa: E402
+import io  # noqa: E402
+import types  # noqa: E402
+
+import dc_run  # noqa: E402
+import dc_state  # noqa: E402
+import dc_verify  # noqa: E402
+
+os.environ["DC_QUEUE_DIR"] = str(tmp / "queue-r37x")
+kept_env = dict(os.environ)
+for name in list(os.environ):
+    if name.upper().startswith(("PYTHON", "PYTEST")) or name == dc_run.SLOT_ENV:
+        del os.environ[name]
+real_execute = dc_run.execute
+
+
+def passing(*args, **kwargs):
+    return types.SimpleNamespace(status="RAN", code=0, output="ok\n", ran=0.0, waited=0.0, processes=0)
+
+
+def one_run(meanwhile=lambda: None):
+    def execute(*args, **kwargs):
+        meanwhile()
+        return passing()
+
+    dc_run.execute = execute
+    try:
+        return dc_verify.run_queued(ARGV, ARGV, repo, ".", "exit-zero", 60, False, False)
+    finally:
+        dc_run.execute = real_execute
+
+
+k = dc_reuse.key(ARGV, repo, repo)[0]
+one_run(lambda: dc_reuse.save(k, k, passed=False))
+check("r371 a pass does not replace a fail saved after the run began",
+      bool(k) and dc_reuse.lookup(k) is None, f"key={bool(k)} lookup={dc_reuse.lookup(k)}")
+ran = one_run()
+check("r371 a run that begins after the fail and passes is reused",
+      ran["status"] == dc_verify.PASS and bool(dc_reuse.lookup(k)), f"lookup={dc_reuse.lookup(k)}")
+dc_reuse.save(k, k, passed=False)
+check("r371 save without `seen` still replaces a fail with a pass",
+      dc_reuse.save(k, k) and bool(dc_reuse.lookup(k)), f"lookup={dc_reuse.lookup(k)}")
+
+other = tmp / "streaks"
+other.mkdir()
+subprocess.run(["git", "-C", str(other), "init", "-q"], capture_output=True, timeout=60, check=True)
+put(other / ".gitignore", ".agent/\n__pycache__/\n")
+# A stub pytest.py, as t_verify.py uses: `python -m pytest` here runs it, whatever is installed.
+put(other / "pytest.py", "import os\n\nbad = os.path.exists('bad')\n"
+    "print('E   assert not bad' if bad else '1 passed')\nraise SystemExit(1 if bad else 0)\n")
+entry = json.dumps([{"id": "unit", "argv": [sys.executable, "-m", "pytest", "-q"], "cwd": ".",
+                     "tier": "fast"}])
+text = dc_state.template_text().replace(
+    "<!-- DC:ROADMAP -->\n| id | goal | files | status |\n|---|---|---|---|\n",
+    "<!-- DC:ROADMAP -->\n| id | goal | files | status |\n|---|---|---|---|\n| m1 | parser | a.py | active |\n")
+text = text.replace("<!-- DC:DECISIONS -->\n", "<!-- DC:DECISIONS -->\n- Output -> JSON lines (user)\n")
+head, mark, tail = text.partition("<!-- DC:VERIFY -->")
+tail = tail[tail.index("<!--"):] if "<!--" in tail else ""
+put(other / ".agent" / "drainclamp-state.md", f"{head}{mark}\n{entry}\n{tail}")
+TIER = ["--root", str(other), "--tier", "fast", "--allow-no-state"]
+said = []
+
+
+def cli(script, *args):
+    p = subprocess.run([sys.executable, "-B", str(SCRIPTS / script), *args],
+                       capture_output=True, text=True, timeout=300)
+    said.append(f"{script} rc={p.returncode} {(p.stdout + p.stderr)[-500:]}")
+
+
+def tier_a(meanwhile=None):
+    def execute(*args, **kwargs):
+        dc_run.execute = real_execute
+        meanwhile()
+        return passing()
+
+    if meanwhile:
+        dc_run.execute = execute
+    old, sys.argv = sys.argv, ["dc_verify.py", *TIER]
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            dc_verify.main()
+        return out.getvalue()
+    finally:
+        sys.argv, dc_run.execute = old, real_execute
+
+
+def streak():
+    path = other / ".agent" / "verify-streaks.json"
+    return json.loads(path.read_text(encoding="utf-8")).get("unit", {}).get("count") if path.is_file() else None
+
+
+def consult():
+    for path in (other / ".agent").rglob("*.json"):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        found = (data.get("review") or {}).get("consults") if isinstance(data, dict) else None
+        if found:
+            return found[-1]
+    return {}
+
+
+before = {}
+
+
+def b_runs():
+    put(other / "bad", "1\n")
+    cli("dc_verify.py", *TIER)
+    put(other / "n.txt", "2\n")
+    cli("dc_verify.py", *TIER)
+    cli("dc_review.py", "--root", str(other), "consult", "--kind", "problem", "--check", "unit",
+        "--attempt", "fixed the import: same failure", "--attempt", "pinned it: same failure")
+    cli("dc_review.py", "--root", str(other), "counsel", "--consult", "V1", "--file",
+        str(other / ".agent" / "reply.jsonl"))
+    before.update(count=streak(), reply=bool(consult().get("reply")))
+
+
+put(other / ".agent" / "reply.jsonl",
+    '{"hypothesis": "the flag file is left over", "check": "look for bad"}\n')
+try:
+    a_said = tier_a(b_runs)
+    check("r372 setup: two fails and an answered consult while A ran",
+          before == {"count": 2, "reply": True}, f"{before} {said[-2:]}")
+    check("r372 an older run's pass keeps the newer streak", streak() == 2, f"count={streak()}")
+    check("r372 an older run's pass settles no consult",
+          bool(consult()) and consult().get("passed") is None, f"passed={consult().get('passed')}")
+    (other / "bad").unlink()
+    put(other / "n.txt", "3\n")
+    a_said = tier_a()
+    check("r372 a run started after the fails clears the streak", streak() is None,
+          f"count={streak()} {a_said[-300:]}")
+except Exception as exc:  # noqa: BLE001  a clear fail, not a dead suite
+    check("r372 the tier scenario runs", False, f"{type(exc).__name__}: {exc} {said[-2:]}")
+os.environ.clear()
+os.environ.update(kept_env)
 
 print()
 print("FAILURES:", fails if fails else "none")

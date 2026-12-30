@@ -105,7 +105,7 @@ dc_verify.save_record(u / ".agent", "tier:final", dc_verify.verify_digest(u), "p
                       dc_verify.tree_fingerprint(u), content=dc_verify.content_fingerprint(u))
 path = u / ".agent" / "verify-records.json"
 data = json.loads(path.read_text(encoding="utf-8"))
-data["tier:final"]["when"] = "2999-01-01T00:00:00+00:00"
+data["tier:milestone"]["when"] = "2020-01-01T00:00:00+00:00"
 path.write_text(json.dumps(data), encoding="utf-8")
 commit(u)
 check("a newer final pass on the same files still replaces a milestone fail after a commit",

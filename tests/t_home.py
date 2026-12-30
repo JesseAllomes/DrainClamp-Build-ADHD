@@ -74,7 +74,8 @@ rc, out = left("alone", OWN)
 check("a suite started alone drops the caller's registry and queue", rc == 0 and "left: []" in out, out)
 rc, out = left("runner", OWN, fixtures=True)
 check("under the runner its registry and queue stay", rc == 0 and f"left: {OWN}" in out, out)
-rc, out = left("config-homes", ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME"])
+rc, out = left("config-homes", ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME",
+                              "CLAUDE_PID"])
 check("the caller's config folders never reach a suite", rc == 0 and "left: []" in out, out)
 
 TEMP_ROOT = json.dumps(str(tmp / "repo"))

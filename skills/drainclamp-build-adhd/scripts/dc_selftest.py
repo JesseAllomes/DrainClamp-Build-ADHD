@@ -658,6 +658,7 @@ def run_queued(tests: Path, args: argparse.Namespace) -> int:
             print(dc_run._summary(_dcio.EXIT_OK))  # `dc_run.py wait` looks for this line
             return _dcio.EXIT_OK
 
+    seen = (dc_reuse._read() or {}).get(before)  # the entry as it was before this run
     result = dc_run.execute(argv, cwd=root, env=env, timeout=RUN_TIMEOUT, max_wait=MAX_WAIT,
                             quick=dc_run.is_quick(argv, root))
     encoding = sys.stdout.encoding or "utf-8"  # the console may not take every character
@@ -672,7 +673,7 @@ def run_queued(tests: Path, args: argparse.Namespace) -> int:
         print("RESULT: NOT RUN (this is not a pass)")
     elif result.status == dc_run.PASS:
         if full:
-            dc_reuse.save(key(), before)
+            dc_reuse.save(key(), before, seen=seen)
     elif result.code != _dcio.EXIT_NO_CHECKS:
         dc_reuse.save(key(), before, passed=False)
     code = dc_run.EXIT_FOR[result.status]
