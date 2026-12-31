@@ -110,7 +110,12 @@ it is `STALE`, and it refuses while findings block or a round is open.
 8. **Record the reply as given:** `dc_review.py decide --set r1=fix --set "r4=dismiss:<reason>"`.
 9. **Tickets.** For each `fix`, write the ticket and store it:
    `dc_review.py ticket --round R1 --id r1 --allow "src/a.py;tests/test_a.py" --file -`.
-   `--allow` is exactly the ticket's `FILES`.
+   `--allow` is exactly the ticket's `FILES`. When you can write the exact change, record it too with
+   `--edits <json file|->` (`-` for only one of `--file` and `--edits`). It takes a JSON list, one object
+   per edit: `{"file": "src/a.py", "old": "...", "new": "..."}` replaces text, and
+   `{"file": "tests/test_new.py", "create": true, "new": "..."}` makes a new file. `old` must occur
+   exactly once when the edit is applied, and every `file` must be inside `--allow`. Storing a ticket
+   again replaces its edits, or drops them when you leave `--edits` out.
 
    ```
    TICKET r1  (severity critical)
@@ -124,11 +129,14 @@ it is `STALE`, and it refuses while findings block or a round is open.
    ```
 
    A ticket the fixer cannot misread: exact lines, exact edits, the test, the limits.
-10. **Fix.** Register `fixer`, spawn once for every ticket:
+10. **Fix.** Tickets with recorded edits need no agent: `dc_review.py apply --round R1` puts them all in,
+    or writes nothing. `--id r3 --id r1` picks tickets and their order. It names any ticket left for
+    `dca-fixer`. If an apply was broken off, run `apply` again: it restores the old files first.
+    For the other tickets, register `fixer`, spawn once for all of them:
     `Tickets: .agent/review/R1/tickets.md. Apply r3 r1.`
     List the ids bottom-of-file first, so each ticket's line numbers are still true when it is
     applied. Two tickets editing the same lines belong in one ticket.
-11. **Scope, then tests.** `dc_review.py scope --round R1`. `SCOPE-BREACH` (exit 4): stop and show the
+11. **Scope, then tests**, whether from the fixer or the script. `dc_review.py scope --round R1`. `SCOPE-BREACH` (exit 4): stop and show the
     user the stray files. Never revert them yourself, because they may hold the user's own work. Then
     `dc_verify.py --tier fast`. Scope also watches gitignored files (build and test caches excepted)
     and each verify record; a record a real `dc_verify.py` run wrote for the current tree passes, so
