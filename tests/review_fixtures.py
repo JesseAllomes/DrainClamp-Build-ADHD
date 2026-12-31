@@ -2,6 +2,8 @@
 
 A suite sets DRAINCLAMP_HOME before it imports this. Each process gets one temporary folder of its own.
 """
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -12,6 +14,7 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "drainclamp-build-adhd" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import _dcio  # noqa: E402
 import dc_project  # noqa: E402
 import dc_review  # noqa: E402
 import dc_state  # noqa: E402
@@ -290,3 +293,99 @@ def failing(name, sub="", crlf=False):
 
 def closes(root):
     return set_roadmap(root, "done")
+
+
+# -- `dc_review.py apply`, for the t_review_apply*.py suites ---------------------------
+ONE = finding("loop stops one item early", "for i in range(len(items) - 1):")
+TWO = finding("sum ignores its list", "total += items[i]", line=4)
+LOOP = {"file": "a.py", "old": "range(len(items) - 1)", "new": "range(len(items))"}
+SUM = {"file": "a.py", "old": "total += items[i]", "new": "total = total + items[i]"}
+NEW = {"file": "b.py", "create": True, "new": "Y\n"}
+RESOLVED = "\n".join(json.dumps({"id": i, "verdict": "RESOLVED", "note": "ok"}) for i in ("r1", "r2"))
+
+
+def dr(root, *args, stdin=None):
+    """dc_review in this process: the same exit code and output as the command, without the start-up."""
+    out = io.StringIO()
+    old = sys.argv, sys.stdin
+    sys.argv, sys.stdin = ["dc_review.py", "--root", str(root), *args], io.StringIO(stdin or "")
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                rc = dc_review.main() or 0
+            except _dcio.DcError as exc:
+                print(exc)
+                rc = exc.code
+    finally:
+        sys.argv, sys.stdin = old
+    return rc, out.getvalue()
+
+
+def repo(name):
+    return fixing_repo(name, ONE, TWO)
+
+
+def ticket(root, fid, edits, allow="a.py;b.py"):
+    """Store a ticket; `edits` None for a plain one."""
+    args = ["ticket", "--round", "R1", "--id", fid, "--allow", allow, "--file"]
+    body = f"TICKET {fid}\n"
+    if edits is None:
+        return dr(root, *args, "-", stdin=body)
+    (root / ".agent" / "t.txt").write_text(body, encoding="utf-8")
+    return dr(root, *args, str(root / ".agent" / "t.txt"), "--edits", "-",
+              stdin=edits if isinstance(edits, str) else json.dumps(edits))
+
+
+def made(name, *tickets, **kw):
+    """A repo with r1, r2 decided `fix` and ticketed with the given edit lists, in order."""
+    root = repo(name)
+    for fid, edits in zip(("r1", "r2"), tickets):
+        rc, out = ticket(root, fid, edits, **kw)
+        assert rc == 0, out
+    return root
+
+
+def apply(root, *ids):
+    return dr(root, "apply", "--round", "R1", *[a for i in ids for a in ("--id", i)])
+
+
+def tree(root):
+    """Every file and folder of the project outside .git and .agent, with its bytes."""
+    found = {}
+    for folder, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in (".git", ".agent")]
+        for n in dirs:
+            found[os.path.relpath(os.path.join(folder, n), root)] = None
+        for n in files:
+            with open(os.path.join(folder, n), "rb") as fh:
+                found[os.path.relpath(os.path.join(folder, n), root)] = fh.read()
+    return found
+
+
+def hand(root, change):
+    path = root / ".agent" / "drainclamp-project.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    change(data["review"])
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def journal(root):
+    return root / ".agent" / "review" / "R1" / "apply" / "journal.json"
+
+
+def refused(name, root, said, *ids):
+    before = tree(root)
+    rc, out = apply(root, *ids)
+    check(f"refused: {name}", rc != 0 and all(s in out for s in said) and tree(root) == before
+          and "applied" not in side(root)["rounds"][0] and not journal(root).exists(), (rc, out))
+
+
+def link(at, to):
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(at), str(to)], check=True, capture_output=True)
+    else:
+        os.symlink(to, at)
+
+
+def unlink(at):
+    at.rmdir() if os.name == "nt" else at.unlink()

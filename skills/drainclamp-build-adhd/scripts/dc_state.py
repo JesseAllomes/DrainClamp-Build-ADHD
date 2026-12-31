@@ -453,7 +453,7 @@ def load(state_path: Path) -> State:
 
 
 def fix_window(agent: Path) -> str | None:
-    """The open Gate 6 round whose current fix has had a fixer run, or None.
+    """The open Gate 6 round whose current fix has had a fixer (or `apply`) run, or None.
 
     Its scope check holds a hash of the state file, so any state write now reads as a
     breach. A sidecar that cannot be read, or has an odd shape, blocks nothing.
@@ -463,7 +463,8 @@ def fix_window(agent: Path) -> str | None:
         for rnd in data["review"]["rounds"]:
             fix = rnd.get("fix")
             if (not (rnd.get("finished") or rnd.get("aborted")) and fix and fix.get("guard")
-                    and any(r.get("role") == "fixer" for r in rnd["runs"][fix["runs_at"]:])):
+                    and (fix.get("by_script")
+                         or any(r.get("role") == "fixer" for r in rnd["runs"][fix["runs_at"]:]))):
                 return str(rnd["id"])
     except (OSError, ValueError, LookupError, TypeError, AttributeError):
         pass

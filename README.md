@@ -121,7 +121,8 @@ is unignored you get one warning and nothing else.
 | `dc_tokens.py` | On-demand report: none / base / adhd across Claude, Codex and Grok; `--project` attributes Claude and Codex tokens to chunks and milestones. Aggregates only, never transcript text |
 | `dc_audit.py` | Gate 0: five-part freshness test, depth-2 rollups, stack, dead-code candidates |
 | `dc_plan.py` | Planning gate and fan-out rule, driven by `dc_project.py plan need/init/check/approve/waive` and `chunk start`: a milestone that fans out, has a large chunk, or runs 90+ min needs an approved `.agent/plans/<m>.md` before its first chunk starts; a chunk the fan-out test picks is not built in order without a recorded reason |
-| `dc_review.py` | Gate 6: review packet, citation check, dedupe, suppression, agent cap, fixer scope, roadmap guard. Advisor gate: `consult` (direction or problem brief for `dca-advisor`), `counsel` (reply, disposition, 10-run trial log), `trial [--all]` (per project and pooled across the registry), `config --consult on|off --machine` (machine-wide default), the `DC:DECISIONS` source and advice check |
+| `dc_review.py` | Gate 6: review packet, citation check, dedupe, suppression, agent cap, fixer scope, roadmap guard. `ticket --edits` records a ticket's exact edits and `apply` puts them in without an agent run. Advisor gate: `consult` (direction or problem brief for `dca-advisor`), `counsel` (reply, disposition, 10-run trial log), `trial [--all]` (per project and pooled across the registry), `config --consult on|off --machine` (machine-wide default), the `DC:DECISIONS` source and advice check |
+| `dc_edits.py` | Gate 6 exact edits: checks them all in memory, then writes all or nothing, with a journal so a broken or killed `apply` restores the old files |
 | `dc_verify.py` | Tiered verification, runner allowlist, approval handoff with digests tied to a tree fingerprint; a repeat failure of one check on a changed tree prints `ADVISE problem:` |
 | `dc_selftest.py` | Materialises `tests/fixtures/`, runs the whole suite matrix |
 | `dc_run.py` | `run -- <command>`: one full run at a time per PC (a queue), a time limit, clean-up of everything it started and a process count; `wait <log>` waits for its last line |
@@ -189,6 +190,9 @@ cannot be marked `done` until a review round clears it. Per round, at most six s
 | refuter, re-check | `dca-refuter` | sonnet, high | disprove each finding; confirm each fix |
 | fixer | `dca-fixer` | sonnet, medium | apply the user-approved ticket exactly, nothing else |
 | advisor | `dca-advisor` | opus, high | after a pass: up to 5 grounded improvements against the build's purpose |
+
+A ticket can carry its exact edits (`ticket --edits`). `dc_review.py apply` then puts them in by script,
+all or nothing, with no `dca-fixer` run; scope, tests and the re-check still follow.
 
 The main session (Opus, high effort, by default) orchestrates and adjudicates, and the user makes
 every fix / waive / dismiss call. Accuracy comes from independence: two lenses, then a refuter that
@@ -419,7 +423,7 @@ py -3 -B tests/t_reuse.py      # when an earlier pass may stand in, and when it 
 py -3 -B skills/drainclamp-build-adhd/scripts/dc_selftest.py --only t_review   # the suites whose name matches
 ```
 
-55 test suites, no third-party runner. Fixtures are generated, never hand-edited:
+57 test suites, no third-party runner. Fixtures are generated, never hand-edited:
 `dc_selftest.py --materialise` writes Python, JavaScript, an unsupported extension, malformed
 source, paths with spaces, a Unicode filename, CRLF, a directory link, and a git repository with an
 untracked file. The git fixture commits with a pinned identity and timestamp, so the same tree hashes

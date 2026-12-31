@@ -33,6 +33,7 @@ from pathlib import Path
 
 import _dcio
 import dc_codex
+import dc_edits
 import dc_map
 import dc_project
 import dc_registry
@@ -2157,6 +2158,101 @@ def guard_digest(root: Path, rv: dict, records: bool = True) -> str:
     return h.hexdigest()[:16]
 
 
+def repin(root: Path, agent: Path, rv: dict, rnd: dict) -> None:
+    """Pin the guard anew just before the first change of a batch, a fixer's or the script's.
+
+    Until then every .agent write is the orchestrator's (more findings ingested and
+    decided between tickets).
+    """
+    fix = rnd.get("fix")
+    if (fix and fix.get("guard") and isinstance(fix.get("runs_at"), int) and not fix.get("by_script")
+            and not any(r["role"] == "fixer" for r in rnd["runs"][fix["runs_at"]:])):
+        fix["guard"] = guard_digest(root, rv, records=False)
+        fix["records"] = record_pins(root)
+        fix["records_at"] = dc_verify.load_records(agent)
+        dc_verify.slim_fix(root, fix)
+
+
+# -- exact edits -------------------------------------------------------------------
+def apply_folder(agent: Path, rid: str) -> Path:
+    return agent / REVIEW_DIR / rid / "apply"
+
+
+def recover_applies(root: Path, agent: Path, rv: dict) -> list[str]:
+    """Settle every write that was broken off, before anything else reads the files."""
+    lines = []
+    for rnd in rv["rounds"]:
+        folder = apply_folder(agent, str(rnd.get("id")))
+        aid = dc_edits.journal_id(folder)
+        if aid is None:
+            continue
+        done = any(a.get("id") == aid for a in rnd.get("applied") or [])
+        back = dc_edits.recover(root, folder, done)
+        if back:
+            lines.append(f"REVIEW {rnd['id']}: a broken-off apply was undone first: {', '.join(back)}")
+    return lines
+
+
+def apply_exact(root: Path, agent: Path, rv: dict, rid: str, ids: list[str] | None,
+                out: list[str], started: list[str]) -> None:
+    """`apply`, run inside the sidecar's lock: every check, then the write, then the record."""
+    rnd = _round(rv, rid)
+    if rnd.get("finished") or rnd.get("aborted"):
+        raise DcError(f"round {rid} is closed; start a new one")
+    exact = {e["id"]: e for e in rnd.get("exact") or []}
+    mine = [f["id"] for f in rv["findings"]
+            if f.get("status") == "fixing" and f.get("ticket_round") == rid]
+    fixer = [i for i in mine if i not in exact]
+    if ids is None:
+        ids = [i for i, e in exact.items() if i in mine and not e.get("applied")]
+        if fixer:
+            out.append(f"  no exact edits, for dca-fixer: {' '.join(fixer)}")
+    if not ids:
+        raise DcError(f"round {rid}: nothing to apply"
+                      + (f"; {' '.join(fixer)} goes to dca-fixer" if fixer else ""))
+    if len(set(ids)) != len(ids):
+        raise DcError("apply: an --id is given twice")
+    fix = rnd.get("fix") or {}
+    tickets = []
+    for fid in ids:
+        f = _finding(rv, fid)
+        if f["status"] != "fixing":
+            raise DcError(f"{fid} is {f['status']}, not fixing")
+        if not f.get("ticket") or f.get("ticket_round") != rid:
+            raise DcError(f"{fid} has no ticket in round {rid}")
+        entry = exact.get(fid)
+        if not entry:
+            raise DcError(f"{fid} has no exact edits; it goes to dca-fixer")
+        if entry.get("applied"):
+            raise DcError(f"{fid} was applied already ({entry['applied']})")
+        if dc_edits.sha(f["ticket"]) != entry["ticket_sha256"]:
+            raise DcError(f"{fid}: the ticket text differs from the one its edits were recorded with")
+        allow = (fix.get("allow") or {}).get(fid)
+        if not allow:
+            raise DcError(f"{fid} is not in the current fix's allow; store its ticket again")
+        saved = _dcio.read_text(agent / REVIEW_DIR / rid / "edits" / f"{fid}.json")
+        try:
+            edits = json.loads(saved or "")
+        except ValueError:
+            raise DcError(f"{fid}: its edits file is missing or not JSON; store its ticket again")
+        tickets.append({"id": fid, "allow": allow, "edits": edits, "recorded": entry["edits"]})
+    files = dc_edits.plan(root, tickets)
+    repin(root, agent, rv, rnd)
+    applied = rnd.setdefault("applied", [])
+    aid = f"P{len(applied) + 1}"
+    count = sum(len(t["edits"]) for t in tickets)
+    started.append(aid)  # from here on the journal in this round is this run's own
+    dc_edits.write(root, apply_folder(agent, rid), aid, files)
+    applied.append({"id": aid, "by": "script", "at": _now(), "ids": ids, "edits": count,
+                    "files": {f["file"]: _hash(root, f["file"]) for f in files.values()}})
+    for fid in ids:
+        exact[fid]["applied"] = aid
+    rnd["fix"]["by_script"] = aid
+    rnd["fix"]["scope"] = None  # these files have not been through scope yet
+    out.insert(0, f"REVIEW {rid} applied by script: {' '.join(ids)} ({count} edits, {len(files)} files); "
+                  "no agent run used")
+
+
 # -- advisor -----------------------------------------------------------------------
 # After a passing review, one read-only agent weighs what was built against what it is
 # for and proposes at most five improvements. Never blocking; the user triages each.
@@ -2451,8 +2547,16 @@ def write_handoff(agent: Path, rv: dict, rid: str) -> dict:
     _dcio.atomic_write(folder / "candidates.jsonl",
                        "".join(json.dumps({k: f.get(k) for k in CANDIDATE_FIELDS}) + "\n" for f in cands))
     tickets = [f for f in rv["findings"] if f.get("ticket_round") == rid and f.get("status") == "fixing"]
+    exact = {e["id"]: len(e["edits"]) for e in rnd.get("exact") or []}
+
+    def named(fid: str) -> str:
+        if fid not in exact:
+            return ""
+        return f"exact edits: {REVIEW_DIR}/{rid}/edits/{fid}.json ({exact[fid]})\n"
+
     _dcio.atomic_write(folder / "tickets.md",
-                       "".join(f"## {f['id']}\n{f['ticket']}\n\n" for f in tickets) or "no open tickets\n")
+                       "".join(f"## {f['id']}\n{f['ticket']}\n{named(f['id'])}\n" for f in tickets)
+                       or "no open tickets\n")
     return {"candidates": len(cands), "tickets": len(tickets),
             "folder": folder.relative_to(agent.parent).as_posix()}
 
@@ -2953,6 +3057,11 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--id", required=True)
     t.add_argument("--allow", required=True, help="semicolon-separated files the fixer may change")
     t.add_argument("--file", required=True, help="ticket text, or -")
+    t.add_argument("--edits", help="the ticket's exact edits as JSON, a file or -; `apply` puts them in")
+
+    ap = sub.add_parser("apply", help="put recorded exact edits in by script, without a fixer run")
+    ap.add_argument("--round", required=True)
+    ap.add_argument("--id", action="append", help="a ticket, in the order given; default: all recorded")
 
     s = sub.add_parser("scope", help="did the fixer stay inside its tickets?")
     s.add_argument("--round", required=True)
@@ -3269,15 +3378,8 @@ def main() -> int:
                 raise DcError(f"REVIEW CAP: round {args.round} has used {cap}/{cap} agent runs. "
                               "Finish it and start a fix-diff round after the user says go.",
                               _dcio.EXIT_CHECK_FAILED)
-            fix = rnd.get("fix")
-            if (args.role == "fixer" and fix and fix.get("guard") and isinstance(fix.get("runs_at"), int)
-                    and not any(r["role"] == "fixer" for r in rnd["runs"][fix["runs_at"]:])):
-                # Until the first fixer of a batch runs, every .agent write is the orchestrator's
-                # (more findings ingested and decided between tickets): pin the guard here.
-                fix["guard"] = guard_digest(root, rv, records=False)
-                fix["records"] = record_pins(root)
-                fix["records_at"] = dc_verify.load_records(agent)
-                dc_verify.slim_fix(root, fix)
+            if args.role == "fixer":
+                repin(root, agent, rv, rnd)
             run = {"role": args.role, "model": _clip(args.model, 40), "at": _now(), "found": None}
             if args.role == "recheck":  # its verdict stands only for the content it is given now
                 run["saw"] = {fid: {p: _hash(root, p) for p in paths}
@@ -3450,6 +3552,8 @@ def main() -> int:
         return _dcio.EXIT_OK
 
     if args.cmd == "ticket":
+        if args.edits == "-" and args.file == "-":
+            raise DcError("--file and --edits cannot both be read from -")
         text = _read_input(args.file).strip()
         if not text:
             raise DcError("empty ticket")
@@ -3460,6 +3564,10 @@ def main() -> int:
         if not allow:
             raise DcError("--allow names no file")
 
+        edits = None
+        if args.edits:
+            edits = dc_edits.parse(root, _read_input(args.edits), allow)
+
         def apply_ticket(rv: dict) -> None:
             rnd = _round(rv, args.round)
             f = _finding(rv, args.id)
@@ -3468,6 +3576,16 @@ def main() -> int:
             f["ticket"] = text
             f["ticket_round"] = rnd["id"]
             fix = snapshot(root, rnd, args.id, allow)
+            exact = [e for e in rnd.get("exact") or [] if e.get("id") != args.id]
+            if edits:
+                saved = f"{REVIEW_DIR}/{rnd['id']}/edits/{args.id}.json"
+                (agent / saved).parent.mkdir(parents=True, exist_ok=True)
+                _dcio.atomic_write(agent / saved, json.dumps(edits, indent=1) + "\n")
+                exact.append({"id": args.id, "path": f"{_dcio.AGENT_DIR_NAME}/{saved}",
+                              "ticket_sha256": dc_edits.sha(text),
+                              "edits": [dc_edits.summary(e) for e in edits]})
+            if exact or "exact" in rnd:
+                rnd["exact"] = exact
             for r in rnd["runs"]:  # an earlier re-check never read this ticket's fix
                 if args.id in (r.get("saw") or {}):
                     r["saw"][args.id] = None
@@ -3484,9 +3602,33 @@ def main() -> int:
         print(f"tickets for the fixer: {hand['tickets']} in {hand['folder']}/tickets.md")
         return _dcio.EXIT_OK
 
+    if args.cmd == "apply":
+        started: list[str] = []
+        undone: list[str] = []
+
+        def apply_edits(rv: dict) -> None:
+            undone.extend(recover_applies(root, agent, rv))
+            apply_exact(root, agent, rv, args.round, args.id, out, started)
+
+        try:
+            change(apply_edits)
+        except BaseException:
+            print("".join(line + "\n" for line in undone), end="")
+            if started:  # written, but the record may not be saved: then put the files back
+                recover_applies(root, agent, review_of(dc_project.load(agent)))
+            raise
+        folder = apply_folder(agent, args.round)
+        if dc_edits.journal_id(folder) == started[0]:
+            dc_edits.finish(folder)
+        print("\n".join(undone + out))
+        return _dcio.EXIT_OK
+
     if args.cmd == "scope":
         def apply_scope(rv: dict) -> None:
             rnd = _round(rv, args.round)
+            if dc_edits.journal_id(apply_folder(agent, rnd["id"])) is not None:
+                raise DcError(f"an apply in round {args.round} was broken off; run "
+                              f"`dc_review.py apply --round {args.round}` first")
             fix = rnd.get("fix")
             if not fix or not fix.get("allow"):
                 raise DcError(f"round {args.round} has no fix tickets")
@@ -4002,6 +4144,11 @@ def main() -> int:
                   + ", ".join(dropped[:10]))
         shown = mine if args.all else blocking(mine)
         print("\n".join(table(shown)))
+        for r in rv["rounds"]:
+            if args.all or r.get("milestone") == ms["id"]:
+                for a in r.get("applied") or []:
+                    print(f"applied {r['id']} {a['id']} by script: {' '.join(a['ids'])} "
+                          f"({a['edits']} edits, {len(a['files'])} files)")
         prec = precision(rv)
         if prec:
             print("precision: " + ", ".join(f"{k} {v['upheld']}/{v['found']}" for k, v in sorted(prec.items())))
