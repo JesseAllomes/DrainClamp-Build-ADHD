@@ -222,7 +222,7 @@ def _drop(folder: Path) -> None:
     shutil.rmtree(folder, ignore_errors=True)
 
 
-def write(root: Path, folder: Path, apply_id: str, files: dict) -> None:
+def write(root: Path, folder: Path, apply_id: str, files: dict, token: str = "") -> None:
     """Stage, journal, then replace one by one; any exception puts the old files back."""
     if folder.exists():
         _drop(folder)  # left by a kill before its journal: nothing was replaced
@@ -245,7 +245,8 @@ def write(root: Path, folder: Path, apply_id: str, files: dict) -> None:
             missing.append(parent.as_posix())
         folders += [p for p in reversed(missing) if p not in folders]
     _dcio.atomic_write(folder / JOURNAL,
-                       json.dumps({"apply": apply_id, "files": rows, "folders": folders}) + "\n")
+                       json.dumps({"apply": apply_id, "token": token, "files": rows,
+                                   "folders": folders}) + "\n")
     try:
         for rel in folders:
             (root / rel).mkdir()
@@ -317,3 +318,11 @@ def journal_id(folder: Path) -> str | None:
 
 def finish(folder: Path) -> None:
     _drop(folder)
+
+
+def journal_token(folder: Path) -> str | None:
+    """Who wrote the unfinished write in `folder`; None when there is none, or it does not say."""
+    try:
+        return json.loads((folder / JOURNAL).read_text(encoding="utf-8"))["token"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None

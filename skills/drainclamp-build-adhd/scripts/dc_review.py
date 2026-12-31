@@ -306,7 +306,14 @@ def _milestone(root: Path, given: str | None) -> dict:
 
 def _read_input(path: str) -> str:
     if path == "-":
-        return sys.stdin.read()
+        raw = getattr(sys.stdin, "buffer", None)
+        if raw is None:  # already text: an in-process caller's StringIO
+            return sys.stdin.read()
+        try:  # UTF-8 whatever the locale says; one leading BOM is not part of the text
+            text = raw.read().decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raise DcError("stdin is not UTF-8; nothing stored. Send UTF-8, or give a file") from None
+        return text.replace("\r\n", "\n").replace("\r", "\n")  # as text stdin would
     text = _dcio.read_text(Path(path))
     if text is None:
         raise DcError(f"cannot read {path}")
@@ -2193,8 +2200,21 @@ def recover_applies(root: Path, agent: Path, rv: dict) -> list[str]:
     return lines
 
 
+def settle_own(root: Path, agent: Path, rid: str, aid: str, token: str) -> None:
+    """After `apply` let go of the lock: take it again and settle only the journal this call wrote."""
+    with _dcio.FileLock(agent, name=dc_project.LOCK_NAME):
+        folder = apply_folder(agent, rid)
+        if dc_edits.journal_token(folder) != token:
+            return  # gone already, or another apply's by now
+        rnd = _round(review_of(dc_project.load(agent)), rid)
+        if any(a.get("id") == aid for a in rnd.get("applied") or []):
+            dc_edits.finish(folder)
+        else:
+            dc_edits.restore(root, folder)
+
+
 def apply_exact(root: Path, agent: Path, rv: dict, rid: str, ids: list[str] | None,
-                out: list[str], started: list[str]) -> None:
+                out: list[str], started: list[tuple[str, str]]) -> None:
     """`apply`, run inside the sidecar's lock: every check, then the write, then the record."""
     rnd = _round(rv, rid)
     if rnd.get("finished") or rnd.get("aborted"):
@@ -2241,8 +2261,9 @@ def apply_exact(root: Path, agent: Path, rv: dict, rid: str, ids: list[str] | No
     applied = rnd.setdefault("applied", [])
     aid = f"P{len(applied) + 1}"
     count = sum(len(t["edits"]) for t in tickets)
-    started.append(aid)  # from here on the journal in this round is this run's own
-    dc_edits.write(root, apply_folder(agent, rid), aid, files)
+    token = os.urandom(8).hex()  # ids are reused after a failed save; this marks the journal as ours
+    started.append((aid, token))
+    dc_edits.write(root, apply_folder(agent, rid), aid, files, token)
     applied.append({"id": aid, "by": "script", "at": _now(), "ids": ids, "edits": count,
                     "files": {f["file"]: _hash(root, f["file"]) for f in files.values()}})
     for fid in ids:
@@ -2791,7 +2812,8 @@ def build_consult(root: Path, data: dict, vid: str, ms: dict, bucket: str, args)
             body += [f"error {err['id']}: {_clip(err.get('summary'), 300)}",
                      *([f"cause so far: {_clip(err['cause'], 300)}"] if err.get("cause") else [])]
         if args.output:
-            extra = _read_input(args.output).splitlines()
+            # a quoted log keeps the locale's reading: it may be in any encoding
+            extra = (sys.stdin.read() if args.output == "-" else _read_input(args.output)).splitlines()
             body += ["output (trimmed, last lines):", *[_clip(x, 300) for x in extra[-CONSULT_OUTPUT:]]]
         body += ["", "## Attempts so far (each with its result)",
                  *[f"A{i}: {a}" for i, a in enumerate(attempts, 1)], ""]
@@ -3603,7 +3625,7 @@ def main() -> int:
         return _dcio.EXIT_OK
 
     if args.cmd == "apply":
-        started: list[str] = []
+        started: list[tuple[str, str]] = []
         undone: list[str] = []
 
         def apply_edits(rv: dict) -> None:
@@ -3615,11 +3637,12 @@ def main() -> int:
         except BaseException:
             print("".join(line + "\n" for line in undone), end="")
             if started:  # written, but the record may not be saved: then put the files back
-                recover_applies(root, agent, review_of(dc_project.load(agent)))
+                settle_own(root, agent, args.round, *started[0])
             raise
-        folder = apply_folder(agent, args.round)
-        if dc_edits.journal_id(folder) == started[0]:
-            dc_edits.finish(folder)
+        try:
+            settle_own(root, agent, args.round, *started[0])
+        except DcError:
+            pass  # recorded already: the next run drops the journal
         print("\n".join(undone + out))
         return _dcio.EXIT_OK
 
